@@ -120,7 +120,7 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             host: "127.0.0.1".into(),
-            port: 10100,
+            port: 20200,
             log_level: "info".into(),
             extra: BTreeMap::new(),
         }
@@ -276,7 +276,7 @@ pub fn normalize_config(raw: &Value) -> Config {
         cfg.settings.host = "127.0.0.1".into();
     }
     if cfg.settings.port == 0 {
-        cfg.settings.port = 10100;
+        cfg.settings.port = 20200;
     }
     cfg
 }
@@ -358,7 +358,7 @@ mod tests {
     fn config_roundtrip_temp_home() {
         let home = std::env::temp_dir().join(format!("ulg-test-{}", crate::util::random_hex(6)));
         let mut cfg = load_config_from(&home).unwrap();
-        assert_eq!(cfg.settings.port, 10100);
+        assert_eq!(cfg.settings.port, 20200);
         cfg.default_model = "openai/gpt-4o".into();
         cfg.api_keys.push("ulg-test".into());
         save_config_to(&home, &cfg).unwrap();

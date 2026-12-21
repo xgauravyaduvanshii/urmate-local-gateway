@@ -10,7 +10,7 @@ Models · API Keys · Playground (streaming chat) · Bridges (client config snip
 
 ```bash
 npm install
-npm run dev     # http://localhost:5173 — proxies /api and /v1 to the gateway on 127.0.0.1:10100
+npm run dev     # http://localhost:5173 — proxies /api and /v1 to the gateway on 127.0.0.1:20200
 ```
 
 ## Build

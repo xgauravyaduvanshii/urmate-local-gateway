@@ -17,14 +17,14 @@ use urmate_gateway::server::{aggregate_models, serve, AppState};
     about = "Urmate Local Gateway — local AI provider gateway (OpenAI Chat / Responses / Anthropic Messages) with dashboard. By Gaurav Kumar Yadav (urmate.tech).",
     long_about = "Urmate Local Gateway — by Gaurav Kumar Yadav (urmate.tech)\n\n\
         Serves POST /v1/chat/completions, POST /v1/responses, POST /v1/messages and\n\
-        GET /v1/models on 127.0.0.1:10100, routing \"provider/model\" to any of 60+\n\
+        GET /v1/models on 127.0.0.1:20200, routing \"provider/model\" to any of 60+\n\
         provider presets with cross-format translation and tool-call passthrough.\n\
         Config: ~/.urmate-gateway/config.json (override with $URMATE_GATEWAY_HOME)."
 )]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
-    /// Port to listen on (default 10100, or $PORT)
+    /// Port to listen on (default 20200, or $PORT)
     #[arg(long, short, global = true)]
     port: Option<u16>,
     /// Host to bind (default 127.0.0.1, or $HOST)

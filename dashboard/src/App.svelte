@@ -24,7 +24,7 @@
   let data = $state(null), toastMsg = $state(''), toastErr = $state(false), toastTimer;
   let search = $state(''), pgModel = $state('');
   const meta = $derived(PAGES.find((p) => p[0] === page) || PAGES[0]);
-  const origin = location.origin.startsWith('http') ? location.origin : 'http://127.0.0.1:10100';
+  const origin = location.origin.startsWith('http') ? location.origin : 'http://127.0.0.1:20200';
 
   function go(p, model) {
     if (model) pgModel = model;

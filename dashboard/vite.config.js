@@ -8,9 +8,9 @@ export default defineConfig({
   server: {
     port: 5173,
     proxy: {
-      '/api': 'http://127.0.0.1:10100',
-      '/v1': 'http://127.0.0.1:10100',
-      '/healthz': 'http://127.0.0.1:10100'
+      '/api': 'http://127.0.0.1:20200',
+      '/v1': 'http://127.0.0.1:20200',
+      '/healthz': 'http://127.0.0.1:20200'
     }
   },
   build: { outDir: 'dist', sourcemap: false }

@@ -1,7 +1,7 @@
 """Urmate Local Gateway Python SDK — MIT (c) Gaurav Kumar Yadav, https://urmate.tech"""
 import json, urllib.request
 class GatewayClient:
-    def __init__(self, base_url="http://127.0.0.1:10100", api_key=""):
+    def __init__(self, base_url="http://127.0.0.1:20200", api_key=""):
         self.base_url = base_url.rstrip("/"); self.api_key = api_key
     def _req(self, path, body=None):
         req = urllib.request.Request(self.base_url+path, data=json.dumps(body).encode() if body else None,

@@ -5,7 +5,7 @@
 ![Dashboard](design/media-generation-ui-design-mockup-desktop-dashb-0-4db1a18e-cf0a-413b-af30-f18898031021.webp)
 
 ## Features
-- **Rust gateway** (axum/tokio) on `127.0.0.1:10100`: OpenAI Chat Completions, OpenAI Responses, Anthropic Messages, Gemini translation — streaming SSE + tool calls preserved
+- **Rust gateway** (axum/tokio) on `127.0.0.1:20200`: OpenAI Chat Completions, OpenAI Responses, Anthropic Messages, Gemini translation — streaming SSE + tool calls preserved
 - **Codex bridge**: ready-to-paste provider config (openai-chat + responses adapters), model routing, exec tool-call passthrough verified by tests
 - **61 provider presets** incl. OpenAI, Anthropic, Gemini, xAI, DeepSeek, OpenRouter, Ollama, LM Studio, MuseAI Local; model discovery
 - **Svelte dashboard**: dark black + pink/red glass design — Overview, Providers, Models, API Keys, Logs, Playground, Bridges, Settings
@@ -19,7 +19,7 @@
 ## Quick start
 ```bash
 ./scripts/install.sh   # builds Rust gateway, installs ulg
-ulg start              # gateway + dashboard http://127.0.0.1:10100
+ulg start              # gateway + dashboard http://127.0.0.1:20200
 ```
 Dev: `./scripts/dev.sh` · Build: `./scripts/build.sh`
 

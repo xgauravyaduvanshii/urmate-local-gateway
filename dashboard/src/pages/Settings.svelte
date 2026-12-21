@@ -8,7 +8,7 @@
     return {
       defaultModel: data.settings?.defaultModel || s0.defaultModel || '',
       host: s0.host || data.settings?.host || '127.0.0.1',
-      port: s0.port || data.settings?.port || 10100,
+      port: s0.port || data.settings?.port || 20200,
       logLevel: s0.logLevel || 'info'
     };
   }));

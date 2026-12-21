@@ -2,7 +2,7 @@
 
 By **Gaurav Kumar Yadav** — [urmate.tech](https://urmate.tech) · gaurav@urmate.tech · MIT
 
-A local AI provider gateway. One endpoint on `127.0.0.1:10100` speaks
+A local AI provider gateway. One endpoint on `127.0.0.1:20200` speaks
 OpenAI Chat, OpenAI Responses and Anthropic Messages, and routes
 `provider/model` to any of 61 built-in provider presets (OpenAI, Anthropic,
 Gemini, xAI, DeepSeek, Kimi, Qwen, GLM, Groq, OpenRouter, Ollama, LM Studio,
@@ -13,7 +13,7 @@ translating between dialects — streaming and tool calls included.
 
 ```sh
 cd crates
-cargo run --release -- start          # gateway + dashboard on http://127.0.0.1:10100/
+cargo run --release -- start          # gateway + dashboard on http://127.0.0.1:20200/
 # or build once:
 cargo build --release                 # binary: target/release/ulg
 ./target/release/ulg start --open
@@ -71,7 +71,7 @@ model_provider = "urmate"
 
 [model_providers.urmate]
 name = "Urmate Local Gateway"
-base_url = "http://127.0.0.1:10100/v1"
+base_url = "http://127.0.0.1:20200/v1"
 env_key = "ULG_API_KEY"
 wire_api = "responses"
 ```

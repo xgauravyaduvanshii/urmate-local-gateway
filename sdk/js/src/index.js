@@ -1,6 +1,6 @@
 // Urmate Local Gateway JS SDK — MIT (c) Gaurav Kumar Yadav, https://urmate.tech
 export class GatewayClient {
-  constructor({ baseUrl = 'http://127.0.0.1:10100', apiKey = '' } = {}) { this.baseUrl = baseUrl.replace(/\/$/,''); this.apiKey = apiKey; }
+  constructor({ baseUrl = 'http://127.0.0.1:20200', apiKey = '' } = {}) { this.baseUrl = baseUrl.replace(/\/$/,''); this.apiKey = apiKey; }
   headers() { return { 'Content-Type':'application/json', ...(this.apiKey?{Authorization:`Bearer ${this.apiKey}`}:{}) }; }
   async models() { const r = await fetch(`${this.baseUrl}/v1/models`,{headers:this.headers()}); return r.json(); }
   async chat({ model, messages, tools, stream=false, ...rest }) {

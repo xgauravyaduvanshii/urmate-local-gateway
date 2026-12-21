@@ -59,7 +59,7 @@ phases (see Roadmap), not attempt a 1:1 clone in one pass.
 
 | # | Feature (reference gateway) | Urmate Local Gateway implementation | Status |
 |---|---|---|---|
-| 1.1 | Local HTTP proxy binding loopback by default (port 10100), non-loopback requires auth | Rust backend, `127.0.0.1:10100` default, auth enforced off-loopback | implemented |
+| 1.1 | Local HTTP proxy binding loopback by default (port 20200), non-loopback requires auth | Rust backend, `127.0.0.1:20200` default, auth enforced off-loopback | implemented |
 | 1.2 | OpenAI Chat Completions inbound (`POST /v1/chat/completions`) | Rust route + canonical request model | implemented |
 | 1.3 | OpenAI Responses inbound (`POST /v1/responses`), SSE streaming | Rust route, Responses event encoder | implemented |
 | 1.4 | Anthropic Messages inbound (`POST /v1/messages`), SSE streaming | Rust route, Messages event encoder | implemented |

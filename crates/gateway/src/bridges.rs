@@ -6,7 +6,7 @@
 use serde_json::{json, Value};
 
 pub struct BridgeContext {
-    /// e.g. http://127.0.0.1:10100
+    /// e.g. http://127.0.0.1:20200
     pub origin: String,
     /// provider/model the client should request, e.g. "openai/gpt-4o"
     pub model: String,
@@ -358,7 +358,7 @@ mod tests {
 
     fn ctx() -> BridgeContext {
         BridgeContext {
-            origin: "http://127.0.0.1:10100".into(),
+            origin: "http://127.0.0.1:20200".into(),
             model: "anthropic/claude-sonnet-4-20250514".into(),
             auth_enabled: false,
         }
@@ -370,7 +370,7 @@ mod tests {
         let codex = all.iter().find(|b| b["id"] == "codex").unwrap();
         let content = codex["content"].as_str().unwrap();
         assert!(content.contains("[model_providers.urmate]"));
-        assert!(content.contains("base_url = \"http://127.0.0.1:10100/v1\""));
+        assert!(content.contains("base_url = \"http://127.0.0.1:20200/v1\""));
         assert!(content.contains("wire_api = \"responses\""));
         assert!(content.contains("env_key = \"ULG_API_KEY\""));
         assert!(content.contains("model = \"anthropic/claude-sonnet-4-20250514\""));
@@ -388,6 +388,6 @@ mod tests {
             assert!(all.iter().any(|b| b["id"] == id), "missing bridge {id}");
         }
         let claude = all.iter().find(|b| b["id"] == "claude-code").unwrap();
-        assert!(claude["content"].as_str().unwrap().contains("\"ANTHROPIC_BASE_URL\": \"http://127.0.0.1:10100\""));
+        assert!(claude["content"].as_str().unwrap().contains("\"ANTHROPIC_BASE_URL\": \"http://127.0.0.1:20200\""));
     }
 }

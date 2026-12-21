@@ -1,7 +1,7 @@
 <script>
   import { copyText } from '../lib/api.js';
   let { data, toast } = $props();
-  const origin = typeof location !== 'undefined' && location.origin.startsWith('http') ? location.origin : 'http://127.0.0.1:10100';
+  const origin = typeof location !== 'undefined' && location.origin.startsWith('http') ? location.origin : 'http://127.0.0.1:20200';
   const model = $derived(data.settings?.defaultModel || data.models.find((m) => m.enabled !== false)?.id || 'provider/model');
   let tab = $state('curl');
 

@@ -61,8 +61,8 @@ export const demoLogs = [
 ];
 
 export const demoSettings = {
-  settings: { host: '127.0.0.1', port: 10100, logLevel: 'info', defaultModel: 'ollama/llama3.1' },
-  defaultModel: 'ollama/llama3.1', host: '127.0.0.1', port: 10100, authEnabled: true
+  settings: { host: '127.0.0.1', port: 20200, logLevel: 'info', defaultModel: 'ollama/llama3.1' },
+  defaultModel: 'ollama/llama3.1', host: '127.0.0.1', port: 20200, authEnabled: true
 };
 
 export const demoReply =
