@@ -1,0 +1,1 @@
+{"$schema":"https://schema.tauri.app/config/2","productName":"Urmate Local Gateway","version":"0.2.0","identifier":"tech.urmate.gateway","build":{"frontendDist":"../../dashboard/dist"},"app":{"windows":[{"title":"Urmate Local Gateway","width":1280,"height":860}]},"bundle":{"active":true,"targets":"all"}}

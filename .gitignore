@@ -1,8 +1,7 @@
+target/
 node_modules/
-.urmate-gateway/
-config.json
-usage.json
+dist/
 *.log
 .env
+config.json
 .DS_Store
-generated/

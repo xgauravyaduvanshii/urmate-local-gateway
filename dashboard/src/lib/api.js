@@ -1,0 +1,169 @@
+// Same-origin API client for Urmate Local Gateway.
+// Every read falls back to labelled demo data when the API is unreachable,
+// so the UI always renders. Mutations throw in live mode; in demo mode the
+// caller applies them locally.
+import { demoProviders, demoPresets, demoOverview, demoKeys, demoLogs, demoSettings } from './demo.js';
+
+export const state = { demo: false };
+
+async function req(path, opts = {}) {
+  const res = await fetch(path, {
+    headers: { 'content-type': 'application/json', ...(opts.headers || {}) },
+    ...opts
+  });
+  const text = await res.text();
+  let data = null;
+  try { data = text ? JSON.parse(text) : null; } catch { /* non-JSON */ }
+  if (!res.ok) {
+    const msg = data?.error?.message || data?.message || `HTTP ${res.status}`;
+    const e = new Error(msg); e.status = res.status; throw e;
+  }
+  return data;
+}
+const get = (p) => req(p);
+const send = (method, p, body) => req(p, { method, body: body === undefined ? undefined : JSON.stringify(body) });
+
+export const fmt = (n) => (n == null || isNaN(n) ? '—' : Number(n).toLocaleString('en-US'));
+export const compact = (n) => {
+  if (n == null || isNaN(n)) return '—';
+  if (Math.abs(n) >= 1e6) return (n / 1e6).toFixed(2).replace(/\.?0+$/, '') + 'M';
+  if (Math.abs(n) >= 1e3) return (n / 1e3).toFixed(1).replace(/\.0$/, '') + 'k';
+  return String(n);
+};
+export const ago = (ts) => {
+  if (!ts) return '';
+  const s = Math.max(0, (Date.now() - new Date(ts).getTime()) / 1000);
+  if (s < 60) return 'just now';
+  if (s < 3600) return `${Math.floor(s / 60)}m ago`;
+  if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
+  return `${Math.floor(s / 86400)}d ago`;
+};
+export async function copyText(t) {
+  try { await navigator.clipboard.writeText(t); return true; }
+  catch {
+    const ta = document.createElement('textarea');
+    ta.value = t; document.body.appendChild(ta); ta.select();
+    let ok = false; try { ok = document.execCommand('copy'); } catch { /* noop */ }
+    ta.remove(); return ok;
+  }
+}
+
+function normalizeOverview(raw, status, usage) {
+  const u = usage || raw || {};
+  const totals = u.totals || u;
+  const byModel = u.byModel || {};
+  const topModels = (u.topModels || Object.entries(byModel)
+    .map(([id, v]) => ({ id, requests: v.requests || 0, totalTokens: v.totalTokens || 0 }))
+    .sort((a, b) => b.requests - a.requests).slice(0, 6));
+  const requests = totals.requests ?? u.requests ?? 0;
+  const errors = totals.errors ?? u.errors ?? 0;
+  return {
+    requests, errors,
+    totalTokens: totals.totalTokens ?? u.totalTokens ?? 0,
+    promptTokens: totals.promptTokens ?? u.promptTokens ?? 0,
+    completionTokens: totals.completionTokens ?? u.completionTokens ?? 0,
+    avgLatencyMs: totals.avgLatencyMs ?? u.avgLatencyMs ?? 0,
+    successRate: requests ? Math.round(((requests - errors) / requests) * 1000) / 10 : 100,
+    uptimeSeconds: status?.uptimeSeconds ?? u.uptimeSeconds ?? null,
+    version: status?.version || u.version || '',
+    series: (u.series || []).map((d) => ({
+      label: d.label || (d.date ? d.date.slice(5) : ''),
+      requests: d.requests || 0, totalTokens: d.totalTokens || 0
+    })),
+    topModels,
+    recent: (u.recent || u.entries || []).slice(0, 8).map((e) => ({
+      ts: e.ts, method: e.method || 'POST',
+      path: e.path || (e.clientFormat === 'anthropic' ? '/v1/messages' : e.clientFormat === 'responses' ? '/v1/responses' : '/v1/chat/completions'),
+      model: e.displayModel || e.model || null, status: e.status ?? 200, latencyMs: e.latencyMs
+    }))
+  };
+}
+
+export async function loadAll() {
+  try {
+    const [providersRes, modelsRes, keysRes, logsRes, settingsRes, presetsRes] = await Promise.all([
+      get('/api/providers'), get('/api/models'), get('/api/keys'),
+      get('/api/logs?limit=200'), get('/api/settings'), get('/api/presets').catch(() => null)
+    ]);
+    // Overview: prefer /api/overview, else compose /api/status + /api/usage.
+    let overview;
+    try { overview = normalizeOverview(await get('/api/overview')); }
+    catch {
+      const [status, usage] = await Promise.all([
+        get('/api/status').catch(() => null), get('/api/usage').catch(() => null)
+      ]);
+      overview = normalizeOverview(null, status, usage);
+    }
+    let bridges = null;
+    try { bridges = await get('/api/bridges'); } catch { bridges = null; }
+    state.demo = false;
+    return {
+      demo: false, overview, bridges,
+      providers: providersRes.providers || [],
+      presets: presetsRes?.presets || providersRes.presets || [],
+      models: modelsRes.models || modelsRes.data || [],
+      keys: keysRes.keys || [], authEnabled: !!keysRes.authEnabled,
+      logs: logsRes.logs || [],
+      settings: settingsRes
+    };
+  } catch {
+    state.demo = true;
+    return {
+      demo: true, overview: demoOverview, bridges: null,
+      providers: structuredClone(demoProviders),
+      presets: structuredClone(demoPresets),
+      models: demoProviders.flatMap((p) => p.models.map((m) => ({
+        id: `${p.id}/${m}`, model: m, providerId: p.id, providerName: p.name, adapter: p.adapter, enabled: p.enabled
+      }))),
+      keys: structuredClone(demoKeys), authEnabled: true,
+      logs: structuredClone(demoLogs), settings: structuredClone(demoSettings)
+    };
+  }
+}
+
+export const api = {
+  createProvider: (body) => send('POST', '/api/providers', body),
+  updateProvider: (id, body) => send('PUT', `/api/providers/${encodeURIComponent(id)}`, body),
+  deleteProvider: (id) => send('DELETE', `/api/providers/${encodeURIComponent(id)}`),
+  testProvider: (id, body = {}) => send('POST', `/api/providers/${encodeURIComponent(id)}/test`, body),
+  testUnsaved: (body) => send('POST', '/api/providers/test', body),
+  createKey: (body = {}) => send('POST', '/api/keys', body),
+  deleteKey: (id) => send('DELETE', `/api/keys/${encodeURIComponent(id)}`),
+  saveSettings: (body) => send('PUT', '/api/settings', body),
+  logs: () => get('/api/logs?limit=200')
+};
+
+/** Stream a chat completion; onToken(text) per delta. Throws on HTTP error. */
+export async function streamChat({ model, messages, temperature, apiKey, signal, onToken }) {
+  const res = await fetch('/v1/chat/completions', {
+    method: 'POST', signal,
+    headers: { 'content-type': 'application/json', ...(apiKey ? { authorization: `Bearer ${apiKey}` } : {}) },
+    body: JSON.stringify({ model, messages, temperature, stream: true })
+  });
+  if (!res.ok) {
+    let msg = `HTTP ${res.status}`;
+    try { const d = await res.json(); msg = d?.error?.message || msg; } catch { /* noop */ }
+    throw new Error(msg);
+  }
+  const reader = res.body.getReader();
+  const dec = new TextDecoder();
+  let buf = '';
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buf += dec.decode(value, { stream: true });
+    const lines = buf.split('\n'); buf = lines.pop();
+    for (const line of lines) {
+      const t = line.trim();
+      if (!t.startsWith('data:')) continue;
+      const payload = t.slice(5).trim();
+      if (payload === '[DONE]') return;
+      try {
+        const j = JSON.parse(payload);
+        const delta = j.choices?.[0]?.delta?.content || j.choices?.[0]?.text || '';
+        if (delta) onToken(delta);
+        if (j.error?.message) throw new Error(j.error.message);
+      } catch (e) { if (e instanceof SyntaxError) continue; throw e; }
+    }
+  }
+}

@@ -1,0 +1,1 @@
+{"author":"Gaurav Kumar Yadav <gaurav@urmate.tech>","description":"JavaScript/TypeScript SDK for Urmate Local Gateway — local AI gateway & universal LLM proxy by Gaurav Kumar Yadav (urmate.tech)","homepage":"https://urmate.tech","license":"MIT","main":"src/index.js","name":"@urmate/local-gateway-sdk","type":"module","types":"src/index.d.ts","version":"0.2.0"}

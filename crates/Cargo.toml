@@ -1,0 +1,6 @@
+[workspace]
+resolver = "2"
+members = ["gateway"]
+
+[profile.release]
+opt-level = 3
