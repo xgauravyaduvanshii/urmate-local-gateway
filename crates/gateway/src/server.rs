@@ -72,6 +72,7 @@ pub struct AppState {
     pub wrr: Mutex<HashMap<String, Vec<i64>>>,
     pub oauth_pending: Mutex<HashMap<String, OAuthPending>>,
     pub sessions: Mutex<Vec<Value>>,
+    pub batch2: crate::batch2::Batch2State,
 }
 
 impl AppState {
@@ -96,18 +97,32 @@ impl AppState {
             })
             .unwrap_or_default();
         let connect_timeout = Duration::from_millis(cfg.settings.connect_timeout_ms.max(1));
+        // Byte budgets (1.18) from config memory section.
+        usage.set_budgets(
+            cfg.memory.get("usageBudgetBytes").and_then(|v| v.as_u64()).map(|v| v as usize),
+            cfg.memory.get("logsBudgetBytes").and_then(|v| v.as_u64()).map(|v| v as usize),
+        );
+        let sessions_budget = cfg.memory.get("sessionsBudgetBytes")
+            .and_then(|v| v.as_u64()).unwrap_or(1024 * 1024) as usize;
+        let mut sessions = sessions;
+        while sessions.len() > 500
+            || (sessions.iter().map(|v| v.to_string().len() + 1).sum::<usize>() > sessions_budget
+                && sessions.len() > 1)
+        {
+            sessions.remove(0);
+        }
+        let client = crate::upstream::proxied_client(&cfg, connect_timeout);
+        let batch2 = crate::batch2::Batch2State::new(&home);
         Arc::new(AppState {
             inner: Mutex::new(Inner { cfg, cfg_mtime, usage }),
-            client: reqwest::Client::builder()
-                .connect_timeout(connect_timeout)
-                .build()
-                .unwrap_or_else(|_| reqwest::Client::new()),
+            client,
             home,
             started: Instant::now(),
             key_pool: Mutex::new(KeyPool::default()),
             wrr: Mutex::new(HashMap::new()),
             oauth_pending: Mutex::new(HashMap::new()),
             sessions: Mutex::new(sessions),
+            batch2,
         })
     }
 
@@ -124,13 +139,19 @@ impl AppState {
             .ok();
         if mtime.is_some() && mtime != inner.cfg_mtime {
             if let Ok(cfg) = load_config_from(&self.home) {
+                inner.usage.set_budgets(
+                    cfg.memory.get("usageBudgetBytes").and_then(|v| v.as_u64()).map(|v| v as usize),
+                    cfg.memory.get("logsBudgetBytes").and_then(|v| v.as_u64()).map(|v| v as usize),
+                );
                 inner.cfg = cfg;
                 inner.cfg_mtime = mtime;
+                self.batch2.bump_generation();
             }
         }
     }
 
     pub(crate) fn persist(&self, inner: &mut Inner) {
+        self.batch2.bump_generation();
         if let Ok(cfg) = save_config_to(&self.home, &inner.cfg) {
             inner.cfg = cfg;
             inner.cfg_mtime = std::fs::metadata(config_path_in(&self.home))
@@ -395,7 +416,7 @@ fn resolve_single(
     Ok((provider, model, display))
 }
 
-fn check_auth(cfg: &Config, headers: &HeaderMap) -> bool {
+pub(crate) fn check_auth(cfg: &Config, headers: &HeaderMap) -> bool {
     if cfg.api_keys.is_empty() {
         return true;
     }
@@ -475,6 +496,8 @@ pub(crate) fn status_payload(state: &AppState, inner: &Inner) -> Value {
         "authEnabled": !inner.cfg.api_keys.is_empty(),
         "adminAuthEnabled": !inner.cfg.admin_keys.is_empty(),
         "combos": inner.cfg.combos.len(),
+        "generation": state.batch2.generation(),
+        "websocket": "/v1/responses/ws",
         "ready": inner.cfg.providers.iter().any(|p| p.enabled),
         "time": now_iso(),
     })
@@ -502,7 +525,7 @@ fn settings_payload(state: &AppState, inner: &Inner) -> Value {
     })
 }
 
-fn origin_for(inner: &Inner, headers: &HeaderMap) -> String {
+pub(crate) fn origin_for(inner: &Inner, headers: &HeaderMap) -> String {
     if let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
         if !host.is_empty() {
             return format!("http://{host}");
@@ -516,7 +539,7 @@ fn origin_for(inner: &Inner, headers: &HeaderMap) -> String {
     format!("http://{}:{}", host, inner.cfg.settings.port)
 }
 
-fn default_bridge_model(cfg: &Config, requested: Option<&str>) -> String {
+pub(crate) fn default_bridge_model(cfg: &Config, requested: Option<&str>) -> String {
     if let Some(m) = requested {
         if !m.trim().is_empty() {
             return m.trim().to_string();
@@ -547,6 +570,8 @@ pub(crate) struct RecordCtx {
     combo: Option<String>,
     capture_sessions: bool,
     prompt_preview: String,
+    fingerprint: String,
+    sidecar: String,
 }
 
 impl RecordCtx {
@@ -613,6 +638,27 @@ impl RecordCtx {
             entry["error"] = json!(e);
             entry["errorCode"] = json!(error_code(status, e));
         }
+        if let Some(combo) = &self.combo {
+            if let Ok(mut spent) = state.batch2.combo_spent.lock() {
+                let slot = spent.entry(combo.clone()).or_insert((0, 0.0));
+                slot.0 += total;
+                slot.1 += cost.unwrap_or(0.0);
+            }
+        }
+        // Protocol trace DTO + debug ring (1.26 / 8.6), no prompt bodies.
+        let trace = json!({
+            "id": crate::util::uid("trace"), "ts": now_iso(),
+            "format": self.format.as_str(), "provider": self.provider_id,
+            "model": self.model, "displayModel": self.display_model,
+            "status": status, "latencyMs": self.started.elapsed().as_millis() as i64,
+            "stream": self.stream, "fingerprint": self.fingerprint,
+            "sidecar": if self.sidecar.is_empty() { Value::Null } else { json!(self.sidecar) },
+            "combo": self.combo, "errorCode": error.map(|e| error_code(status, e)),
+        });
+        state.batch2.push_trace(trace.clone());
+        let budget = state.with_inner(|inner| inner.cfg.memory.get("debugBudgetBytes")
+            .and_then(|v| v.as_u64()).unwrap_or(512 * 1024) as usize);
+        state.batch2.push_debug(trace, budget);
         state.with_inner(|inner| inner.usage.record(entry));
         if self.capture_sessions {
             let session = json!({
@@ -628,9 +674,11 @@ impl RecordCtx {
             });
             if let Ok(mut sessions) = state.sessions.lock() {
                 sessions.push(session.clone());
-                if sessions.len() > 500 {
-                    let excess = sessions.len() - 500;
-                    sessions.drain(..excess);
+                while sessions.len() > 500
+                    || (sessions.iter().map(|v| v.to_string().len() + 1).sum::<usize>() > 1024 * 1024
+                        && sessions.len() > 1)
+                {
+                    sessions.remove(0);
                 }
             }
             use std::io::Write;
@@ -680,6 +728,25 @@ pub(crate) fn ordered_keys(state: &AppState, provider: &Provider) -> Vec<Option<
 }
 
 pub(crate) fn mark_key_cooldown(state: &AppState, provider_id: &str, key: &Option<String>, status: u16) {
+    // Auto-pause (2.14): repeated 429/401 pauses the whole account.
+    if matches!(status, 401 | 403 | 429) {
+        let (threshold, pause_seconds) = state.with_inner(|inner| (
+            inner.cfg.advanced.get("autoPauseThreshold").and_then(|v| v.as_u64()).unwrap_or(3) as u32,
+            inner.cfg.advanced.get("autoPauseSeconds").and_then(|v| v.as_i64()).unwrap_or(300),
+        ));
+        if threshold > 0 {
+            if let Ok(mut failures) = state.batch2.account_failures.lock() {
+                let count = failures.entry(provider_id.to_string()).or_insert(0);
+                *count += 1;
+                if *count >= threshold {
+                    if let Ok(mut paused) = state.batch2.account_paused.lock() {
+                        paused.insert(provider_id.to_string(),
+                                      crate::util::now_unix() + pause_seconds);
+                    }
+                }
+            }
+        }
+    }
     let Some(key) = key else { return };
     let cooldown = match status {
         429 => Duration::from_secs(60),
@@ -694,7 +761,7 @@ pub(crate) fn mark_key_cooldown(state: &AppState, provider_id: &str, key: &Optio
     }
 }
 
-fn attempt_opts(
+pub(crate) fn attempt_opts(
     cfg: &Config,
     provider: &Provider,
     key: &Option<String>,
@@ -717,6 +784,165 @@ fn attempt_opts(
     }
 }
 
+// ---------- batch2 completion helpers ----------
+
+fn cfg_bool(map: &std::collections::BTreeMap<String, Value>, key: &str) -> bool {
+    map.get(key).and_then(|v| v.as_bool()).unwrap_or(false)
+}
+
+/// Direct (non-recursive) call to a configured provider/model, used for
+/// sidecars, decision routing and advisor-style pre-calls.
+async fn direct_model_call(
+    state: &AppState,
+    cfg: &Config,
+    requested: &str,
+    system: &str,
+    messages: Vec<Message>,
+    plugin_headers: &[(String, String)],
+) -> Result<String, String> {
+    let (provider, model, display) =
+        resolve_route(cfg, requested).map_err(|e| e.message)?;
+    let canonical = CanonicalRequest {
+        model: display,
+        system: system.to_string(),
+        messages,
+        ..Default::default()
+    };
+    let mut last = String::new();
+    for key in ordered_keys(state, &provider) {
+        let opts = attempt_opts(cfg, &provider, &key, false, plugin_headers);
+        match call_upstream_opts(&state.client, &provider, &canonical, &model, &opts).await {
+            Ok(data) => {
+                let parsed = parse_upstream_response(&provider.adapter, &data, &model);
+                state.with_inner(|inner| inner.usage.record(json!({
+                    "clientFormat": "sidecar", "provider": provider.id, "model": model,
+                    "displayModel": format!("{}/{}", provider.id, model), "status": 200,
+                    "promptTokens": parsed.usage.as_ref().map(|u| u.prompt_tokens).unwrap_or(0),
+                    "completionTokens": parsed.usage.as_ref().map(|u| u.completion_tokens).unwrap_or(0),
+                    "totalTokens": parsed.usage.as_ref().map(|u| u.total_tokens).unwrap_or(0)})));
+                return Ok(parsed.text);
+            }
+            Err(e) => {
+                mark_key_cooldown(state, &provider.id, &key, e.status);
+                last = e.message;
+            }
+        }
+    }
+    Err(last)
+}
+
+fn last_user_text(canonical: &CanonicalRequest) -> String {
+    canonical.messages.iter().rev()
+        .filter(|m| m.role == "user")
+        .flat_map(|m| m.content.iter())
+        .filter_map(|p| if let Part::Text(t) = p { Some(t.clone()) } else { None })
+        .collect::<Vec<_>>().join("\n")
+}
+
+fn wants_web_search(body: &Value, canonical: &CanonicalRequest) -> bool {
+    let raw = body.to_string().to_lowercase();
+    raw.contains("web_search") || raw.contains("web-search")
+        || canonical.tools.iter().any(|t| {
+            let n = t.name.to_lowercase();
+            n.contains("web_search") || n == "search" || n.contains("browse")
+        })
+        || body.get("metadata").and_then(|m| m.get("webSearch")).and_then(|v| v.as_bool()).unwrap_or(false)
+}
+
+/// Sidecar wiring (1.10/1.11/1.22): when the target model lacks vision /
+/// web-search capability and the opt-in sidecar is configured, pre-call
+/// the sidecar and inject its result. Fail-open unless sidecarStrict.
+/// Returns (annotations, used_kinds).
+async fn apply_sidecars(
+    state: &AppState,
+    cfg: &Config,
+    body: &Value,
+    canonical: &mut CanonicalRequest,
+    target: &(Provider, String, String),
+    plugin_headers: &[(String, String)],
+) -> (Vec<Value>, Vec<String>) {
+    let mut annotations: Vec<Value> = Vec::new();
+    let mut used: Vec<String> = Vec::new();
+    let enabled = cfg.sidecar.enabled || cfg_bool(&cfg.advanced, "sidecarAuto");
+    if !enabled {
+        return (annotations, used);
+    }
+    let (provider, model, display) = target;
+    // Vision: images present, target lacks vision, sidecar configured.
+    let auto_vision = cfg.sidecar.auto_vision || cfg_bool(&cfg.advanced, "sidecarVision");
+    if auto_vision && !cfg.sidecar.vision_model.is_empty()
+        && cfg.sidecar.vision_model != *display
+        && !crate::features::model_capability(provider, model, "vision")
+    {
+        let mut images: Vec<Part> = Vec::new();
+        for msg in &canonical.messages {
+            for part in &msg.content {
+                if matches!(part, Part::Image { .. }) && images.len() < 4 {
+                    images.push(part.clone());
+                }
+            }
+        }
+        if !images.is_empty() {
+            let mut parts = vec![Part::Text(
+                "Describe each image in detail for a text-only model. Include all visible text.".into())];
+            parts.extend(images);
+            match direct_model_call(state, cfg, &cfg.sidecar.vision_model,
+                "You are a vision sidecar. Answer about the image precisely.",
+                vec![Message { role: "user".into(), content: parts }], plugin_headers).await {
+                Ok(description) => {
+                    for msg in canonical.messages.iter_mut() {
+                        for part in msg.content.iter_mut() {
+                            if matches!(part, Part::Image { .. }) {
+                                *part = Part::Text(format!("[image description from vision sidecar: {description}]"));
+                            }
+                        }
+                    }
+                    used.push("vision".into());
+                }
+                Err(e) => {
+                    state.with_inner(|inner| inner.usage.log("warn",
+                        &format!("Vision sidecar failed (fail-open): {e}"), json!({})));
+                }
+            }
+        }
+    }
+    // Web search: requested, target lacks it, sidecar configured.
+    let auto_search = cfg.sidecar.auto_search || cfg_bool(&cfg.advanced, "sidecarSearch");
+    if auto_search && !cfg.sidecar.search_model.is_empty()
+        && cfg.sidecar.search_model != *display
+        && wants_web_search(body, canonical)
+        && !crate::features::model_capability(provider, model, "webSearch")
+    {
+        let query = last_user_text(canonical);
+        if !query.trim().is_empty() {
+            match direct_model_call(state, cfg, &cfg.sidecar.search_model,
+                "You are a web-search sidecar. Answer with current information and cite source URLs inline.",
+                vec![Message { role: "user".into(),
+                               content: vec![Part::Text(query)] }], plugin_headers).await {
+                Ok(findings) => {
+                    annotations = crate::features::citations_from_text(&findings);
+                    canonical.system = [
+                        canonical.system.clone(),
+                        format!("Web search results (cite sources in your answer):\n{findings}"),
+                    ].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join("\n\n");
+                    // The search tool is now satisfied; drop it so the
+                    // target model does not try to call it again.
+                    canonical.tools.retain(|t| {
+                        let n = t.name.to_lowercase();
+                        !(n.contains("web_search") || n == "search" || n.contains("browse"))
+                    });
+                    used.push("search".into());
+                }
+                Err(e) => {
+                    state.with_inner(|inner| inner.usage.log("warn",
+                        &format!("Search sidecar failed (fail-open): {e}"), json!({})));
+                }
+            }
+        }
+    }
+    (annotations, used)
+}
+
 async fn handle_completion(
     state: Arc<AppState>,
     format: ClientFormat,
@@ -726,7 +952,86 @@ async fn handle_completion(
     handle_completion_ex(state, format, headers, bytes, None, None).await
 }
 
+/// Idempotency / replay-refusal wrapper (1.20): an Idempotency-Key is
+/// reserved before any upstream call; a duplicate with the same body
+/// replays the stored terminal verdict (non-stream) or is refused with
+/// 409 (stream / in-flight) — the upstream is never re-sent to. Same key
+/// with a different body is a 409 conflict.
 async fn handle_completion_ex(
+    state: Arc<AppState>,
+    format: ClientFormat,
+    headers: HeaderMap,
+    bytes: Bytes,
+    model_override: Option<String>,
+    stream_override: Option<bool>,
+) -> Response {
+    let idem_key = headers.get("idempotency-key")
+        .or_else(|| headers.get("x-idempotency-key"))
+        .and_then(|v| v.to_str().ok()).map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    let Some(idem_key) = idem_key else {
+        return handle_completion_inner(state, format, headers, bytes, model_override, stream_override).await;
+    };
+    // Auth first: never replay to an unauthenticated caller.
+    let authed = state.with_inner(|inner| check_auth(&inner.cfg, &headers));
+    if !authed {
+        return json_response(401, build_client_error(format, 401, "Invalid or missing gateway API key."));
+    }
+    let hash = crate::features::hex_bytes(&crate::features::sha256(
+        format!("{}|{:?}|", format.as_str(), model_override).as_bytes()
+            .iter().chain(bytes.iter()).cloned().collect::<Vec<u8>>().as_slice()));
+    let stream_wanted = stream_override.unwrap_or_else(|| {
+        serde_json::from_slice::<Value>(&bytes).ok()
+            .and_then(|b| b.get("stream").and_then(|v| v.as_bool())).unwrap_or(false)
+    });
+    {
+        let mut store = state.batch2.idem.lock().expect("idem lock");
+        store.retain(|_, r| r.created.elapsed() < Duration::from_secs(86_400));
+        if let Some(existing) = store.get(&idem_key) {
+            if existing.hash != hash {
+                return json_response(409, build_client_error(format, 409,
+                    "Idempotency-Key was already used with a different request body; refusing to replay."));
+            }
+            if let Some(body) = &existing.body {
+                return json_response_headers(existing.status, body.clone(),
+                    &[("x-ulg-idempotent-replay", "true".to_string())]);
+            }
+            return json_response(409, json!({"error": {
+                "message": "Duplicate request refused: this Idempotency-Key already reached a terminal verdict (or is in flight); the upstream was not re-sent to.",
+                "type": "invalid_request_error", "code": 409,
+                "errorCode": "replay_refused",
+                "terminalStatus": existing.status, "terminal": existing.terminal}}));
+        }
+        store.insert(idem_key.clone(), crate::batch2::IdemRecord {
+            hash: hash.clone(), status: 0, body: None, terminal: false, created: Instant::now(),
+        });
+    }
+    let response = handle_completion_inner(state.clone(), format, headers, bytes,
+                                           model_override, stream_override).await;
+    let status = response.status().as_u16();
+    if stream_wanted && status == 200 {
+        // Terminal verdict recorded at stream start; duplicates refused.
+        if let Ok(mut store) = state.batch2.idem.lock() {
+            if let Some(record) = store.get_mut(&idem_key) {
+                record.status = status;
+                record.terminal = true;
+            }
+        }
+        return response;
+    }
+    let (parts, body) = response.into_parts();
+    let collected = axum::body::to_bytes(body, MAX_BODY).await.unwrap_or_default();
+    if let Ok(mut store) = state.batch2.idem.lock() {
+        if let Some(record) = store.get_mut(&idem_key) {
+            record.status = status;
+            record.terminal = true;
+            record.body = serde_json::from_slice::<Value>(&collected).ok();
+        }
+    }
+    Response::from_parts(parts, Body::from(collected))
+}
+
+async fn handle_completion_inner(
     state: Arc<AppState>,
     format: ClientFormat,
     headers: HeaderMap,
@@ -773,7 +1078,7 @@ async fn handle_completion_ex(
             plugin_upstream_headers(&inner.cfg, &state.home),
         ))
     });
-    let (attempts, combo, cfg, plugin_headers) = match snapshot {
+    let (mut attempts, combo, cfg, plugin_headers) = match snapshot {
         Ok(v) => v,
         Err(e) => {
             state.with_inner(|inner| {
@@ -794,6 +1099,126 @@ async fn handle_completion_ex(
             return json_response(e.status, build_client_error(format, e.status, &e.message));
         }
     };
+
+    // Combo budget (2.17): refuse before spending when budget is exhausted.
+    if let Some(combo_id) = &combo {
+        if let Some(combo_cfg) = cfg.combos.iter().find(|c| &c.id == combo_id) {
+            let spent = state.batch2.combo_spent.lock()
+                .map(|m| m.get(combo_id).copied().unwrap_or((0, 0.0))).unwrap_or((0, 0.0));
+            if (combo_cfg.budget_tokens > 0 && spent.0 >= combo_cfg.budget_tokens)
+                || (combo_cfg.budget_usd > 0.0 && spent.1 >= combo_cfg.budget_usd) {
+                return json_response(429, build_client_error(format, 429,
+                    &format!("Combo \"{combo_id}\" budget exhausted ({} tokens, ${:.4} spent)", spent.0, spent.1)));
+            }
+        }
+    }
+    // Account pause / combo cooldown filtering (2.14 / 2.17): skip paused
+    // or cooled targets when alternatives exist; all paused = 503.
+    {
+        let now = Instant::now();
+        let cooled = |display: &str| state.batch2.combo_cooldown.lock()
+            .map(|m| m.get(display).map(|until| *until > now).unwrap_or(false)).unwrap_or(false);
+        let usable: Vec<_> = attempts.iter()
+            .filter(|(p, _, d)| !crate::batch2::provider_paused(&state, p) && !cooled(d))
+            .cloned().collect();
+        if usable.is_empty() && !attempts.is_empty() {
+            return json_response(503, build_client_error(format, 503,
+                "All routed accounts are paused or in combo cooldown; resume an account or wait for cooldown."));
+        }
+        if !usable.is_empty() && usable.len() < attempts.len() {
+            attempts = usable;
+        }
+    }
+    // Account-pool placement (2.13).
+    if attempts.len() > 1 {
+        if let Some(pool_id) = attempts.first().map(|(p, _, _)| p.account_pool.clone())
+            .filter(|id| !id.is_empty()) {
+            if let Some(pool) = cfg.account_pools.iter()
+                .find(|p| p.get("id").and_then(|v| v.as_str()) == Some(pool_id.as_str())) {
+                let policy = pool.get("policy").and_then(|v| v.as_str()).unwrap_or("round_robin");
+                let weights: Vec<u32> = attempts.iter().map(|(p, _, _)| p.weight).collect();
+                let usage: Vec<i64> = attempts.iter().map(|(p, _, _)| {
+                    state.batch2.account_failures.lock()
+                        .map(|m| m.get(&p.id).copied().unwrap_or(0) as i64).unwrap_or(0)
+                }).collect();
+                let cursor = {
+                    let mut pool_state = state.key_pool.lock().expect("key pool lock");
+                    let entry = pool_state.counters.entry(format!("pool:{pool_id}")).or_insert(0);
+                    let cursor = *entry;
+                    *entry = entry.wrapping_add(1);
+                    cursor
+                };
+                let order = crate::batch2::placement_order(policy, &weights, &usage, cursor);
+                attempts = order.into_iter().map(|i| attempts[i].clone()).collect();
+            }
+        }
+    }
+    // Fallback policy (2.20, opt-in): appended attempts, tried on failure.
+    let fallback_enabled = cfg_bool(&cfg.fallback_policy, "enabled");
+    if fallback_enabled {
+        if let Some(models) = cfg.fallback_policy.get("models").and_then(|v| v.as_array()) {
+            for m in models.iter().filter_map(|v| v.as_str()) {
+                if let Ok(route) = resolve_route(&cfg, m) {
+                    if !attempts.iter().any(|(_, _, d)| d == &route.2) {
+                        attempts.push(route);
+                    }
+                }
+            }
+        }
+    }
+    // Decision-model routing (2.18, opt-in, fail-open).
+    if cfg_bool(&cfg.decision_routing, "enabled") {
+        if let Some(decision_model) = cfg.decision_routing.get("model")
+            .and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+            let candidates: Vec<String> = cfg.decision_routing.get("candidates")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
+                .filter(|c: &Vec<String>| !c.is_empty())
+                .unwrap_or_else(|| attempts.iter().map(|(_, _, d)| d.clone()).collect());
+            let prompt = format!(
+                "Pick the best model for this request. Reply with exactly one model id from: {}.\nRequest: {}",
+                candidates.join(", "), last_user_text(&canonical).chars().take(1000).collect::<String>());
+            let decision = tokio::time::timeout(Duration::from_secs(15),
+                direct_model_call(&state, &cfg, decision_model,
+                    "You are a routing decision model. Reply with one model id only.",
+                    vec![Message { role: "user".into(), content: vec![Part::Text(prompt)] }],
+                    &plugin_headers)).await;
+            if let Ok(Ok(choice)) = decision {
+                if let Some(chosen) = candidates.iter().find(|c| choice.contains(c.as_str())) {
+                    if let Some(pos) = attempts.iter().position(|(_, _, d)| d == chosen) {
+                        let route = attempts.remove(pos);
+                        attempts.insert(0, route);
+                    } else if let Ok(route) = resolve_route(&cfg, chosen) {
+                        attempts.insert(0, route);
+                    }
+                }
+            }
+            // Any failure: fail open with the original order.
+        }
+    }
+    // Upload reduction (1.21, opt-in).
+    let mut upload_note = String::new();
+    if cfg_bool(&cfg.upload_reduction, "enabled") || cfg_bool(&cfg.advanced, "uploadReduction") {
+        let keep_images = cfg.upload_reduction.get("keepImages")
+            .and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+        let tool_max = cfg.upload_reduction.get("toolResultMaxChars")
+            .and_then(|v| v.as_u64()).unwrap_or(2000) as usize;
+        let keep_recent = cfg.upload_reduction.get("keepRecentMessages")
+            .and_then(|v| v.as_u64()).unwrap_or(4) as usize;
+        let (slimmed, cut) = crate::features::slim_upload(&mut canonical, keep_images, tool_max, keep_recent);
+        if slimmed > 0 || cut > 0 {
+            upload_note = format!("images:{slimmed},toolCharsCut:{cut}");
+        }
+    }
+    // Sidecar pre-calls (1.10/1.11) + citation annotations (1.22).
+    let (annotations, sidecar_used) = match attempts.first().cloned() {
+        Some(target) => apply_sidecars(&state, &cfg, &body, &mut canonical, &target, &plugin_headers).await,
+        None => (Vec::new(), Vec::new()),
+    };
+    let sidecar_note = sidecar_used.join(",");
+    let request_fingerprint = crate::batch2::fingerprint(
+        format.as_str(), &canonical.model, &canonical.system,
+        &canonical.tools.iter().map(|t| t.name.clone()).collect::<Vec<_>>());
 
     // Structured-output emulation: optional JSON-only system instruction.
     let emulation = cfg
@@ -839,6 +1264,8 @@ async fn handle_completion_ex(
                 combo: combo.clone(),
                 capture_sessions: cfg.capture_sessions,
                 prompt_preview: prompt_preview.clone(),
+                fingerprint: request_fingerprint.clone(),
+                sidecar: sidecar_note.clone(),
             };
             let opts = attempt_opts(&cfg, provider, key, canonical.stream, &plugin_headers);
 
@@ -859,6 +1286,38 @@ async fn handle_completion_ex(
                                 total_tokens: prompt_estimate + completion,
                             });
                         }
+                        // Max-output recovery (1.23, opt-in continuation).
+                        let recovery_enabled = cfg_bool(&cfg.max_output_recovery, "enabled")
+                            || cfg_bool(&cfg.advanced, "maxOutputRecovery");
+                        let max_rounds = cfg.max_output_recovery.get("maxContinuations")
+                            .and_then(|v| v.as_u64()).unwrap_or(1).min(5);
+                        let mut rounds = 0u64;
+                        while recovery_enabled && rounds < max_rounds
+                            && parsed.finish_reason == "length" && parsed.tool_calls.is_empty() {
+                            rounds += 1;
+                            let mut continuation = canonical.clone();
+                            continuation.messages.push(Message {
+                                role: "assistant".into(),
+                                content: vec![Part::Text(parsed.text.clone())],
+                            });
+                            continuation.messages.push(Message {
+                                role: "user".into(),
+                                content: vec![Part::Text(
+                                    "Continue exactly where you left off. Do not repeat earlier text.".into())],
+                            });
+                            match call_upstream_opts(&state.client, provider, &continuation, model, &opts).await {
+                                Ok(more_data) => {
+                                    let more = parse_upstream_response(&provider.adapter, &more_data, model);
+                                    parsed.text.push_str(&more.text);
+                                    parsed.finish_reason = more.finish_reason;
+                                    if let (Some(u), Some(mu)) = (&mut parsed.usage, &more.usage) {
+                                        u.completion_tokens += mu.completion_tokens;
+                                        u.total_tokens += mu.total_tokens;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
                         let structured = validate_structured(
                             &parsed.text,
                             canonical.response_format.as_ref(),
@@ -876,19 +1335,34 @@ async fn handle_completion_ex(
                             None,
                             structured_valid,
                         );
+                        let mut response_value = build_client_response(format, &parsed, display_model);
+                        crate::features::repair_citations(format.as_str(), &mut response_value, &annotations);
                         return json_response_headers(
                             200,
-                            build_client_response(format, &parsed, display_model),
+                            response_value,
                             &[
                                 ("x-ulg-provider", provider.id.clone()),
                                 ("x-ulg-model", display_model.clone()),
                                 ("x-ulg-structured-output", structured_header),
+                                ("x-ulg-sidecar", sidecar_note.clone()),
+                                ("x-ulg-upload-reduction", upload_note.clone()),
+                                ("x-ulg-fingerprint", request_fingerprint.clone()),
                             ],
                         );
                     }
                     Err(e) => {
                         mark_key_cooldown(&state, &provider.id, key, e.status);
-                        if !is_last && is_retryable(e.status) {
+                        if let Some(combo_id) = &combo {
+                            if let Some(cooldown) = cfg.combos.iter()
+                                .find(|c| &c.id == combo_id).map(|c| c.cooldown_seconds)
+                                .filter(|s| *s > 0) {
+                                if let Ok(mut map) = state.batch2.combo_cooldown.lock() {
+                                    map.insert(display_model.clone(),
+                                               Instant::now() + Duration::from_secs(cooldown));
+                                }
+                            }
+                        }
+                        if !is_last && (is_retryable(e.status) || fallback_enabled) {
                             state.with_inner(|inner| {
                                 inner.usage.log(
                                     "warn",
@@ -914,6 +1388,7 @@ async fn handle_completion_ex(
             // Streaming: peek the first delta so upstream errors (and
             // failover) still return JSON instead of a broken stream.
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let recovery_opts = opts.clone();
             tokio::spawn(stream_upstream_opts(
                 state.client.clone(),
                 provider.clone(),
@@ -925,7 +1400,7 @@ async fn handle_completion_ex(
             let first_delta = match rx.recv().await {
                 Some(Err(e)) => {
                     mark_key_cooldown(&state, &provider.id, key, e.status);
-                    if !is_last && is_retryable(e.status) {
+                    if !is_last && (is_retryable(e.status) || fallback_enabled) {
                         state.with_inner(|inner| {
                             inner.usage.log(
                                 "warn",
@@ -953,6 +1428,13 @@ async fn handle_completion_ex(
             let state2 = state.clone();
             let stream_display_model = display_model.clone();
             let response_format = canonical.response_format.clone();
+            let recovery_enabled = cfg_bool(&cfg.max_output_recovery, "enabled")
+                || cfg_bool(&cfg.advanced, "maxOutputRecovery");
+            let recovery_max = cfg.max_output_recovery.get("maxContinuations")
+                .and_then(|v| v.as_u64()).unwrap_or(1).min(5);
+            let recovery_provider = provider.clone();
+            let recovery_model = model.clone();
+            let recovery_canonical = canonical.clone();
             tokio::spawn(async move {
                 let mut writer = ClientStreamWriter::new(format, &stream_display_model);
                 for frame in writer.start() {
@@ -964,6 +1446,8 @@ async fn handle_completion_ex(
                 let mut usage: Option<Usage> = None;
                 let mut stream_error: Option<String> = None;
                 let mut pending = first_delta;
+                let mut recovery_rounds = 0u64;
+                'rounds: loop {
                 loop {
                     let delta = match pending.take() {
                         Some(d) => Some(d),
@@ -999,6 +1483,31 @@ async fn handle_completion_ex(
                             }
                         }
                     }
+                }
+                // Max-output recovery for streams (1.23): continue generation.
+                if stream_error.is_none() && recovery_enabled
+                    && recovery_rounds < recovery_max
+                    && finish_reason.as_deref() == Some("length") {
+                    recovery_rounds += 1;
+                    let mut continuation = recovery_canonical.clone();
+                    continuation.messages.push(Message {
+                        role: "assistant".into(),
+                        content: vec![Part::Text(writer.text.clone())],
+                    });
+                    continuation.messages.push(Message {
+                        role: "user".into(),
+                        content: vec![Part::Text(
+                            "Continue exactly where you left off. Do not repeat earlier text.".into())],
+                    });
+                    let (tx2, rx2) = tokio::sync::mpsc::unbounded_channel();
+                    tokio::spawn(stream_upstream_opts(
+                        state2.client.clone(), recovery_provider.clone(),
+                        continuation, recovery_model.clone(), recovery_opts.clone(), tx2));
+                    rx = rx2;
+                    finish_reason = None;
+                    continue 'rounds;
+                }
+                break 'rounds;
                 }
                 if let Some(err) = &stream_error {
                     for frame in writer.error(err) {
@@ -1051,6 +1560,8 @@ async fn handle_completion_ex(
                 .header("x-accel-buffering", "no")
                 .header("x-ulg-provider", &provider.id)
                 .header("x-ulg-model", display_model)
+                .header("x-ulg-sidecar", &sidecar_note)
+                .header("x-ulg-fingerprint", &request_fingerprint)
                 .body(Body::from_stream(stream))
                 .expect("stream response");
         }
@@ -1995,20 +2506,123 @@ async fn images_generations(State(state): State<Arc<AppState>>, headers: HeaderM
     relay_handler(state, "images", headers, bytes).await
 }
 
-/// WebSocket Responses transport. axum's `ws` feature is not compiled in
-/// (enabling it needs new crates), so this is an honest 426 scaffold:
-/// clients should use POST /v1/responses with stream=true (SSE).
-async fn responses_ws() -> Response {
-    json_response(
-        426,
-        json!({"error": {
-            "message": "WebSocket transport is not compiled into this build (axum ws feature unavailable). Use POST /v1/responses with \"stream\": true for SSE streaming.",
-            "type": "invalid_request_error",
-            "code": 426,
+/// WebSocket Responses transport (1.16, axum `ws` feature compiled in).
+/// Protocol: connect to /v1/responses/ws (gateway auth as usual), send
+/// {"type":"response.create","response":{...Responses body...}} or a bare
+/// Responses body; the server streams Responses events back as JSON text
+/// frames (same event payloads as SSE `data:` lines), ending with
+/// response.completed / response.failed. {"type":"ping"} -> {"type":"pong"}.
+async fn responses_ws(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    ws: Option<axum::extract::ws::WebSocketUpgrade>,
+) -> Response {
+    let authed = state.with_inner(|inner| check_auth(&inner.cfg, &headers));
+    if !authed {
+        return json_response(401, build_client_error(
+            ClientFormat::Responses, 401, "Invalid or missing gateway API key."));
+    }
+    let Some(ws) = ws else {
+        return json_response(426, json!({"error": {
+            "message": "WebSocket upgrade required. Connect with a WebSocket client and send {\"type\":\"response.create\",\"response\":{...}}, or use POST /v1/responses with stream=true.",
+            "type": "invalid_request_error", "code": 426,
             "errorCode": "upgrade_required",
-            "fallback": {"method": "POST", "path": "/v1/responses", "stream": true}
-        }}),
-    )
+            "fallback": {"method": "POST", "path": "/v1/responses", "stream": true}}}));
+    };
+    ws.on_upgrade(move |socket| handle_responses_socket(state, headers, socket))
+}
+
+async fn handle_responses_socket(
+    state: Arc<AppState>,
+    headers: HeaderMap,
+    mut socket: axum::extract::ws::WebSocket,
+) {
+    use axum::extract::ws::Message as WsMessage;
+    use futures_util::StreamExt;
+    let _ = socket.send(WsMessage::Text(json!({
+        "type": "session.created", "session": {"id": crate::util::uid("ws"),
+        "transport": "websocket", "path": "/v1/responses/ws"}}).to_string())).await;
+    while let Some(Ok(message)) = socket.recv().await {
+        match message {
+            WsMessage::Ping(data) => {
+                let _ = socket.send(WsMessage::Pong(data)).await;
+            }
+            WsMessage::Close(_) => break,
+            WsMessage::Text(text) => {
+                let Ok(mut body) = serde_json::from_str::<Value>(&text) else {
+                    let _ = socket.send(WsMessage::Text(json!({
+                        "type": "error", "error": {"message": "frame is not valid JSON",
+                        "code": "invalid_request"}}).to_string())).await;
+                    continue;
+                };
+                if body.get("type").and_then(|v| v.as_str()) == Some("ping") {
+                    let _ = socket.send(WsMessage::Text(json!({"type": "pong"}).to_string())).await;
+                    continue;
+                }
+                if body.get("type").and_then(|v| v.as_str()) == Some("response.create") {
+                    body = body.get("response").cloned().unwrap_or(json!({}));
+                }
+                body["stream"] = json!(true);
+                let bytes = Bytes::from(body.to_string());
+                let response = handle_completion_ex(
+                    state.clone(), ClientFormat::Responses, headers.clone(),
+                    bytes, None, Some(true)).await;
+                let status = response.status().as_u16();
+                let is_sse = response.headers().get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .map(|v| v.contains("text/event-stream")).unwrap_or(false);
+                let (_parts, resp_body) = response.into_parts();
+                if !is_sse {
+                    let collected = axum::body::to_bytes(resp_body, MAX_BODY).await
+                        .unwrap_or_default();
+                    let payload: Value = serde_json::from_slice(&collected)
+                        .unwrap_or_else(|_| json!({"type": "error", "status": status}));
+                    let frame = if payload.get("type").is_some() {
+                        payload
+                    } else {
+                        json!({"type": "response.failed", "status": status, "error": payload})
+                    };
+                    if socket.send(WsMessage::Text(frame.to_string())).await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                // Stream SSE frames -> WS JSON text frames.
+                let mut stream = resp_body.into_data_stream();
+                let mut buffer = String::new();
+                let mut closed = false;
+                while let Some(chunk) = stream.next().await {
+                    let Ok(chunk) = chunk else { break };
+                    buffer.push_str(&String::from_utf8_lossy(&chunk));
+                    while let Some(end) = buffer.find("\n\n") {
+                        let block: String = buffer.drain(..end + 2).collect();
+                        for line in block.lines() {
+                            if let Some(data) = line.strip_prefix("data:") {
+                                let data = data.trim();
+                                if data == "[DONE]" || data.is_empty() {
+                                    continue;
+                                }
+                                if socket.send(WsMessage::Text(data.to_string())).await.is_err() {
+                                    closed = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if closed {
+                            break;
+                        }
+                    }
+                    if closed {
+                        break;
+                    }
+                }
+                if closed {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Web-search / vision sidecars: relay to a configured provider model
@@ -2288,11 +2902,13 @@ async fn admin_guard(
     let exempt = matches!(
         path.as_str(),
         "/api/version" | "/api/tags" | "/api/show" | "/api/chat" | "/api/generate"
-            | "/api/oauth/callback"
+            | "/api/oauth/callback" | "/api/pairing/verify" | "/api/remote/pair"
+            | "/api/remote/relay/messages" | "/api/remote/relay/poll"
     ) || path.starts_with("/api/sidecar/");
     if !exempt {
         let headers = req.headers().clone();
-        let ok = state.with_inner(|inner| check_admin(&inner.cfg, &headers));
+        let ok = state.with_inner(|inner| check_admin(&inner.cfg, &headers))
+            || crate::batch2::dashboard_token_ok(&state, &headers);
         if !ok {
             return error_response(
                 401,
@@ -2381,6 +2997,50 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .route("/api/oauth/callback", get(crate::mgmt::oauth_callback))
         .route("/api/oauth/device", post(crate::mgmt::oauth_device))
         .route("/api/oauth/device/poll", post(crate::mgmt::oauth_device_poll))
+        // Batch-2 management surface
+        .route("/api/catalog", get(crate::batch2::catalog))
+        .route("/api/registry", get(crate::batch2::registry))
+        .route("/api/free-models", get(crate::batch2::free_models))
+        .route("/api/protocols", get(crate::batch2::protocols))
+        .route("/api/models/diagnose", post(crate::batch2::diagnose_model))
+        .route("/api/accounts", get(crate::batch2::list_accounts))
+        .route("/api/accounts/:id/pause", post(crate::batch2::pause_account))
+        .route("/api/accounts/:id/resume", post(crate::batch2::resume_account))
+        .route("/api/account-pools", get(crate::batch2::list_pools).post(crate::batch2::upsert_pool))
+        .route("/api/account-pools/:id", delete(crate::batch2::delete_pool))
+        .route("/api/bridges/policy", get(crate::batch2::get_bridge_policy).post(crate::batch2::set_bridge_policy).put(crate::batch2::set_bridge_policy))
+        .route("/api/bridges/subagent-surface", get(crate::batch2::get_subagent_surface).post(crate::batch2::set_subagent_surface).put(crate::batch2::set_subagent_surface))
+        .route("/api/bridges/:id/connect", post(crate::batch2::bridge_connect))
+        .route("/api/bridges/:id/disconnect", post(crate::batch2::bridge_disconnect))
+        .route("/api/remote/pairing-code", post(crate::batch2::remote_pairing_code))
+        .route("/api/remote/pair", post(crate::batch2::remote_pair))
+        .route("/api/remote/relay/messages", post(crate::batch2::remote_relay_post))
+        .route("/api/remote/relay/poll", get(crate::batch2::remote_relay_poll))
+        .route("/api/remote/grants", get(crate::batch2::list_grants).post(crate::batch2::create_grant))
+        .route("/api/remote/grants/check", post(crate::batch2::check_grant))
+        .route("/api/remote/grants/:id", delete(crate::batch2::delete_grant))
+        .route("/api/messages", get(crate::batch2::list_messages).post(crate::batch2::post_message))
+        .route("/api/messages/:id/ack", post(crate::batch2::ack_message))
+        .route("/api/delegate", post(crate::batch2::delegate))
+        .route("/api/advisor/consult", post(crate::batch2::advisor_consult))
+        .route("/api/pairing/code", post(crate::batch2::pairing_code))
+        .route("/api/pairing/verify", post(crate::batch2::pairing_verify))
+        .route("/api/feature-flags", get(crate::batch2::feature_flags))
+        .route("/api/telemetry/send-now", post(crate::batch2::telemetry_send_now))
+        .route("/api/lab/evidence/run", post(crate::batch2::lab_evidence_run))
+        .route("/api/lab/evidence", get(crate::batch2::lab_evidence_list))
+        .route("/api/debug", get(crate::batch2::debug_ring))
+        .route("/api/debug/traces", get(crate::batch2::protocols))
+        .route("/api/importers/scan", get(crate::batch2::importers))
+        .route("/api/credentials/detect", get(crate::batch2::credentials_detect))
+        .route("/api/ownership", get(crate::batch2::ownership))
+        .route("/api/service/units", get(crate::batch2::service_units_handler))
+        .route("/api/system/build-info", get(crate::batch2::build_info_handler))
+        .route("/api/system/proxy", get(crate::batch2::proxy_status))
+        .route("/api/update", get(crate::batch2::update_status).post(crate::batch2::set_update_channel))
+        .route("/api/update/apply", post(crate::batch2::update_apply))
+        .route("/api/update/rollback", post(crate::batch2::update_rollback))
+        .route("/api/oauth/refresh", post(crate::mgmt::oauth_refresh))
         // Sidecar + Ollama (gateway auth, admin-exempt)
         .route("/api/sidecar/search", post(sidecar_search))
         .route("/api/sidecar/vision", post(sidecar_vision))
@@ -2418,7 +3078,11 @@ pub async fn serve(host: &str, port: u16, state: Arc<AppState>) -> Result<(), St
         .await
         .map_err(|e| {
             if e.kind() == std::io::ErrorKind::AddrInUse {
-                format!("Port {port} already in use — is the gateway already running? Try \"ulg status\" or a different --port.")
+                // Port-holder refusal (4.2): name the holder when known.
+                let holder = std::fs::read_to_string(state.home.join("gateway.pid"))
+                    .map(|pid| format!(" (pid file says pid {})", pid.trim()))
+                    .unwrap_or_default();
+                format!("Port {port} already in use{holder} — refusing to start a second gateway. Try \"ulg status\", \"ulg stop\", or a different --port. [exit:port-in-use]")
             } else {
                 format!("Cannot bind {addr}: {e}")
             }
@@ -2430,6 +3094,17 @@ pub async fn serve(host: &str, port: u16, state: Arc<AppState>) -> Result<(), St
     println!("Config    : {}", config_path_in(&state.home).display());
     let pid_file = state.home.join("gateway.pid");
     let _ = std::fs::write(&pid_file, std::process::id().to_string());
+    crate::batch2::write_sentinel(&state.home, port);
+    crate::batch2::spawn_telemetry_scheduler(state.clone());
+    {
+        let home = state.home.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(15)).await;
+                crate::batch2::write_sentinel(&home, port);
+            }
+        });
+    }
     let result = axum::serve(listener, build_app(state))
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;

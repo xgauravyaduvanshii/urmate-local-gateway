@@ -155,6 +155,7 @@ async fn spawn_gateway(mock_base: &str, configure: impl FnOnce(&mut Config, &std
         ],
         strategy: "failover".into(),
         enabled: true,
+        ..Default::default()
     });
     cfg.sidecar.search_model = "mock/mock-model".into();
     cfg.sidecar.vision_model = "mock/mock-model".into();
@@ -167,6 +168,7 @@ async fn spawn_gateway(mock_base: &str, configure: impl FnOnce(&mut Config, &std
         client_id: "client-123".into(),
         client_secret_env: String::new(),
         scopes: vec!["read".into()],
+        ..Default::default()
     });
     configure(&mut cfg, &home);
     let state = AppState::new(home, cfg);

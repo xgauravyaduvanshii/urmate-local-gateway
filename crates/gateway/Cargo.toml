@@ -17,9 +17,9 @@ name = "ulg"
 path = "src/main.rs"
 
 [dependencies]
-axum = { version = "=0.7.5", features = ["tokio", "json", "query"] }
-tokio = { version = "=1.37.0", features = ["rt-multi-thread", "macros", "net", "time", "sync", "fs", "signal", "io-util"] }
-reqwest = { version = "=0.11.27", default-features = false, features = ["json", "stream", "rustls-tls"] }
+axum = { version = "=0.7.5", features = ["tokio", "json", "query", "ws"] }
+tokio = { version = "=1.37.0", features = ["rt-multi-thread", "macros", "net", "time", "sync", "fs", "signal", "io-util", "process"] }
+reqwest = { version = "=0.11.27", default-features = false, features = ["json", "stream", "rustls-tls", "socks"] }
 serde = { version = "=1.0.203", features = ["derive"] }
 serde_json = "=1.0.117"
 clap = { version = "=4.4.18", features = ["derive"] }

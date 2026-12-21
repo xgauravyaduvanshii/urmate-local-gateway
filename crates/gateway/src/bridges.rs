@@ -325,6 +325,98 @@ pub fn bridges(ctx: &BridgeContext) -> Vec<Value> {
             "",
             &["base_url is the gateway origin (no /v1 suffix).", auth_note],
         ),
+
+        bridge(
+            "claude-desktop",
+            "Claude Desktop",
+            "Claude Desktop app profile pointing at the gateway (Anthropic Messages).",
+            "json",
+            "claude_desktop_config.json",
+            "~/.config/Claude/claude_desktop_config.json",
+            "json",
+            format!(
+                r#"{{
+  "urmateGateway": {{
+    "baseUrl": "{origin}",
+    "apiKey": "{key}",
+    "model": "{model}"
+  }}
+}}"#
+            ),
+            "",
+            &["Written by ulg connect claude-desktop with snapshot/restore.", auth_note],
+        ),
+        bridge(
+            "copilot",
+            "Copilot (VS Code BYOK)",
+            "VS Code Copilot bring-your-own-key style settings pointing at the gateway.",
+            "json",
+            "settings.json",
+            "~/.config/Code/User/settings.json",
+            "json",
+            format!(
+                r#"{{
+  "github.copilot.chat.byok.baseUrl": "{v1}",
+  "github.copilot.chat.byok.apiKey": "{key}",
+  "github.copilot.chat.byok.model": "{model}"
+}}"#
+            ),
+            "",
+            &["BYOK availability depends on the Copilot build/plan; settings are merged, never replacing your file.", auth_note],
+        ),
+        bridge(
+            "grok",
+            "Grok CLI",
+            "Grok CLI config.toml with a custom provider pointing at the gateway.",
+            "toml",
+            "config.toml",
+            "~/.grok/config.toml",
+            "toml",
+            format!(
+                "# Urmate Local Gateway — Grok provider\nmodel = \"{model}\"\nbase_url = \"{v1}\"\napi_key_env = \"ULG_API_KEY\"\n"
+            ),
+            &format!("export ULG_API_KEY={key}"),
+            &[auth_note],
+        ),
+        bridge(
+            "antigravity",
+            "Antigravity",
+            "Antigravity editor settings with an OpenAI-compatible provider.",
+            "json",
+            "settings.json",
+            "~/.config/antigravity/settings.json",
+            "json",
+            format!(
+                r#"{{
+  "urmateGateway": {{
+    "baseUrl": "{v1}",
+    "apiKey": "{key}",
+    "model": "{model}"
+  }}
+}}"#
+            ),
+            "",
+            &[auth_note],
+        ),
+        bridge(
+            "chatgpt-desktop",
+            "ChatGPT Desktop (experimental)",
+            "Experimental profile for ChatGPT Desktop; no official custom-endpoint support is assumed.",
+            "json",
+            "urmate-gateway.json",
+            "~/.config/chatgpt-desktop/urmate-gateway.json",
+            "json",
+            format!(
+                r#"{{
+  "experimental": true,
+  "baseUrl": "{v1}",
+  "apiKey": "{key}",
+  "model": "{model}"
+}}"#
+            ),
+            "",
+            &["Experimental: writes a profile file only; the desktop app may ignore it.", auth_note],
+        ),
         bridge(
             "env",
             "Generic environment variables",
@@ -342,13 +434,24 @@ pub fn bridges(ctx: &BridgeContext) -> Vec<Value> {
     ]
 }
 
+pub const CONNECTABLE: [&str; 13] = [
+    "codex", "claude-code", "claude-desktop", "cursor", "cline", "continue",
+    "aider", "opencode", "copilot", "grok", "antigravity", "chatgpt-desktop", "zed",
+];
+
 pub fn bridges_payload(ctx: &BridgeContext) -> Value {
     json!({
         "baseUrl": ctx.v1(),
         "origin": ctx.origin.trim_end_matches('/'),
         "model": ctx.model,
         "authEnabled": ctx.auth_enabled,
-        "bridges": bridges(ctx),
+        "connectable": CONNECTABLE,
+        "bridges": bridges(ctx).into_iter().map(|mut b| {
+            let id = b["id"].as_str().unwrap_or("").to_string();
+            b["connectable"] = json!(CONNECTABLE.contains(&id.as_str()));
+            b["experimental"] = json!(id == "chatgpt-desktop");
+            b
+        }).collect::<Vec<_>>(),
     })
 }
 

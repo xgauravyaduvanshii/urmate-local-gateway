@@ -691,3 +691,510 @@ mod tests {
         assert_eq!(error_type(401), "authentication_error");
     }
 }
+
+// ---------- batch2 pure logic: capabilities, catalog, quirks, proxy,
+// citations, upload reduction, SigV4 ----------
+
+use crate::config::Provider;
+use crate::translate::{CanonicalRequest, Part};
+
+/// Declared capability wins; otherwise a conservative model-name heuristic.
+pub fn model_capability(provider: &Provider, model: &str, cap: &str) -> bool {
+    if let Some(v) = provider.capabilities.get(cap).and_then(|v| v.as_bool()) {
+        return v;
+    }
+    let m = model.to_lowercase();
+    match cap {
+        "vision" => ["gpt-4o", "gpt-4.1", "gpt-5", "claude-3", "claude-sonnet-4", "claude-opus-4",
+                     "claude-haiku-4", "gemini", "llava", "qwen-vl", "qwen2-vl", "qwen2.5-vl",
+                     "vision", "pixtral", "llama-3.2-11b", "llama-3.2-90b", "muse"]
+            .iter().any(|p| m.contains(p)),
+        "webSearch" => ["sonar", "perplexity", "search", "grok-4", "gpt-4o-search", "gpt-5-search"]
+            .iter().any(|p| m.contains(p)),
+        "tools" => !m.contains("embed"),
+        "reasoning" => ["o1", "o3", "o4", "gpt-5", "claude", "gemini-2.5", "deepseek-reasoner",
+                        "qwq", "grok-4", "thinking"].iter().any(|p| m.contains(p)),
+        "structuredOutput" => true,
+        "embeddings" => m.contains("embed"),
+        "images" => ["dall-e", "gpt-image", "imagen", "flux", "stable-diffusion"]
+            .iter().any(|p| m.contains(p)),
+        _ => false,
+    }
+}
+
+pub fn capability_declaration(provider: &Provider, model: &str) -> Value {
+    let caps = ["vision", "webSearch", "tools", "reasoning", "structuredOutput", "embeddings", "images"];
+    let mut map = serde_json::Map::new();
+    for c in caps {
+        map.insert(c.into(), json!(model_capability(provider, model, c)));
+    }
+    json!({
+        "provider": provider.id, "model": model, "adapter": provider.adapter,
+        "kind": provider.kind, "capabilities": Value::Object(map),
+        "declared": provider.capabilities,
+        "contextWindow": context_window(provider, model),
+        "maxOutputTokens": max_output_tokens(provider, model),
+        "effortLadder": effort_ladder(provider, model),
+        "authStyle": auth_style(provider),
+        "free": provider.free_model || is_free_model(provider, model),
+    })
+}
+
+pub fn context_window(provider: &Provider, model: &str) -> u64 {
+    if let Some(v) = provider.context_window { return v; }
+    if let Some(v) = provider.capabilities.get("contextWindow").and_then(|v| v.as_u64()) { return v; }
+    let m = model.to_lowercase();
+    for (pat, win) in [("gemini", 1_048_576u64), ("claude", 200_000), ("gpt-5", 400_000),
+                       ("gpt-4.1", 1_047_576), ("gpt-4o", 128_000), ("o3", 200_000), ("o4", 200_000),
+                       ("llama-3.3", 131_072), ("llama-3.1", 131_072), ("qwen", 131_072),
+                       ("deepseek", 131_072), ("grok-4", 256_000), ("grok", 131_072),
+                       ("mistral", 131_072), ("command", 256_000), ("sonar", 200_000)] {
+        if m.contains(pat) { return win; }
+    }
+    128_000
+}
+
+pub fn max_output_tokens(provider: &Provider, model: &str) -> u64 {
+    if let Some(v) = provider.max_output_tokens { return v; }
+    if let Some(v) = provider.capabilities.get("maxOutputTokens").and_then(|v| v.as_u64()) { return v; }
+    let m = model.to_lowercase();
+    for (pat, cap) in [("claude", 64_000u64), ("gemini", 65_536), ("gpt-5", 128_000),
+                       ("gpt-4o", 16_384), ("o3", 100_000), ("o4", 100_000),
+                       ("llama", 8_192), ("qwen", 8_192), ("deepseek", 8_192)] {
+        if m.contains(pat) { return cap; }
+    }
+    16_384
+}
+
+pub fn effort_ladder(provider: &Provider, model: &str) -> Vec<String> {
+    if !provider.effort_ladder.is_empty() { return provider.effort_ladder.clone(); }
+    if let Some(arr) = provider.capabilities.get("effortLadder").and_then(|v| v.as_array()) {
+        let v: Vec<String> = arr.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect();
+        if !v.is_empty() { return v; }
+    }
+    let m = model.to_lowercase();
+    if m.contains("gemini") {
+        return vec!["minimal".into(), "low".into(), "medium".into(), "high".into()];
+    }
+    if ["o1", "o3", "o4", "gpt-5"].iter().any(|p| m.contains(p)) {
+        return vec!["minimal".into(), "low".into(), "medium".into(), "high".into()];
+    }
+    vec!["low".into(), "medium".into(), "high".into()]
+}
+
+pub fn is_free_model(provider: &Provider, model: &str) -> bool {
+    if provider.free_model { return true; }
+    let m = model.to_lowercase();
+    m.ends_with(":free") || m.contains("-free")
+        || matches!(provider.preset_id.as_deref(), Some("ollama") | Some("lm-studio") | Some("llama-cpp")
+                    | Some("localai") | Some("jan") | Some("gpt4all") | Some("museai-local"))
+        || provider.base_url.contains("127.0.0.1") || provider.base_url.contains("localhost")
+}
+
+/// Effective auth shape (2.7): explicit config wins, else inferred.
+pub fn auth_style(provider: &Provider) -> String {
+    if !provider.auth_style.is_empty() { return provider.auth_style.clone(); }
+    let base = provider.base_url.to_lowercase();
+    let preset = provider.preset_id.as_deref().unwrap_or("");
+    if preset == "azure-openai" || base.contains(".openai.azure.com") || base.contains("cognitiveservices.azure.com") {
+        return "azure-api-key".into();
+    }
+    if base.contains("aiplatform.googleapis.com") || preset == "vertex" { return "vertex-bearer".into(); }
+    if base.contains("bedrock") || preset.starts_with("bedrock") { return "bedrock-bearer".into(); }
+    match provider.adapter.as_str() {
+        "anthropic" => "x-api-key".into(),
+        "gemini" => "goog-api-key".into(),
+        "acp" => "none".into(),
+        _ => "bearer".into(),
+    }
+}
+
+/// Header (name, value-template-kind) for an auth style. Value is the key,
+/// except bearer-like styles which prefix "Bearer ".
+pub fn auth_header_for(style: &str, custom: &str, key: &str) -> Option<(String, String)> {
+    if key.is_empty() || style == "none" { return None; }
+    Some(match style {
+        "x-api-key" => ("x-api-key".into(), key.to_string()),
+        "api-key" | "azure-api-key" => ("api-key".into(), key.to_string()),
+        "goog-api-key" => ("x-goog-api-key".into(), key.to_string()),
+        "custom" if !custom.is_empty() => (custom.to_string(), key.to_string()),
+        _ => ("authorization".into(), format!("Bearer {key}")),
+    })
+}
+
+// ----- quirks (2.9) -----
+
+fn repair_schema(schema: &mut Value, adapter: &str) {
+    match schema {
+        Value::Object(map) => {
+            map.remove("$schema");
+            map.remove("$id");
+            if adapter == "gemini" {
+                // Gemini responseSchema rejects several JSON-Schema keywords.
+                for k in ["additionalProperties", "exclusiveMinimum", "exclusiveMaximum",
+                          "multipleOf", "patternProperties", "unevaluatedProperties"] {
+                    map.remove(k);
+                }
+            }
+            if map.get("type").and_then(|v| v.as_str()) == Some("object") {
+                map.entry("properties".to_string()).or_insert_with(|| json!({}));
+            }
+            if let Some(req) = map.get_mut("required") {
+                if !req.is_array() { *req = json!([]); }
+            }
+            for v in map.values_mut() { repair_schema(v, adapter); }
+        }
+        Value::Array(items) => for v in items { repair_schema(v, adapter); },
+        _ => {}
+    }
+}
+
+/// Apply per-provider/model quirks to a canonical request clone: effort
+/// clamp to the ladder, output cap, tool-schema repair, temperature drop
+/// for reasoning-only models. Returns human-readable notes of changes.
+pub fn apply_quirks(provider: &Provider, model: &str, req: &mut CanonicalRequest) -> Vec<String> {
+    let mut notes = Vec::new();
+    let ladder = effort_ladder(provider, model);
+    let max_effort = provider.quirks.get("maxEffort").and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    if let Some(effort) = req.reasoning_effort.clone() {
+        let rank = |e: &str| ["minimal", "low", "medium", "high", "xhigh", "max"]
+            .iter().position(|x| *x == e).unwrap_or(2);
+        let mut clamped = if ladder.iter().any(|l| l == &effort) {
+            effort.clone()
+        } else {
+            // Nearest ladder rung at or below the requested rank.
+            ladder.iter().filter(|l| rank(l) <= rank(&effort)).last()
+                .cloned().unwrap_or_else(|| ladder.first().cloned().unwrap_or_else(|| "medium".into()))
+        };
+        if let Some(cap) = &max_effort {
+            if rank(&clamped) > rank(cap) { clamped = cap.clone(); }
+        }
+        if clamped != effort {
+            notes.push(format!("effort {effort} clamped to {clamped}"));
+            req.reasoning_effort = Some(clamped);
+        }
+    }
+    let cap = provider.quirks.get("maxOutputTokens").and_then(|v| v.as_u64())
+        .unwrap_or_else(|| max_output_tokens(provider, model)) as i64;
+    if let Some(mt) = req.max_tokens {
+        if mt > cap {
+            notes.push(format!("max_tokens {mt} capped to {cap}"));
+            req.max_tokens = Some(cap);
+        }
+    }
+    let m = model.to_lowercase();
+    let drop_temp = provider.quirks.get("dropTemperature").and_then(|v| v.as_bool())
+        .unwrap_or_else(|| ["o1", "o3", "o4"].iter().any(|p| m.starts_with(p) || m.contains(&format!("/{p}"))));
+    if drop_temp && req.temperature.is_some() {
+        req.temperature = None;
+        notes.push("temperature dropped (reasoning model)".into());
+    }
+    for tool in &mut req.tools {
+        let before = tool.parameters.clone();
+        repair_schema(&mut tool.parameters, &provider.adapter);
+        if tool.parameters != before { notes.push(format!("tool schema repaired: {}", tool.name)); }
+    }
+    notes
+}
+
+// ----- proxy (1.25) -----
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ProxyConfig {
+    pub http: Option<String>,
+    pub https: Option<String>,
+    pub all: Option<String>,
+    pub no_proxy: Vec<String>,
+}
+impl ProxyConfig {
+    pub fn any(&self) -> bool { self.http.is_some() || self.https.is_some() || self.all.is_some() }
+    pub fn is_socks(url: &str) -> bool { url.starts_with("socks5://") || url.starts_with("socks5h://") || url.starts_with("socks://") }
+    pub fn redacted(&self) -> Value {
+        let r = |u: &Option<String>| u.as_ref().map(|u| redact_url(u));
+        let socks = [&self.http, &self.https, &self.all].iter()
+            .any(|u| u.as_ref().map(|u| Self::is_socks(u)).unwrap_or(false));
+        json!({"httpProxy": r(&self.http), "httpsProxy": r(&self.https), "allProxy": r(&self.all),
+               "noProxy": self.no_proxy, "configured": self.any(), "socks": socks})
+    }
+}
+pub fn redact_url(url: &str) -> String {
+    if let Some((scheme, rest)) = url.split_once("://") {
+        if let Some((_, host)) = rest.rsplit_once('@') {
+            return format!("{scheme}://***@{host}");
+        }
+    }
+    url.to_string()
+}
+/// Config `proxy` section wins over env; env names are the conventional
+/// upper/lowercase HTTP(S)_PROXY / ALL_PROXY / NO_PROXY.
+pub fn parse_proxy(cfg: &Config, env: &dyn Fn(&str) -> Option<String>) -> ProxyConfig {
+    let from_cfg = |keys: &[&str]| keys.iter()
+        .find_map(|k| cfg.proxy.get(*k).and_then(|v| v.as_str()))
+        .map(|s| expand_env_refs(s)).filter(|s| !s.trim().is_empty());
+    let from_env = |names: &[&str]| names.iter().find_map(|n| env(n))
+        .filter(|s| !s.trim().is_empty());
+    let no_proxy_raw = from_cfg(&["noProxy", "no_proxy"])
+        .or_else(|| from_env(&["NO_PROXY", "no_proxy"])).unwrap_or_default();
+    ProxyConfig {
+        http: from_cfg(&["httpProxy", "http"]).or_else(|| from_env(&["HTTP_PROXY", "http_proxy"])),
+        https: from_cfg(&["httpsProxy", "https"]).or_else(|| from_env(&["HTTPS_PROXY", "https_proxy"])),
+        all: from_cfg(&["allProxy", "all", "socks5", "socks"]).or_else(|| from_env(&["ALL_PROXY", "all_proxy"])),
+        no_proxy: no_proxy_raw.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
+    }
+}
+pub fn proxy_from_env_cfg(cfg: &Config) -> ProxyConfig {
+    parse_proxy(cfg, &|n| std::env::var(n).ok())
+}
+
+// ----- citations (1.22) -----
+
+/// Extract http(s) URLs from sidecar text into annotation objects.
+pub fn citations_from_text(text: &str) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::new();
+    for token in text.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '|' )) {
+        let token = token.trim_matches(|c| matches!(c, '(' | ')' | '[' | ']' | ',' | '.' | ';' | ':'));
+        if (token.starts_with("https://") || token.starts_with("http://")) && token.len() > 10 {
+            let url = token.to_string();
+            if !out.iter().any(|a| a["url"].as_str() == Some(url.as_str())) {
+                let title = url.split("://").nth(1).unwrap_or(&url)
+                    .split('/').next().unwrap_or(&url).to_string();
+                out.push(json!({"type": "url_citation", "url": url, "title": title,
+                                "start_index": 0, "end_index": 0}));
+            }
+        }
+        if out.len() >= 20 { break; }
+    }
+    out
+}
+
+/// Repair/inject citation annotations into a client-format response value.
+pub fn repair_citations(format: &str, response: &mut Value, annotations: &[Value]) {
+    if annotations.is_empty() { return; }
+    match format {
+        "responses" => {
+            if let Some(output) = response.get_mut("output").and_then(|v| v.as_array_mut()) {
+                for item in output.iter_mut() {
+                    if let Some(content) = item.get_mut("content").and_then(|v| v.as_array_mut()) {
+                        for part in content.iter_mut() {
+                            if part.get("type").and_then(|v| v.as_str()) == Some("output_text") {
+                                let existing = part.get("annotations").and_then(|v| v.as_array())
+                                    .map(|a| !a.is_empty()).unwrap_or(false);
+                                if !existing { part["annotations"] = json!(annotations); }
+                            }
+                        }
+                    }
+                }
+            }
+            response["citations"] = json!(annotations);
+        }
+        "anthropic" => {
+            if let Some(content) = response.get_mut("content").and_then(|v| v.as_array_mut()) {
+                for part in content.iter_mut() {
+                    if part.get("type").and_then(|v| v.as_str()) == Some("text") {
+                        part["citations"] = json!(annotations.iter().map(|a| json!({
+                            "type": "web_search_result_location", "url": a["url"],
+                            "title": a["title"], "cited_text": ""})).collect::<Vec<_>>());
+                    }
+                }
+            }
+        }
+        "gemini" => {
+            response["groundingMetadata"] = json!({
+                "groundingChunks": annotations.iter().map(|a| json!({"web": {"uri": a["url"], "title": a["title"]}})).collect::<Vec<_>>()});
+        }
+        _ => { // chat + ollama
+            if let Some(msg) = response.pointer_mut("/choices/0/message") {
+                msg["annotations"] = json!(annotations);
+            }
+            response["citations"] = json!(annotations);
+        }
+    }
+}
+
+// ----- upload reduction (1.21) -----
+
+/// Slim old images/tool results in-place. Returns (images_slimmed, tool_chars_cut).
+pub fn slim_upload(req: &mut CanonicalRequest, keep_images: usize, tool_max_chars: usize,
+                   keep_recent_messages: usize) -> (usize, usize) {
+    let total_images: usize = req.messages.iter()
+        .flat_map(|m| m.content.iter()).filter(|p| matches!(p, Part::Image { .. })).count();
+    let mut images_to_slim = total_images.saturating_sub(keep_images);
+    let mut slimmed = 0usize;
+    let msg_count = req.messages.len();
+    let mut cut = 0usize;
+    for (idx, msg) in req.messages.iter_mut().enumerate() {
+        let recent = idx + keep_recent_messages >= msg_count;
+        for part in msg.content.iter_mut() {
+            match part {
+                Part::Image { .. } if images_to_slim > 0 => {
+                    *part = Part::Text("[image omitted by upload reduction]".into());
+                    images_to_slim -= 1;
+                    slimmed += 1;
+                }
+                Part::ToolResult { content, .. } if !recent && content.len() > tool_max_chars => {
+                    cut += content.len() - tool_max_chars;
+                    let head: String = content.chars().take(tool_max_chars).collect();
+                    *content = format!("{head}\n[tool result truncated by upload reduction]");
+                }
+                _ => {}
+            }
+        }
+    }
+    (slimmed, cut)
+}
+
+// ----- HMAC-SHA256 + AWS SigV4 (bedrock-sigv4 auth shape) -----
+
+pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    let mut k = if key.len() > 64 { sha256(key).to_vec() } else { key.to_vec() };
+    k.resize(64, 0);
+    let ipad: Vec<u8> = k.iter().map(|b| b ^ 0x36).collect();
+    let opad: Vec<u8> = k.iter().map(|b| b ^ 0x5c).collect();
+    let mut inner = ipad;
+    inner.extend_from_slice(data);
+    let inner_hash = sha256(&inner);
+    let mut outer = opad;
+    outer.extend_from_slice(&inner_hash);
+    sha256(&outer)
+}
+pub fn hex_bytes(data: &[u8]) -> String { data.iter().map(|b| format!("{b:02x}")).collect() }
+
+/// SigV4 headers for a POST JSON request. `amz_date` = YYYYMMDDTHHMMSSZ.
+pub fn sigv4_headers(access_key: &str, secret: &str, session_token: Option<&str>,
+                     region: &str, service: &str, host: &str, path: &str,
+                     payload: &[u8], amz_date: &str) -> Vec<(String, String)> {
+    let date = &amz_date[..8.min(amz_date.len())];
+    let payload_hash = hex_bytes(&sha256(payload));
+    let mut signed = vec!["content-type", "host", "x-amz-content-sha256", "x-amz-date"];
+    if session_token.is_some() { signed.push("x-amz-security-token"); }
+    signed.sort();
+    let canonical_headers = signed.iter().map(|h| {
+        let v = match *h {
+            "content-type" => "application/json".to_string(),
+            "host" => host.to_string(),
+            "x-amz-content-sha256" => payload_hash.clone(),
+            "x-amz-date" => amz_date.to_string(),
+            "x-amz-security-token" => session_token.unwrap_or("").to_string(),
+            _ => String::new(),
+        };
+        format!("{h}:{v}\n")
+    }).collect::<String>();
+    let signed_headers = signed.join(";");
+    let canonical_request = format!("POST\n{path}\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}");
+    let scope = format!("{date}/{region}/{service}/aws4_request");
+    let string_to_sign = format!("AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
+                                 hex_bytes(&sha256(canonical_request.as_bytes())));
+    let k_date = hmac_sha256(format!("AWS4{secret}").as_bytes(), date.as_bytes());
+    let k_region = hmac_sha256(&k_date, region.as_bytes());
+    let k_service = hmac_sha256(&k_region, service.as_bytes());
+    let k_signing = hmac_sha256(&k_service, b"aws4_request");
+    let signature = hex_bytes(&hmac_sha256(&k_signing, string_to_sign.as_bytes()));
+    let mut out = vec![
+        ("authorization".to_string(), format!(
+            "AWS4-HMAC-SHA256 Credential={access_key}/{scope}, SignedHeaders={signed_headers}, Signature={signature}")),
+        ("x-amz-date".to_string(), amz_date.to_string()),
+        ("x-amz-content-sha256".to_string(), payload_hash),
+    ];
+    if let Some(t) = session_token { out.push(("x-amz-security-token".into(), t.to_string())); }
+    out
+}
+
+#[cfg(test)]
+mod batch2_tests {
+    use super::*;
+    fn provider() -> Provider {
+        Provider { id: "mock".into(), adapter: "openai-chat".into(),
+                   base_url: "https://api.example.com/v1".into(), ..Default::default() }
+    }
+    #[test]
+    fn capability_and_catalog_meta() {
+        let p = provider();
+        assert!(model_capability(&p, "gpt-4o", "vision"));
+        assert!(!model_capability(&p, "llama-3.1-8b", "vision"));
+        assert!(model_capability(&p, "sonar-pro", "webSearch"));
+        let mut p2 = provider();
+        p2.capabilities.insert("vision".into(), json!(true));
+        assert!(model_capability(&p2, "llama-3.1-8b", "vision"));
+        assert_eq!(context_window(&p, "gemini-2.5-flash"), 1_048_576);
+        assert!(effort_ladder(&p, "o3").contains(&"minimal".to_string()));
+    }
+    #[test]
+    fn quirks_clamp_and_repair() {
+        let mut p = provider();
+        p.adapter = "gemini".into();
+        p.quirks.insert("maxEffort".into(), json!("low"));
+        let mut req = CanonicalRequest {
+            reasoning_effort: Some("high".into()), max_tokens: Some(999_999),
+            tools: vec![crate::translate::ToolDef { name: "t".into(), description: String::new(),
+                parameters: json!({"$schema":"x","type":"object","additionalProperties":false,
+                                   "properties":{"a":{"type":"string"}}}) }],
+            ..Default::default()
+        };
+        let notes = apply_quirks(&p, "gemini-2.5-flash", &mut req);
+        assert_eq!(req.reasoning_effort.as_deref(), Some("low"));
+        assert_eq!(req.max_tokens, Some(65_536));
+        assert!(req.tools[0].parameters.get("$schema").is_none());
+        assert!(req.tools[0].parameters.get("additionalProperties").is_none());
+        assert!(!notes.is_empty());
+    }
+    #[test]
+    fn proxy_parse_and_redact() {
+        let mut cfg = Config::default();
+        cfg.proxy.insert("allProxy".into(), json!("socks5://user:pass@127.0.0.1:1080"));
+        let proxy = parse_proxy(&cfg, &|n| match n {
+            "HTTP_PROXY" => Some("http://proxy:3128".into()),
+            "NO_PROXY" => Some("localhost,127.0.0.1".into()),
+            _ => None,
+        });
+        assert_eq!(proxy.http.as_deref(), Some("http://proxy:3128"));
+        assert!(ProxyConfig::is_socks(proxy.all.as_deref().unwrap()));
+        assert_eq!(proxy.no_proxy.len(), 2);
+        assert!(!proxy.redacted().to_string().contains("pass"));
+    }
+    #[test]
+    fn citations_and_repair() {
+        let cites = citations_from_text("see https://example.com/a and (https://docs.rs/x).");
+        assert_eq!(cites.len(), 2);
+        let mut resp = json!({"output":[{"type":"message","content":[
+            {"type":"output_text","text":"hi","annotations":[]}]}]});
+        repair_citations("responses", &mut resp, &cites);
+        assert_eq!(resp["output"][0]["content"][0]["annotations"].as_array().unwrap().len(), 2);
+        let mut chat = json!({"choices":[{"message":{"role":"assistant","content":"hi"}}]});
+        repair_citations("chat", &mut chat, &cites);
+        assert_eq!(chat["choices"][0]["message"]["annotations"].as_array().unwrap().len(), 2);
+    }
+    #[test]
+    fn upload_slimming() {
+        let img = || Part::Image { url: Some("https://x/y.png".into()), data: None, media_type: None };
+        let mut req = CanonicalRequest { messages: vec![
+            crate::translate::Message { role: "user".into(), content: vec![img(), img()] },
+            crate::translate::Message { role: "tool".into(), content: vec![
+                Part::ToolResult { tool_use_id: "1".into(), content: "x".repeat(5000), is_error: false }] },
+            crate::translate::Message { role: "user".into(), content: vec![img()] },
+        ], ..Default::default() };
+        let (slimmed, cut) = slim_upload(&mut req, 1, 100, 1);
+        assert_eq!(slimmed, 2);
+        assert!(cut > 4000);
+    }
+    #[test]
+    fn hmac_and_sigv4_shape() {
+        // RFC 4231 test case 1.
+        assert_eq!(hex_bytes(&hmac_sha256(&[0x0b; 20], b"Hi There")),
+                   "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7");
+        let headers = sigv4_headers("AKID", "secret", None, "us-east-1", "bedrock",
+                                    "bedrock-runtime.us-east-1.amazonaws.com",
+                                    "/model/x/invoke", b"{}", "20261222T000000Z");
+        assert!(headers[0].1.starts_with("AWS4-HMAC-SHA256 Credential=AKID/20261222/us-east-1/bedrock/aws4_request"));
+        assert!(headers[0].1.contains("Signature="));
+    }
+    #[test]
+    fn auth_shapes() {
+        let mut p = provider();
+        p.base_url = "https://res.openai.azure.com/openai/v1".into();
+        assert_eq!(auth_style(&p), "azure-api-key");
+        assert_eq!(auth_header_for("azure-api-key", "", "k").unwrap().0, "api-key");
+        assert_eq!(auth_header_for("bearer", "", "k").unwrap().1, "Bearer k");
+        assert!(auth_header_for("none", "", "k").is_none());
+    }
+}

@@ -25,6 +25,14 @@
   import Tray from './pages/Tray.svelte';
   import Advanced from './pages/Advanced.svelte';
   import Settings from './pages/Settings.svelte';
+  import Catalog from './pages/Catalog.svelte';
+  import Accounts from './pages/Accounts.svelte';
+  import Importers from './pages/Importers.svelte';
+  import Protocols from './pages/Protocols.svelte';
+  import Messaging from './pages/Messaging.svelte';
+  import Delegation from './pages/Delegation.svelte';
+  import Lab from './pages/Lab.svelte';
+  import RemoteWorkspace from './pages/RemoteWorkspace.svelte';
 
   // [id, i18n key, icon, subtitle]
   const SECTIONS = [
@@ -57,7 +65,15 @@
       ['compatibility', 'compatibility', '✓', 'Client × format support matrix'],
       ['tray', 'tray', '▾', 'Menu bar / system tray icon and notifications'],
       ['advanced', 'advanced', '⚒', 'Timeouts, flags, plugins and raw config'],
-      ['settings', 'settings', '⚙', 'Default model, host, port and more']
+      ['settings', 'settings', '⚙', 'Default model, host, port and more'],
+      ['catalog', 'catalog', '✦', 'Model catalog, context windows, effort ladders and free models'],
+      ['accounts', 'accounts', '✦', 'OAuth accounts, key pools, placement and auto-pause'],
+      ['importers', 'importers', '✦', 'Read-only import of other tool configs'],
+      ['protocols', 'protocols', '✦', 'Ingress x upstream protocol contract matrix'],
+      ['messaging', 'messaging', '✦', 'Agent session messaging queue and receipts'],
+      ['delegation', 'delegation', '✦', 'External-agent delegation tasks'],
+      ['lab', 'lab', '✦', 'Compatibility lab evidence runs'],
+      ['workspace', 'workspace', '✦', 'Remote workspace identity and executor grants']
     ]]
   ];
   const PAGES = SECTIONS.flatMap(([, items]) => items);
@@ -214,7 +230,15 @@
         {:else if page === 'compatibility'}<Compatibility {data} {toast} {go}/>
         {:else if page === 'tray'}<Tray {data} {toast} {go}/>
         {:else if page === 'advanced'}<Advanced {data} {toast} {refresh}/>
-        {:else if page === 'settings'}<Settings {data} {toast} {refresh}/>{/if}
+        {:else if page === 'settings'}<Settings {data} {toast} {refresh}/>
+        {:else if page === 'catalog'}<Catalog {data} {toast}/>
+        {:else if page === 'accounts'}<Accounts {data} {toast}/>
+        {:else if page === 'importers'}<Importers {data} {toast}/>
+        {:else if page === 'protocols'}<Protocols {data} {toast}/>
+        {:else if page === 'messaging'}<Messaging {data} {toast}/>
+        {:else if page === 'delegation'}<Delegation {data} {toast}/>
+        {:else if page === 'lab'}<Lab {data} {toast}/>
+        {:else if page === 'workspace'}<RemoteWorkspace {data} {toast}/>{/if}
         {#snippet failed(error, reset)}
           <div class="card empty" role="alert">
             <div class="big">⚠</div>

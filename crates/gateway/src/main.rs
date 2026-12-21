@@ -15,7 +15,8 @@ use urmate_gateway::config::{
     config_path, gateway_home, init_config, load_config, normalize_provider, save_config,
     Combo, ComboTarget, Profile,
 };
-use urmate_gateway::features::validate_base_url;
+use urmate_gateway::batch2;
+use urmate_gateway::features::{proxy_from_env_cfg, validate_base_url};
 use urmate_gateway::mgmt::capabilities_payload;
 use urmate_gateway::presets::{get_preset, PRESETS};
 use urmate_gateway::server::{aggregate_models, resolve_route, serve, AppState};
@@ -55,6 +56,9 @@ enum Command {
         /// Also open the dashboard in your browser
         #[arg(long)]
         open: bool,
+        /// Start even if a gateway already answers on the port (bind will still refuse if taken)
+        #[arg(long)]
+        force: bool,
     },
     /// Open the dashboard in your browser (prints the URL)
     Gui {
@@ -67,6 +71,21 @@ enum Command {
         /// Overwrite an existing config
         #[arg(long, short)]
         force: bool,
+        /// Never prompt; apply flags only (4.1)
+        #[arg(long)]
+        non_interactive: bool,
+        /// Interactive setup wizard (provider, model, port)
+        #[arg(long)]
+        wizard: bool,
+        /// Preset id to add during init (e.g. openai, ollama)
+        #[arg(long)]
+        provider: Option<String>,
+        /// Default model provider/model
+        #[arg(long)]
+        model: Option<String>,
+        /// Port to store in config (default 20200)
+        #[arg(long)]
+        init_port: Option<u16>,
     },
     /// Show whether the gateway is running, plus config summary
     Status {
@@ -116,11 +135,23 @@ enum Command {
     /// Write a client config snippet file (codex, claude-code, …)
     Connect {
         client: String,
-        /// Output path (default ~/.urmate-gateway/connect/<client>.<ext>)
+        /// Write a snippet file instead of connecting the real client config
         #[arg(long)]
         out: Option<String>,
         #[arg(long)]
         model: Option<String>,
+        /// User home to write client config under (default $HOME)
+        #[arg(long)]
+        home: Option<String>,
+        /// Show what would be written without writing
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Disconnect a client: restore snapshot / remove our marked config
+    Disconnect {
+        client: String,
+        #[arg(long)]
+        home: Option<String>,
     },
     /// Manage combos (virtual models with failover / weighted routing)
     Combo {
@@ -163,6 +194,15 @@ enum Command {
     Update {
         #[arg(long)]
         json: bool,
+        /// stable | beta | nightly (stored; beta/nightly check prereleases)
+        #[arg(long)]
+        channel: Option<String>,
+        /// Apply an update from a local binary file (backs up current binary + config)
+        #[arg(long)]
+        apply: Option<String>,
+        /// Roll back to the latest update backup
+        #[arg(long)]
+        rollback: bool,
     },
     /// Remove service + shim (config kept unless --purge --yes)
     Uninstall {
@@ -254,6 +294,42 @@ enum AccountAction {
         #[arg(long)]
         json: bool,
     },
+    Show {
+        id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    Pause {
+        id: String,
+        #[arg(long, default_value_t = 300)]
+        seconds: i64,
+    },
+    Resume {
+        id: String,
+    },
+    Pool {
+        #[command(subcommand)]
+        action: PoolAction,
+    },
+}
+#[derive(Subcommand)]
+enum PoolAction {
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    Add {
+        id: String,
+        /// round_robin | weighted | least_used | fill_first
+        #[arg(long, default_value = "round_robin")]
+        policy: String,
+        /// Provider ids in the pool (comma-separated)
+        #[arg(long)]
+        providers: Option<String>,
+    },
+    Remove {
+        id: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -292,6 +368,14 @@ enum ProfileAction {
 
 #[derive(Subcommand)]
 enum ServiceAction {
+    /// Print unit files for systemd / launchd / windows (10.1)
+    Generate {
+        /// systemd | launchd | windows | all
+        #[arg(long, default_value = "all")]
+        platform: String,
+        #[arg(long)]
+        json: bool,
+    },
     Install {
         /// Only write the unit file, do not run systemctl
         #[arg(long)]
@@ -397,20 +481,49 @@ fn home_dir() -> PathBuf {
     PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into()))
 }
 
+/// Exit codes (4.3): 0 ok, 1 generic, 2 usage (clap), 3 port-in-use /
+/// not-running, 4 config, 5 provider/upstream, 6 auth/permission.
+fn exit_code_for(error: &str) -> i32 {
+    let e = error.to_lowercase();
+    if e.contains("[exit:port-in-use]") || e.contains("already in use")
+        || e.contains("not reachable") || e.contains("not ready") {
+        3
+    } else if e.contains("config") || e.contains("parse") && e.contains("config.json") {
+        4
+    } else if e.contains("unauthorized") || e.contains("permission")
+        || e.contains("not the refresh owner") || e.contains("allowlist") {
+        6
+    } else if e.contains("provider") || e.contains("upstream") || e.contains("cannot reach") {
+        5
+    } else {
+        1
+    }
+}
+
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
     if let Err(e) = run(&cli).await {
-        eprintln!("{e}");
-        std::process::exit(1);
+        eprintln!("{}", e.replace(" [exit:port-in-use]", ""));
+        std::process::exit(exit_code_for(&e));
     }
 }
 
 async fn run(cli: &Cli) -> Result<(), String> {
     match &cli.command {
         None | Some(Command::Start { .. }) => {
-            let open = matches!(cli.command, Some(Command::Start { open: true }));
+            let open = matches!(cli.command, Some(Command::Start { open: true, .. }));
+            let force = matches!(cli.command, Some(Command::Start { force: true, .. }));
             let (host, port, url) = listen_addr(cli);
+            if !force {
+                if let Some((_, data)) = http_get_json(&format!("http://127.0.0.1:{port}/healthz")).await {
+                    if data.get("name").and_then(|v| v.as_str()) == Some("Urmate Local Gateway") {
+                        return Err(format!(
+                            "Urmate Local Gateway is already running at {url} (v{}). Refusing to start a second instance; use \"ulg status\" or \"ulg stop\". [exit:port-in-use]",
+                            data.get("version").and_then(|v| v.as_str()).unwrap_or("?")));
+                    }
+                }
+            }
             let state = AppState::from_home()?;
             if open {
                 open_browser(&url);
@@ -425,19 +538,65 @@ async fn run(cli: &Cli) -> Result<(), String> {
             }
             Ok(())
         }
-        Some(Command::Init { force }) => {
-            let (path, created, _) = init_config(*force)?;
-            if created {
-                println!(
-                    "Created config: {}\nNext: run \"ulg start\", open the dashboard, and add a provider.",
-                    path.display()
-                );
-            } else {
-                println!(
-                    "Config already exists: {} (use \"ulg init --force\" to reset it)",
-                    path.display()
-                );
+        Some(Command::Init { force, non_interactive, wizard, provider, model, init_port }) => {
+            let mut provider = provider.clone();
+            let mut model = model.clone();
+            let mut init_port = *init_port;
+            if *wizard && !non_interactive {
+                let stdin = std::io::stdin();
+                let mut lines = stdin.lock().lines();
+                let mut ask = |prompt: &str| -> String {
+                    print!("{prompt}");
+                    let _ = std::io::stdout().flush();
+                    lines.next().and_then(|l| l.ok()).unwrap_or_default().trim().to_string()
+                };
+                println!("Urmate Local Gateway setup wizard (Enter = default)");
+                let p = ask("Provider preset id [ollama]: ");
+                if provider.is_none() && !p.is_empty() { provider = Some(p); }
+                if provider.is_none() { provider = Some("ollama".into()); }
+                let m = ask("Default model provider/model [preset default]: ");
+                if model.is_none() && !m.is_empty() { model = Some(m); }
+                let port_answer = ask("Port [20200]: ");
+                if init_port.is_none() && !port_answer.is_empty() {
+                    init_port = port_answer.parse().ok();
+                }
             }
+            let (path, created, mut cfg) = init_config(*force)?;
+            if let Some(port) = init_port {
+                if port > 0 { cfg.settings.port = port; }
+            }
+            if let Some(preset_id) = &provider {
+                if !cfg.providers.iter().any(|p| &p.id == preset_id) {
+                    let preset = get_preset(preset_id)
+                        .ok_or_else(|| format!("Unknown provider preset \"{preset_id}\" (ulg catalog)"))?;
+                    let input = json!({
+                        "id": preset.id, "name": preset.name, "adapter": preset.adapter,
+                        "baseUrl": preset.base_url, "models": preset.models,
+                        "presetId": preset.id, "envKey": preset.env_key,
+                    });
+                    let ids: std::collections::HashSet<String> =
+                        cfg.providers.iter().map(|p| p.id.clone()).collect();
+                    cfg.providers.push(normalize_provider(&input, Some(&ids))?);
+                    if model.is_none() {
+                        if let Some(first) = preset.models.first() {
+                            model = Some(format!("{}/{}", preset.id, first));
+                        }
+                    }
+                }
+            }
+            if let Some(model) = &model {
+                cfg.default_model = model.clone();
+            }
+            save_config(&cfg)?;
+            if created {
+                println!("Created config: {}", path.display());
+            } else {
+                println!("Config already exists: {} (updated in place; --force resets)", path.display());
+            }
+            println!("Port: {}  Default model: {}",
+                     cfg.settings.port,
+                     if cfg.default_model.is_empty() { "(none)" } else { &cfg.default_model });
+            println!("Next: run \"ulg start\", open the dashboard, and add a provider key if needed.");
             Ok(())
         }
         Some(Command::Status { json: as_json }) => {
@@ -674,104 +833,60 @@ async fn run(cli: &Cli) -> Result<(), String> {
                 }
             }
         }
-        Some(Command::Connect { client, out, model }) => {
+        Some(Command::Connect { client, out, model, home, dry_run }) => {
             let (_, port, _) = listen_addr(cli);
             let cfg = load_config()?;
-            let model = model
-                .clone()
-                .filter(|m| !m.trim().is_empty())
+            let policy = cfg.bridge_policy.get("modelNameExport")
+                .and_then(|v| v.as_str()).unwrap_or("provider-model");
+            let model = model.clone().filter(|m| !m.trim().is_empty())
                 .unwrap_or_else(|| default_model(&cfg));
             let ctx = BridgeContext {
                 origin: format!("http://127.0.0.1:{port}"),
-                model,
+                model: batch2::export_model_name(policy, &model),
                 auth_enabled: !cfg.api_keys.is_empty(),
             };
-            let all = bridges(&ctx);
-            let Some(found) = all
-                .iter()
-                .find(|b| b.get("id").and_then(|v| v.as_str()) == Some(client.as_str()))
-            else {
-                return Err(format!(
-                    "Unknown client \"{client}\". Available: {}",
-                    all.iter()
-                        .filter_map(|b| b.get("id").and_then(|v| v.as_str()))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ));
-            };
-            let ext = match found.get("language").and_then(|v| v.as_str()).unwrap_or("txt") {
-                "toml" => "toml",
-                "json" => "json",
-                "yaml" => "yaml",
-                "bash" => "sh",
-                "python" => "py",
-                _ => "txt",
-            };
-            let path = out
-                .as_ref()
-                .map(PathBuf::from)
-                .unwrap_or_else(|| gateway_home().join("connect").join(format!("{client}.{ext}")));
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            if let Some(out_path) = out {
+                // Snippet-file mode (previous behavior).
+                let all = bridges(&ctx);
+                let Some(found) = all.iter()
+                    .find(|b| b.get("id").and_then(|v| v.as_str()) == Some(client.as_str()))
+                else {
+                    return Err(format!("Unknown client \"{client}\""));
+                };
+                let path = PathBuf::from(out_path);
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+                std::fs::write(&path, format!("{}\n",
+                    found.get("content").and_then(|v| v.as_str()).unwrap_or("")))
+                    .map_err(|e| e.to_string())?;
+                println!("Wrote {} snippet: {}", client, path.display());
+                return Ok(());
             }
-            let header = format!(
-                "# Urmate Local Gateway — {} snippet\n# Paste into: {}\n",
-                found.get("name").and_then(|v| v.as_str()).unwrap_or(client),
-                found.get("path").and_then(|v| v.as_str()).unwrap_or("")
-            );
-            let content = found.get("content").and_then(|v| v.as_str()).unwrap_or("");
-            std::fs::write(&path, format!("{header}{content}\n")).map_err(|e| e.to_string())?;
-            println!("Wrote {} snippet: {}", client, path.display());
-            println!("Target config: {}", found.get("path").and_then(|v| v.as_str()).unwrap_or("(see snippet)"));
+            // Actual config writer with snapshot/restore + ownership marker.
+            let user_home = home.as_ref().map(PathBuf::from).unwrap_or_else(home_dir);
+            let outcome = batch2::connect_bridge(client, &ctx, &user_home, &gateway_home(), *dry_run)?;
+            if outcome.dry_run {
+                println!("Dry run — would write {}:\n{}", outcome.path.display(), outcome.content_preview);
+            } else {
+                println!("Connected {}: wrote {}", client, outcome.path.display());
+                if let Some(snapshot) = &outcome.snapshot {
+                    println!("Snapshot of previous config: {}", snapshot.display());
+                }
+                println!("Disconnect (restores snapshot): ulg disconnect {client}");
+            }
+            Ok(())
+        }
+        Some(Command::Disconnect { client, home }) => {
+            let user_home = home.as_ref().map(PathBuf::from).unwrap_or_else(home_dir);
+            let result = batch2::disconnect_bridge(client, &user_home, &gateway_home())?;
+            println!("Disconnected {}: {} ({})", client,
+                     result["path"].as_str().unwrap_or(""),
+                     result["action"].as_str().unwrap_or(""));
             Ok(())
         }
         Some(Command::Combo { action }) => combo_action(action),
-        Some(Command::Account { action }) => match action {
-            AccountAction::List { json: as_json } => {
-                let cfg = load_config()?;
-                let connected: Vec<String> =
-                    std::fs::read_to_string(gateway_home().join("oauth_tokens.json"))
-                        .ok()
-                        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-                        .and_then(|v| v.as_object().map(|o| o.keys().cloned().collect()))
-                        .unwrap_or_default();
-                if *as_json {
-                    print_json(&json!({
-                        "accounts": cfg.providers.iter().map(|p| json!({
-                            "provider": p.id, "name": p.name, "adapter": p.adapter,
-                            "enabled": p.enabled, "models": p.models.len(),
-                            "keyCount": p.resolved_keys().len(),
-                        })).collect::<Vec<_>>(),
-                        "oauth": cfg.oauth_providers.iter().map(|p| json!({
-                            "id": p.id, "name": p.name,
-                            "connected": connected.contains(&p.id),
-                        })).collect::<Vec<_>>(),
-                    }));
-                } else {
-                    for p in &cfg.providers {
-                        println!(
-                            "  {:<24} {:<12} {} key(s), {} models{}",
-                            p.id,
-                            p.adapter,
-                            p.resolved_keys().len(),
-                            p.models.len(),
-                            if p.enabled { "" } else { " (disabled)" }
-                        );
-                    }
-                    for p in &cfg.oauth_providers {
-                        println!(
-                            "  oauth:{:<18} {}",
-                            p.id,
-                            if connected.contains(&p.id) { "connected" } else { "not connected" }
-                        );
-                    }
-                    if cfg.providers.is_empty() && cfg.oauth_providers.is_empty() {
-                        println!("No accounts yet — add a provider (ulg provider add <preset>).");
-                    }
-                }
-                Ok(())
-            }
-        },
+        Some(Command::Account { action }) => account_action(action),
         Some(Command::Alias { action }) => alias_action(action),
         Some(Command::Catalog { query, json: as_json }) => {
             let q = query.clone().unwrap_or_default().to_lowercase();
@@ -797,8 +912,19 @@ async fn run(cli: &Cli) -> Result<(), String> {
         Some(Command::Profile { action }) => profile_action(action),
         Some(Command::Service { action }) => service_action(action, cli),
         Some(Command::Shim { action }) => shim_action(action),
-        Some(Command::Update { json: as_json }) => update_check(*as_json).await,
+        Some(Command::Update { json: as_json, channel, apply, rollback }) => {
+            update_action(*as_json, channel.clone(), apply.clone(), *rollback).await
+        }
         Some(Command::Uninstall { purge, yes }) => {
+            // Ownership manifest (7.2): only remove files we marked as ours.
+            for entry in batch2::ownership_manifest(&gateway_home()) {
+                if entry["kind"].as_str() == Some("bridge") {
+                    if let Some(id) = entry["id"].as_str() {
+                        let _ = batch2::disconnect_bridge(id, &home_dir(), &gateway_home());
+                        println!("Disconnected bridge {id} (snapshot restored where available)");
+                    }
+                }
+            }
             let _ = service_action(&ServiceAction::Uninstall { no_activate: false }, cli);
             let _ = shim_action(&ShimAction::Uninstall);
             if *purge {
@@ -978,6 +1104,7 @@ fn combo_action(action: &ComboAction) -> Result<(), String> {
                 targets: parsed,
                 strategy: if strategy == "weighted" { "weighted".into() } else { "failover".into() },
                 enabled: true,
+                ..Default::default()
             };
             println!("Added combo/{} ({}, {} targets)", combo.id, combo.strategy, combo.targets.len());
             cfg.combos.push(combo);
@@ -1108,6 +1235,26 @@ fn systemctl(args: &[&str]) {
 
 fn service_action(action: &ServiceAction, cli: &Cli) -> Result<(), String> {
     match action {
+        ServiceAction::Generate { platform, json: as_json } => {
+            let exe = std::env::current_exe().map(|p| p.display().to_string())
+                .unwrap_or_else(|_| "ulg".into());
+            let (_, port, _) = listen_addr(cli);
+            let units = batch2::service_units(&exe, port);
+            if *as_json {
+                print_json(&units);
+            } else {
+                match platform.as_str() {
+                    "systemd" => println!("{}", units["systemd"].as_str().unwrap_or("")),
+                    "launchd" => println!("{}", units["launchd"].as_str().unwrap_or("")),
+                    "windows" => {
+                        println!("{}", units["windows"]["serviceCreate"].as_str().unwrap_or(""));
+                        println!("{}", units["windows"]["taskSchedulerXml"].as_str().unwrap_or(""));
+                    }
+                    _ => print_json(&units),
+                }
+            }
+            Ok(())
+        }
         ServiceAction::Install { no_activate } => {
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
             let (_, port, _) = listen_addr(cli);
@@ -1122,6 +1269,9 @@ fn service_action(action: &ServiceAction, cli: &Cli) -> Result<(), String> {
                 std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
             std::fs::write(&path, unit).map_err(|e| e.to_string())?;
+            let _ = batch2::record_ownership(&gateway_home(), json!({
+                "kind": "service-unit", "id": "systemd", "path": path.display().to_string(),
+                "owner": batch2::OWNERSHIP_MARKER, "connectedAt": urmate_gateway::util::now_iso()}));
             println!("Wrote {}", path.display());
             if !no_activate {
                 systemctl(&["daemon-reload"]);
@@ -1219,7 +1369,14 @@ async fn update_check(as_json: bool) -> Result<(), String> {
         .user_agent("ulg-update-check")
         .build()
         .map_err(|e| e.to_string())?;
-    let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
+    let channel = load_config().ok()
+        .and_then(|cfg| cfg.update.get("channel").and_then(|v| v.as_str()).map(|s| s.to_string()))
+        .unwrap_or_else(|| "stable".into());
+    let url = if channel == "stable" {
+        format!("https://api.github.com/repos/{REPO}/releases/latest")
+    } else {
+        format!("https://api.github.com/repos/{REPO}/releases?per_page=5")
+    };
     let resp = tokio::time::timeout(Duration::from_secs(10), client.get(&url).send())
         .await
         .map_err(|_| "update check timed out".to_string())?
@@ -1238,13 +1395,18 @@ async fn update_check(as_json: bool) -> Result<(), String> {
     if !(200..300).contains(&status) {
         return Err(format!("GitHub API returned HTTP {status}"));
     }
-    let latest = data["tag_name"].as_str().unwrap_or("").trim_start_matches('v').to_string();
+    let release = if data.is_array() {
+        data.as_array().and_then(|a| a.first()).cloned().unwrap_or(json!({}))
+    } else {
+        data.clone()
+    };
+    let latest = release["tag_name"].as_str().unwrap_or("").trim_start_matches('v').to_string();
     let available = !latest.is_empty() && latest != current;
     if as_json {
         print_json(&json!({
             "current": current, "latest": latest, "updateAvailable": available,
-            "releaseUrl": data["html_url"],
-            "note": "Check-only: download the new build from the release page; ulg does not self-replace.",
+            "releaseUrl": release["html_url"], "channel": channel,
+            "note": "Apply a downloaded build with: ulg update --apply <path> (backs up binary+config; --rollback restores).",
         }));
     } else if available {
         println!("Update available: v{current} -> v{latest}");
@@ -1325,6 +1487,15 @@ async fn doctor(cli: &Cli, as_json: bool) -> Result<(), String> {
             .map(|(s, _)| format!("HTTP {s}"))
             .unwrap_or_else(|| "unreachable".into()),
     );
+    let proxy = proxy_from_env_cfg(&cfg);
+    check("proxy", true, if proxy.any() {
+        format!("configured {} (socks feature compiled in)", proxy.redacted())
+    } else {
+        "no outbound proxy configured (HTTP_PROXY/HTTPS_PROXY/ALL_PROXY or config proxy)".into()
+    });
+    check("websocket", true, "GET /v1/responses/ws (axum ws)".into());
+    check("build", true, format!("v{} {} {}",
+        env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH));
     let all_ok = checks.iter().all(|c| c["ok"].as_bool().unwrap_or(false));
     if as_json {
         print_json(&json!({"ok": all_ok, "checks": checks}));
@@ -1446,6 +1617,22 @@ async fn mcp_dispatch(method: &str, params: Value) -> Result<Value, (i64, String
                  "prompt": {"type": "string"},
                  "system": {"type": "string"}
              }, "required": ["prompt"]}},
+            {"name": "messages_list", "description": "List queued messages (3.16)",
+             "inputSchema": {"type": "object", "properties": {
+                 "channel": {"type": "string"}}}},
+            {"name": "messages_send", "description": "Queue a message (3.16)",
+             "inputSchema": {"type": "object", "properties": {
+                 "channel": {"type": "string"}, "text": {"type": "string"},
+                 "to": {"type": "string"}}, "required": ["text"]}},
+            {"name": "delegate", "description": "Run an allowlisted command in the delegation jail (3.17)",
+             "inputSchema": {"type": "object", "properties": {
+                 "command": {"type": "string"},
+                 "args": {"type": "array", "items": {"type": "string"}},
+                 "cwd": {"type": "string"}}, "required": ["command"]}},
+            {"name": "advisor_consult", "description": "Consult the advisor model within its allowance (3.18)",
+             "inputSchema": {"type": "object", "properties": {
+                 "question": {"type": "string"}, "context": {"type": "string"}},
+              "required": ["question"]}},
         ]})),
         "tools/call" => {
             let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
@@ -1473,6 +1660,61 @@ async fn mcp_tool(name: &str, args: &Value) -> Result<String, (i64, String)> {
         })
         .to_string()),
         "models" => Ok(json!({"models": aggregate_models(&cfg, true)}).to_string()),
+        "messages_list" => {
+            let channel = args.get("channel").and_then(|v| v.as_str());
+            let raw = std::fs::read_to_string(gateway_home().join("messages.json"))
+                .unwrap_or_else(|_| "[]".into());
+            let messages: Vec<Value> = serde_json::from_str::<Vec<Value>>(&raw)
+                .unwrap_or_default().into_iter()
+                .filter(|m| channel.map(|c| m["channel"].as_str() == Some(c)).unwrap_or(true))
+                .collect();
+            Ok(json!({"messages": messages}).to_string())
+        }
+        "messages_send" => {
+            let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            if text.is_empty() {
+                return Err((-32602, "messages_send needs text".into()));
+            }
+            let message = json!({
+                "id": urmate_gateway::util::uid("msg"),
+                "ts": urmate_gateway::util::now_iso(),
+                "channel": args.get("channel").cloned().unwrap_or(json!("default")),
+                "from": "mcp", "to": args.get("to").cloned().unwrap_or(Value::Null),
+                "text": text, "acked": false});
+            let path = gateway_home().join("messages.json");
+            let mut messages: Vec<Value> = std::fs::read_to_string(&path)
+                .ok().and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_default();
+            messages.push(message.clone());
+            batch2::save_json_file(&path, &json!(messages)).map_err(|e| (-32000, e))?;
+            Ok(json!({"ok": true, "message": message}).to_string())
+        }
+        "delegate" => {
+            let result = batch2::run_delegation(&cfg, &gateway_home(), args).await
+                .map_err(|(status, message)| (-32000 - status as i64, message))?;
+            Ok(result.to_string())
+        }
+        "advisor_consult" => {
+            let question = args.get("question").and_then(|v| v.as_str()).unwrap_or("");
+            if question.is_empty() {
+                return Err((-32602, "advisor_consult needs a question".into()));
+            }
+            let enabled = cfg.advisor.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+            let model_name = cfg.advisor.get("model").and_then(|v| v.as_str()).unwrap_or("");
+            if !enabled || model_name.is_empty() {
+                return Err((-32000, "Advisor is not enabled (advisor.enabled + advisor.model)".into()));
+            }
+            let (provider, model, display) =
+                resolve_route(&cfg, model_name).map_err(|e| (-32000, e.message))?;
+            let body = json!({"model": display, "messages": [
+                {"role": "system", "content": "You are an advisor model. Give concise, practical advice."},
+                {"role": "user", "content": question}]});
+            let canonical = parse_client_request(ClientFormat::Chat, &body);
+            let client = reqwest::Client::new();
+            let data = call_upstream(&client, &provider, &canonical, &model)
+                .await.map_err(|e| (-32000, e.message))?;
+            let parsed = parse_upstream_response(&provider.adapter, &data, &model);
+            Ok(parsed.text)
+        }
         "chat" => {
             let prompt = args.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
             if prompt.is_empty() {
@@ -1497,4 +1739,176 @@ async fn mcp_tool(name: &str, args: &Value) -> Result<String, (i64, String)> {
         }
         _ => Err((-32602, format!("unknown tool: {name}"))),
     }
+}
+
+fn account_action(action: &AccountAction) -> Result<(), String> {
+    match action {
+        AccountAction::List { json: as_json } => {
+            let cfg = load_config()?;
+            let connected: Vec<String> =
+                std::fs::read_to_string(gateway_home().join("oauth_tokens.json"))
+                    .ok()
+                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                    .and_then(|v| v.as_object().map(|o| o.keys().cloned().collect()))
+                    .unwrap_or_default();
+            if *as_json {
+                print_json(&json!({
+                    "accounts": cfg.providers.iter().map(|p| json!({
+                        "id": p.id, "provider": p.id, "name": p.name, "adapter": p.adapter,
+                        "kind": p.kind, "enabled": p.enabled, "models": p.models,
+                        "keyCount": p.resolved_keys().len(),
+                        "siblingGroup": p.sibling_group, "accountPool": p.account_pool,
+                        "paused": p.paused || p.paused_until_unix > urmate_gateway::util::now_unix(),
+                    })).collect::<Vec<_>>(),
+                    "pools": cfg.account_pools,
+                    "oauth": cfg.oauth_providers.iter().map(|p| json!({
+                        "id": p.id, "name": p.name, "siblingGroup": p.sibling_group,
+                        "sharedLogin": p.shared_login, "refreshOwner": p.refresh_owner,
+                        "connected": connected.contains(&p.id)
+                            || (p.shared_login && connected.contains(&format!("group:{}", p.sibling_group))),
+                    })).collect::<Vec<_>>(),
+                }));
+            } else {
+                for p in &cfg.providers {
+                    println!("  {:<24} {:<12} {} key(s), {} models{}{}{}",
+                        p.id, p.adapter, p.resolved_keys().len(), p.models.len(),
+                        if p.enabled { "" } else { " (disabled)" },
+                        if p.account_pool.is_empty() { String::new() } else { format!(" pool={}", p.account_pool) },
+                        if p.paused { " (paused)" } else { "" });
+                }
+                for p in &cfg.oauth_providers {
+                    println!("  oauth:{:<18} {}{}", p.id,
+                        if connected.contains(&p.id) { "connected" } else { "not connected" },
+                        if p.sibling_group.is_empty() { String::new() }
+                        else { format!(" group={}", p.sibling_group) });
+                }
+                if cfg.providers.is_empty() && cfg.oauth_providers.is_empty() {
+                    println!("No accounts yet — add a provider (ulg provider add <preset>).");
+                }
+            }
+            Ok(())
+        }
+        AccountAction::Show { id, json: as_json } => {
+            let cfg = load_config()?;
+            let provider = cfg.providers.iter().find(|p| &p.id == id)
+                .ok_or_else(|| format!("Account/provider \"{id}\" not found"))?;
+            if *as_json {
+                print_json(&provider.public_json());
+            } else {
+                println!("{} ({}) adapter={} kind={} models={} keys={} pool={} paused={}",
+                    provider.id, provider.name, provider.adapter, provider.kind,
+                    provider.models.len(), provider.resolved_keys().len(),
+                    provider.account_pool, provider.paused);
+            }
+            Ok(())
+        }
+        AccountAction::Pause { id, seconds } => {
+            let mut cfg = load_config()?;
+            let provider = cfg.providers.iter_mut().find(|p| &p.id == id)
+                .ok_or_else(|| format!("Account/provider \"{id}\" not found"))?;
+            provider.paused_until_unix = urmate_gateway::util::now_unix() + seconds;
+            provider.pause_reason = "manual pause (CLI)".into();
+            save_config(&cfg)?;
+            println!("Paused {id} for {seconds}s");
+            Ok(())
+        }
+        AccountAction::Resume { id } => {
+            let mut cfg = load_config()?;
+            let provider = cfg.providers.iter_mut().find(|p| &p.id == id)
+                .ok_or_else(|| format!("Account/provider \"{id}\" not found"))?;
+            provider.paused = false;
+            provider.paused_until_unix = 0;
+            provider.pause_reason = String::new();
+            save_config(&cfg)?;
+            println!("Resumed {id}");
+            Ok(())
+        }
+        AccountAction::Pool { action } => match action {
+            PoolAction::List { json: as_json } => {
+                let cfg = load_config()?;
+                if *as_json {
+                    print_json(&json!({"pools": cfg.account_pools}));
+                } else if cfg.account_pools.is_empty() {
+                    println!("No account pools. Try: ulg account pool add main --policy round_robin --providers openai,anthropic");
+                } else {
+                    for pool in &cfg.account_pools {
+                        println!("  {:<20} {} {:?}", pool["id"].as_str().unwrap_or(""),
+                                 pool["policy"].as_str().unwrap_or(""), pool["providers"]);
+                    }
+                }
+                Ok(())
+            }
+            PoolAction::Add { id, policy, providers } => {
+                if !["round_robin", "weighted", "least_used", "fill_first"].contains(&policy.as_str()) {
+                    return Err("policy must be round_robin|weighted|least_used|fill_first".into());
+                }
+                let mut cfg = load_config()?;
+                let provider_ids: Vec<String> = providers.as_deref().unwrap_or("")
+                    .split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+                for pid in &provider_ids {
+                    if let Some(p) = cfg.providers.iter_mut().find(|p| &p.id == pid) {
+                        p.account_pool = id.clone();
+                    }
+                }
+                let pool = json!({"id": id, "policy": policy, "providers": provider_ids});
+                if let Some(existing) = cfg.account_pools.iter_mut()
+                    .find(|p| p["id"].as_str() == Some(id.as_str())) {
+                    *existing = pool;
+                } else {
+                    cfg.account_pools.push(pool);
+                }
+                save_config(&cfg)?;
+                println!("Pool {id} ({policy}) saved");
+                Ok(())
+            }
+            PoolAction::Remove { id } => {
+                let mut cfg = load_config()?;
+                let before = cfg.account_pools.len();
+                cfg.account_pools.retain(|p| p["id"].as_str() != Some(id.as_str()));
+                if cfg.account_pools.len() == before {
+                    return Err(format!("Pool \"{id}\" not found"));
+                }
+                save_config(&cfg)?;
+                println!("Removed pool {id}");
+                Ok(())
+            }
+        },
+    }
+}
+
+async fn update_action(
+    as_json: bool,
+    channel: Option<String>,
+    apply: Option<String>,
+    rollback: bool,
+) -> Result<(), String> {
+    if let Some(channel) = &channel {
+        if !["stable", "beta", "nightly"].contains(&channel.as_str()) {
+            return Err("channel must be stable|beta|nightly".into());
+        }
+        let mut cfg = load_config()?;
+        cfg.update.insert("channel".into(), json!(channel));
+        save_config(&cfg)?;
+        println!("Update channel: {channel}");
+    }
+    if rollback {
+        let target = std::env::current_exe().map_err(|e| e.to_string())?;
+        let result = batch2::rollback_update(&gateway_home(), &target)?;
+        if as_json { print_json(&result); }
+        else { println!("Rolled back from {}", result["restoredFrom"].as_str().unwrap_or("")); }
+        return Ok(());
+    }
+    if let Some(path) = &apply {
+        let target = std::env::current_exe().map_err(|e| e.to_string())?;
+        let result = batch2::apply_update_from_file(
+            &gateway_home(), &PathBuf::from(path), &target)?;
+        if as_json { print_json(&result); }
+        else {
+            println!("Applied update from {path}");
+            println!("Backup: {}", result["backup"].as_str().unwrap_or(""));
+            println!("Restart the gateway. Rollback: ulg update --rollback");
+        }
+        return Ok(());
+    }
+    update_check(as_json).await
 }

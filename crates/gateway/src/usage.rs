@@ -16,7 +16,17 @@ pub struct UsageStore {
     home: PathBuf,
     pub entries: Vec<Value>,
     pub logs: Vec<Value>,
+    /// Byte budgets (1.18): serialized-size accounting, oldest evicted first.
+    pub entries_budget_bytes: usize,
+    pub logs_budget_bytes: usize,
+    pub entries_bytes: usize,
+    pub logs_bytes: usize,
+    pub evicted_entries: u64,
+    pub evicted_logs: u64,
 }
+pub fn value_bytes(v: &Value) -> usize { v.to_string().len() + 1 }
+pub const DEFAULT_ENTRIES_BUDGET: usize = 2 * 1024 * 1024;
+pub const DEFAULT_LOGS_BUDGET: usize = 1024 * 1024;
 
 fn read_jsonl(path: &std::path::Path, cap: usize) -> Vec<Value> {
     let Ok(raw) = std::fs::read_to_string(path) else { return Vec::new() };
@@ -57,7 +67,52 @@ impl UsageStore {
             }
         }
         let logs = read_jsonl(&home.join("logs.jsonl"), MAX_LOGS);
-        UsageStore { home, entries, logs }
+        let mut store = UsageStore {
+            home, entries, logs,
+            entries_budget_bytes: DEFAULT_ENTRIES_BUDGET,
+            logs_budget_bytes: DEFAULT_LOGS_BUDGET,
+            entries_bytes: 0, logs_bytes: 0, evicted_entries: 0, evicted_logs: 0,
+        };
+        store.recount();
+        store.enforce_budgets();
+        store
+    }
+
+    pub fn recount(&mut self) {
+        self.entries_bytes = self.entries.iter().map(value_bytes).sum();
+        self.logs_bytes = self.logs.iter().map(value_bytes).sum();
+    }
+    pub fn set_budgets(&mut self, entries: Option<usize>, logs: Option<usize>) {
+        if let Some(v) = entries.filter(|v| *v > 0) { self.entries_budget_bytes = v; }
+        if let Some(v) = logs.filter(|v| *v > 0) { self.logs_budget_bytes = v; }
+        self.enforce_budgets();
+    }
+    /// Evict oldest until count caps and byte budgets both hold.
+    pub fn enforce_budgets(&mut self) {
+        while self.entries.len() > MAX_ENTRIES
+            || (self.entries_bytes > self.entries_budget_bytes && self.entries.len() > 1)
+        {
+            let old = self.entries.remove(0);
+            self.entries_bytes = self.entries_bytes.saturating_sub(value_bytes(&old));
+            self.evicted_entries += 1;
+        }
+        while self.logs.len() > MAX_LOGS
+            || (self.logs_bytes > self.logs_budget_bytes && self.logs.len() > 1)
+        {
+            let old = self.logs.remove(0);
+            self.logs_bytes = self.logs_bytes.saturating_sub(value_bytes(&old));
+            self.evicted_logs += 1;
+        }
+    }
+    pub fn memory_json(&self) -> Value {
+        json!({
+            "entries": {"count": self.entries.len(), "bytes": self.entries_bytes,
+                        "budgetBytes": self.entries_budget_bytes, "maxCount": MAX_ENTRIES,
+                        "evicted": self.evicted_entries},
+            "logs": {"count": self.logs.len(), "bytes": self.logs_bytes,
+                     "budgetBytes": self.logs_budget_bytes, "maxCount": MAX_LOGS,
+                     "evicted": self.evicted_logs},
+        })
     }
 
     pub fn record(&mut self, mut entry: Value) {
@@ -65,10 +120,9 @@ impl UsageStore {
             m.entry("ts".to_string()).or_insert_with(|| json!(now_iso()));
         }
         append_jsonl(&self.home.join("usage.jsonl"), &entry);
+        self.entries_bytes += value_bytes(&entry);
         self.entries.push(entry.clone());
-        if self.entries.len() > MAX_ENTRIES {
-            self.entries = self.entries.split_off(self.entries.len() - MAX_ENTRIES);
-        }
+        self.enforce_budgets();
         let status = entry.get("status").and_then(|v| v.as_i64()).unwrap_or(0);
         let fmt = entry.get("clientFormat").and_then(|v| v.as_str()).unwrap_or("-");
         let provider = entry.get("provider").and_then(|v| v.as_str()).unwrap_or("-");
@@ -110,10 +164,9 @@ impl UsageStore {
             }
         }
         append_jsonl(&self.home.join("logs.jsonl"), &entry);
+        self.logs_bytes += value_bytes(&entry);
         self.logs.push(entry);
-        if self.logs.len() > MAX_LOGS {
-            self.logs = self.logs.split_off(self.logs.len() - MAX_LOGS);
-        }
+        self.enforce_budgets();
     }
 
     pub fn summary(&self) -> Value {
@@ -182,5 +235,23 @@ impl UsageStore {
             "recent": recent,
             "entries": entries,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn byte_budget_eviction() {
+        let home = std::env::temp_dir().join(format!("ulg-usage-{}", crate::util::random_hex(6)));
+        let mut store = UsageStore::new(home.clone());
+        store.set_budgets(Some(300), Some(200));
+        for i in 0..20 {
+            store.record(json!({"status":200,"model":format!("m{i}"),"pad":"x".repeat(50)}));
+        }
+        assert!(store.entries_bytes <= 300 || store.entries.len() <= 1, "{}", store.entries_bytes);
+        assert!(store.evicted_entries > 0);
+        assert_eq!(store.memory_json()["entries"]["budgetBytes"], 300);
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

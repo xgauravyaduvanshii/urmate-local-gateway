@@ -6,6 +6,7 @@
 //!
 //! Owner: Gaurav Kumar Yadav — urmate.tech <gaurav@urmate.tech>, MIT.
 
+pub mod batch2;
 pub mod bridges;
 pub mod config;
 pub mod features;

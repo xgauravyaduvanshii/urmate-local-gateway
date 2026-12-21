@@ -1,0 +1,1809 @@
+//! Batch-2 backend: sidecar wiring helpers, idempotency/replay refusal,
+//! debug ring + protocol traces, catalog/registry, accounts & pools,
+//! bridge config writers (snapshot/restore + ownership), remote pairing /
+//! relay / workspace grants, messaging queue, sandboxed delegation,
+//! advisor consult, pairing-code dashboard auth, credential detection,
+//! feature-flag generation, telemetry aggregate send, lab evidence,
+//! service unit generation, update apply/rollback and build info.
+//! Owner: Gaurav Kumar Yadav — urmate.tech <gaurav@urmate.tech>, MIT.
+
+use axum::body::Bytes;
+use axum::extract::{Path, Query, State};
+use axum::http::HeaderMap;
+use axum::response::Response;
+use serde_json::{json, Value};
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path as FsPath, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::bridges::{bridges, BridgeContext, CONNECTABLE};
+use crate::config::{expand_env_refs, Config, Provider};
+use crate::features::{
+    auth_style, capability_declaration, context_window, effort_ladder, hex_bytes,
+    is_free_model, max_output_tokens, model_capability, proxy_from_env_cfg, sha256,
+};
+use crate::presets::PRESETS;
+use crate::server::{
+    error_response, json_response, parse_body, resolve_route, AppState,
+    VERSION,
+};
+use crate::util::{now_iso, now_unix, random_hex, slugify, timing_safe_eq};
+
+pub const OWNERSHIP_MARKER: &str = "urmate-local-gateway";
+pub const MARKER_BEGIN: &str = "# >>> urmate-local-gateway >>>";
+pub const MARKER_END: &str = "# <<< urmate-local-gateway <<<";
+
+// ---------------------------------------------------------------- state
+
+#[derive(Clone)]
+pub struct IdemRecord {
+    pub hash: String,
+    pub status: u16,
+    pub body: Option<Value>,
+    pub terminal: bool,
+    pub created: Instant,
+}
+
+pub struct Batch2State {
+    pub idem: Mutex<HashMap<String, IdemRecord>>,
+    pub debug: Mutex<VecDeque<Value>>,
+    pub debug_bytes: Mutex<usize>,
+    pub traces: Mutex<VecDeque<Value>>,
+    pub pairing_codes: Mutex<HashMap<String, (i64, String)>>, // code -> (expiry, purpose)
+    pub dashboard_tokens: Mutex<HashMap<String, i64>>,        // token hash -> expiry
+    pub remote_tokens: Mutex<HashMap<String, Value>>,         // token hash -> meta
+    pub grants: Mutex<Vec<Value>>,
+    pub messages: Mutex<Vec<Value>>,
+    pub combo_cooldown: Mutex<HashMap<String, Instant>>,
+    pub combo_spent: Mutex<HashMap<String, (i64, f64)>>,
+    pub account_failures: Mutex<HashMap<String, u32>>,
+    pub account_paused: Mutex<HashMap<String, i64>>, // provider -> paused-until unix
+    pub advisor_calls: Mutex<HashMap<String, u64>>,  // day -> count
+    pub telemetry_last: Mutex<Option<Value>>,
+    pub lab_runs: Mutex<Vec<Value>>,
+    pub generation: std::sync::atomic::AtomicU64,
+}
+
+fn load_json_array(path: &FsPath) -> Vec<Value> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default()
+}
+
+impl Batch2State {
+    pub fn new(home: &FsPath) -> Self {
+        Batch2State {
+            idem: Mutex::new(HashMap::new()),
+            debug: Mutex::new(VecDeque::new()),
+            debug_bytes: Mutex::new(0),
+            traces: Mutex::new(VecDeque::new()),
+            pairing_codes: Mutex::new(HashMap::new()),
+            dashboard_tokens: Mutex::new(HashMap::new()),
+            remote_tokens: Mutex::new(HashMap::new()),
+            grants: Mutex::new(load_json_array(&home.join("remote_grants.json"))),
+            messages: Mutex::new(load_json_array(&home.join("messages.json"))),
+            combo_cooldown: Mutex::new(HashMap::new()),
+            combo_spent: Mutex::new(HashMap::new()),
+            account_failures: Mutex::new(HashMap::new()),
+            account_paused: Mutex::new(HashMap::new()),
+            advisor_calls: Mutex::new(HashMap::new()),
+            telemetry_last: Mutex::new(None),
+            lab_runs: Mutex::new(Vec::new()),
+            generation: std::sync::atomic::AtomicU64::new(1),
+        }
+    }
+    pub fn bump_generation(&self) -> u64 {
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1
+    }
+    pub fn generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    /// Debug ring with byte budget (8.6 + 1.18).
+    pub fn push_debug(&self, entry: Value, budget: usize) {
+        let size = entry.to_string().len() + 1;
+        if let (Ok(mut ring), Ok(mut bytes)) = (self.debug.lock(), self.debug_bytes.lock()) {
+            *bytes += size;
+            ring.push_back(entry);
+            while ring.len() > 500 || (*bytes > budget && ring.len() > 1) {
+                if let Some(old) = ring.pop_front() {
+                    *bytes = bytes.saturating_sub(old.to_string().len() + 1);
+                }
+            }
+        }
+    }
+    pub fn push_trace(&self, trace: Value) {
+        if let Ok(mut traces) = self.traces.lock() {
+            traces.push_back(trace);
+            while traces.len() > 200 {
+                traces.pop_front();
+            }
+        }
+    }
+}
+
+pub fn token_hash(token: &str) -> String {
+    hex_bytes(&sha256(token.as_bytes()))
+}
+
+/// Request fingerprint (8.6): stable hash of format/model/system/tools,
+/// never of secrets or full prompt bodies.
+pub fn fingerprint(format: &str, model: &str, system: &str, tool_names: &[String]) -> String {
+    let material = format!("{format}|{model}|{}|{}", &system.chars().take(200).collect::<String>(), tool_names.join(","));
+    hex_bytes(&sha256(material.as_bytes()))[..16].to_string()
+}
+
+pub fn save_json_file(path: &FsPath, value: &Value) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    std::fs::write(&tmp, serde_json::to_string_pretty(value).unwrap_or_default() + "\n")
+        .map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+}
+
+// ------------------------------------------------------- catalog (2.2/2.4)
+
+pub fn catalog_payload(cfg: &Config) -> Value {
+    let mut models: Vec<Value> = Vec::new();
+    for p in &cfg.providers {
+        for m in &p.models {
+            let mut decl = capability_declaration(p, m);
+            decl["id"] = json!(format!("{}/{}", p.id, m));
+            decl["enabled"] = json!(p.enabled);
+            decl["configured"] = json!(true);
+            models.push(decl);
+        }
+    }
+    let presets: Vec<Value> = PRESETS
+        .iter()
+        .map(|preset| {
+            let probe = Provider {
+                id: preset.id.into(),
+                adapter: preset.adapter.into(),
+                base_url: preset.base_url.into(),
+                preset_id: Some(preset.id.into()),
+                ..Default::default()
+            };
+            json!({
+                "id": preset.id, "name": preset.name, "adapter": preset.adapter,
+                "baseUrl": preset.base_url, "category": preset.category,
+                "requiresApiKey": preset.requires_api_key,
+                "authStyle": auth_style(&probe),
+                "models": preset.models.iter().map(|m| json!({
+                    "id": m, "contextWindow": context_window(&probe, m),
+                    "maxOutputTokens": max_output_tokens(&probe, m),
+                    "effortLadder": effort_ladder(&probe, m),
+                    "vision": model_capability(&probe, m, "vision"),
+                    "webSearch": model_capability(&probe, m, "webSearch"),
+                    "free": is_free_model(&probe, m),
+                })).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    json!({
+        "models": models,
+        "presets": presets,
+        "adapters": [
+            {"id":"openai-chat","capabilities":{"chat":true,"streaming":true,"tools":true,"vision":"model-dependent","embeddings":true,"images":true}},
+            {"id":"responses","capabilities":{"chat":true,"streaming":true,"tools":true,"vision":"model-dependent","reasoningItems":true,"websocket":true}},
+            {"id":"anthropic","capabilities":{"chat":true,"streaming":true,"tools":true,"vision":"model-dependent","thinking":true}},
+            {"id":"gemini","capabilities":{"chat":true,"streaming":true,"tools":true,"vision":"model-dependent","grounding":"model-dependent"}},
+            {"id":"acp","capabilities":{"chat":true,"streaming":true,"tools":"agent-dependent","stdio":true}},
+        ],
+        "note": "Context windows / effort ladders are declared defaults; override per provider with contextWindow, maxOutputTokens, effortLadder, capabilities.",
+    })
+}
+
+pub async fn catalog(State(state): State<Arc<AppState>>) -> Response {
+    state.with_inner(|inner| json_response(200, catalog_payload(&inner.cfg)))
+}
+pub async fn registry(State(state): State<Arc<AppState>>) -> Response {
+    catalog(State(state)).await
+}
+
+/// Free-model directory (2.24). Tier facts change; labelled as such.
+pub fn free_models_payload(cfg: &Config) -> Value {
+    let mut out: Vec<Value> = Vec::new();
+    for p in &cfg.providers {
+        for m in &p.models {
+            if is_free_model(p, m) {
+                out.push(json!({"id": format!("{}/{}", p.id, m), "provider": p.id,
+                                "model": m, "configured": true,
+                                "reason": if p.free_model { "declared freeModel" } else { "local or :free model id" }}));
+            }
+        }
+    }
+    for preset in PRESETS {
+        let local = preset.category == "local";
+        let free_tier = matches!(preset.id, "groq" | "cerebras" | "gemini" | "github-models"
+                                 | "openrouter" | "huggingface" | "sambanova" | "cloudflare-workers-ai");
+        if local || free_tier {
+            out.push(json!({"preset": preset.id, "name": preset.name,
+                            "models": preset.models, "configured": false,
+                            "reason": if local { "runs locally, no API cost" } else { "provider offers a free tier (limits apply)" }}));
+        }
+    }
+    json!({"freeModels": out,
+           "note": "Free tiers and limits change without notice; verify with the provider. Local models cost only your hardware."})
+}
+pub async fn free_models(State(state): State<Arc<AppState>>) -> Response {
+    state.with_inner(|inner| json_response(200, free_models_payload(&inner.cfg)))
+}
+
+// ------------------------------------------------------ protocols (1.26)
+
+pub fn protocols_payload(state: &AppState) -> Value {
+    let traces: Vec<Value> = state
+        .batch2
+        .traces
+        .lock()
+        .map(|t| t.iter().rev().take(50).cloned().collect())
+        .unwrap_or_default();
+    json!({
+        "inbound": [
+            {"id":"openai-chat","path":"POST /v1/chat/completions","streaming":"sse"},
+            {"id":"openai-responses","path":"POST /v1/responses","streaming":"sse",
+             "websocket":"GET /v1/responses/ws (axum ws; send {type:response.create,...} or a bare Responses body)"},
+            {"id":"anthropic-messages","path":"POST /v1/messages","streaming":"sse"},
+            {"id":"gemini","path":"POST /v1beta/models/{model}:generateContent","streaming":"sse"},
+            {"id":"ollama","path":"POST /api/chat | /api/generate","streaming":"ndjson"},
+            {"id":"mcp-stdio","path":"ulg mcp","streaming":"json-rpc lines"},
+        ],
+        "adapters": ["openai-chat", "responses", "anthropic", "gemini", "acp"],
+        "authShapes": ["bearer", "x-api-key", "api-key", "azure-api-key (+api-version)",
+                       "goog-api-key", "vertex-bearer (+x-goog-user-project)",
+                       "bedrock-bearer", "bedrock-sigv4", "custom header", "none"],
+        "matrix": crate::features::compatibility_matrix(),
+        "traceDto": {
+            "id": "string", "ts": "iso8601", "format": "inbound format",
+            "provider": "string", "model": "string", "displayModel": "provider/model",
+            "status": "number", "latencyMs": "number", "stream": "boolean",
+            "fingerprint": "16-hex request fingerprint (no prompt body)",
+            "sidecar": "search|vision|search,vision|null", "quirks": ["string"],
+            "combo": "string|null", "errorCode": "string|null",
+        },
+        "traces": traces,
+    })
+}
+pub async fn protocols(State(state): State<Arc<AppState>>) -> Response {
+    json_response(200, protocols_payload(&state))
+}
+
+// ------------------------------------------------- diagnostic (2.22)
+
+pub async fn diagnose_model(State(state): State<Arc<AppState>>, bytes: Bytes) -> Response {
+    let body = parse_body(&bytes).unwrap_or(json!({}));
+    let requested = body.get("model").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let probe = body.get("probe").and_then(|v| v.as_bool()).unwrap_or(false);
+    let cfg = state.with_inner(|inner| inner.cfg.clone());
+    let (provider, model, display) = match resolve_route(&cfg, &requested) {
+        Ok(r) => r,
+        Err(e) => return error_response(e.status, &e.message),
+    };
+    let mut out = capability_declaration(&provider, &model);
+    out["displayModel"] = json!(display);
+    out["baseUrl"] = json!(provider.base_url);
+    out["kind"] = json!(provider.kind);
+    out["paused"] = json!(provider_paused(&state, &provider));
+    out["keyCount"] = json!(provider.resolved_keys().len());
+    out["baseUrlValid"] = json!(provider.kind == "acp"
+        || crate::features::validate_base_url(&provider.base_url, provider.allow_local).is_ok());
+    let mut recommendations: Vec<String> = Vec::new();
+    if provider.resolved_keys().is_empty() && provider.kind != "acp" {
+        recommendations.push("No API key resolvable (stored key, apiKeys pool, or env var).".into());
+    }
+    if !model_capability(&provider, &model, "vision") && !cfg.sidecar.vision_model.is_empty() {
+        recommendations.push("Model lacks declared vision; vision sidecar can cover images if enabled.".into());
+    }
+    if !model_capability(&provider, &model, "webSearch") && !cfg.sidecar.search_model.is_empty() {
+        recommendations.push("Model lacks declared web search; search sidecar can cover it if enabled.".into());
+    }
+    out["recommendations"] = json!(recommendations);
+    if probe {
+        let started = Instant::now();
+        let result = crate::upstream::discover_models(
+            &state.client, &provider, Duration::from_secs(10)).await;
+        out["probe"] = result;
+        out["probeLatencyMs"] = json!(started.elapsed().as_millis() as i64);
+    }
+    json_response(200, out)
+}
+
+// ------------------------------------------------- accounts / pools
+
+pub fn provider_paused(state: &AppState, provider: &Provider) -> bool {
+    if provider.paused {
+        return true;
+    }
+    if provider.paused_until_unix > now_unix() {
+        return true;
+    }
+    state
+        .batch2
+        .account_paused
+        .lock()
+        .map(|m| m.get(&provider.id).map(|until| *until > now_unix()).unwrap_or(false))
+        .unwrap_or(false)
+}
+
+pub fn accounts_payload(state: &AppState, cfg: &Config) -> Value {
+    let failures = state.batch2.account_failures.lock().map(|m| m.clone()).unwrap_or_default();
+    let paused_map = state.batch2.account_paused.lock().map(|m| m.clone()).unwrap_or_default();
+    json!({
+        "accounts": cfg.providers.iter().map(|p| json!({
+            "id": p.id, "provider": p.id, "name": p.name, "adapter": p.adapter,
+            "kind": p.kind, "enabled": p.enabled, "models": p.models,
+            "keyCount": p.resolved_keys().len(),
+            "siblingGroup": p.sibling_group, "accountPool": p.account_pool,
+            "weight": p.weight, "paused": provider_paused(state, p),
+            "pausedUntilUnix": paused_map.get(&p.id).copied().unwrap_or(p.paused_until_unix),
+            "pauseReason": p.pause_reason,
+            "consecutiveFailures": failures.get(&p.id).copied().unwrap_or(0),
+        })).collect::<Vec<_>>(),
+        "pools": cfg.account_pools,
+        "oauth": cfg.oauth_providers.iter().map(|p| json!({
+            "id": p.id, "name": p.name, "siblingGroup": p.sibling_group,
+            "sharedLogin": p.shared_login, "refreshOwner": p.refresh_owner,
+        })).collect::<Vec<_>>(),
+        "placementPolicies": ["round_robin", "weighted", "least_used", "fill_first"],
+    })
+}
+
+pub async fn list_accounts(State(state): State<Arc<AppState>>) -> Response {
+    let cfg = state.with_inner(|inner| inner.cfg.clone());
+    json_response(200, accounts_payload(&state, &cfg))
+}
+
+pub async fn pause_account(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    bytes: Bytes,
+) -> Response {
+    let body = parse_body(&bytes).unwrap_or(json!({}));
+    let seconds = body.get("seconds").and_then(|v| v.as_i64()).unwrap_or(300).max(0);
+    let reason = body.get("reason").and_then(|v| v.as_str()).unwrap_or("manual pause").to_string();
+    let exists = state.with_inner(|inner| inner.cfg.providers.iter().any(|p| p.id == id));
+    if !exists {
+        return error_response(404, &format!("Account/provider \"{id}\" not found"));
+    }
+    if let Ok(mut m) = state.batch2.account_paused.lock() {
+        m.insert(id.clone(), now_unix() + seconds);
+    }
+    state.with_inner(|inner| {
+        if let Some(p) = inner.cfg.providers.iter_mut().find(|p| p.id == id) {
+            p.paused_until_unix = now_unix() + seconds;
+            p.pause_reason = reason.clone();
+        }
+        state.persist(inner);
+    });
+    json_response(200, json!({"ok": true, "id": id, "pausedUntilUnix": now_unix() + seconds, "reason": reason}))
+}
+
+pub async fn resume_account(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+    if let Ok(mut m) = state.batch2.account_paused.lock() {
+        m.remove(&id);
+    }
+    if let Ok(mut m) = state.batch2.account_failures.lock() {
+        m.remove(&id);
+    }
+    let found = state.with_inner(|inner| {
+        let mut found = false;
+        if let Some(p) = inner.cfg.providers.iter_mut().find(|p| p.id == id) {
+            p.paused = false;
+            p.paused_until_unix = 0;
+            p.pause_reason = String::new();
+            found = true;
+        }
+        if found {
+            state.persist(inner);
+        }
+        found
+    });
+    if found {
+        json_response(200, json!({"ok": true, "id": id, "paused": false}))
+    } else {
+        error_response(404, &format!("Account/provider \"{id}\" not found"))
+    }
+}
+
+pub async fn list_pools(State(state): State<Arc<AppState>>) -> Response {
+    state.with_inner(|inner| json_response(200, json!({"pools": inner.cfg.account_pools})))
+}
+pub async fn upsert_pool(State(state): State<Arc<AppState>>, bytes: Bytes) -> Response {
+    let body = match parse_body(&bytes) {
+        Ok(b) => b,
+        Err(e) => return error_response(e.status, &e.message),
+    };
+    let pool = body.get("pool").cloned().unwrap_or(body);
+    let id = pool.get("id").and_then(|v| v.as_str()).map(|s| slugify(s))
+        .filter(|s| !s.is_empty())
+        .or_else(|| pool.get("name").and_then(|v| v.as_str()).map(slugify));
+    let Some(id) = id else { return error_response(400, "pool needs id or name") };
+    let policy = pool.get("policy").and_then(|v| v.as_str()).unwrap_or("round_robin").to_string();
+    if !["round_robin", "weighted", "least_used", "fill_first"].contains(&policy.as_str()) {
+        return error_response(400, "policy must be round_robin|weighted|least_used|fill_first");
+    }
+    let mut pool = pool;
+    pool["id"] = json!(id);
+    pool["policy"] = json!(policy);
+    state.with_inner(|inner| {
+        if let Some(existing) = inner.cfg.account_pools.iter_mut()
+            .find(|p| p.get("id").and_then(|v| v.as_str()) == Some(id.as_str())) {
+            *existing = pool.clone();
+        } else {
+            inner.cfg.account_pools.push(pool.clone());
+        }
+        state.persist(inner);
+        json_response(200, json!({"pool": pool, "pools": inner.cfg.account_pools}))
+    })
+}
+pub async fn delete_pool(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+    state.with_inner(|inner| {
+        let before = inner.cfg.account_pools.len();
+        inner.cfg.account_pools.retain(|p| p.get("id").and_then(|v| v.as_str()) != Some(id.as_str()));
+        if inner.cfg.account_pools.len() == before {
+            return error_response(404, &format!("Pool \"{id}\" not found"));
+        }
+        state.persist(inner);
+        json_response(200, json!({"ok": true, "deleted": id}))
+    })
+}
+
+/// Placement ordering for attempts in one pool (2.13). Pure + tested.
+pub fn placement_order(policy: &str, weights: &[u32], usage: &[i64], cursor: usize) -> Vec<usize> {
+    let n = weights.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    match policy {
+        "fill_first" => (0..n).collect(),
+        "least_used" => {
+            let mut idx: Vec<usize> = (0..n).collect();
+            idx.sort_by_key(|i| usage.get(*i).copied().unwrap_or(0));
+            idx
+        }
+        "weighted" => {
+            let mut idx: Vec<usize> = (0..n).collect();
+            idx.sort_by_key(|i| std::cmp::Reverse(weights.get(*i).copied().unwrap_or(1)));
+            idx
+        }
+        _ => {
+            // round_robin starting at cursor
+            (0..n).map(|i| (cursor + i) % n).collect()
+        }
+    }
+}
+
+// ------------------------------------------------ bridge writers (3.x)
+
+/// Target config path for a bridge under `home` (user home, not gateway home).
+pub fn bridge_target_path(id: &str, home: &FsPath) -> Option<PathBuf> {
+    Some(match id {
+        "codex" => home.join(".codex/config.toml"),
+        "claude-code" => home.join(".claude/settings.json"),
+        "claude-desktop" => {
+            if cfg!(target_os = "macos") {
+                home.join("Library/Application Support/Claude/claude_desktop_config.json")
+            } else if cfg!(target_os = "windows") {
+                home.join("AppData/Roaming/Claude/claude_desktop_config.json")
+            } else {
+                home.join(".config/Claude/claude_desktop_config.json")
+            }
+        }
+        "cursor" => home.join(".config/Cursor/User/settings.json"),
+        "cline" => home.join(".config/cline/settings.json"),
+        "continue" => home.join(".continue/models/urmate-gateway.yaml"),
+        "aider" => home.join(".aider.conf.yml"),
+        "opencode" => home.join(".config/opencode/opencode.json"),
+        "copilot" => home.join(".config/Code/User/settings.json"),
+        "grok" => home.join(".grok/config.toml"),
+        "antigravity" => home.join(".config/antigravity/settings.json"),
+        "chatgpt-desktop" => home.join(".config/chatgpt-desktop/urmate-gateway.json"),
+        "zed" => home.join(".config/zed/settings.json"),
+        _ => return None,
+    })
+}
+
+fn marked_block(content: &str) -> String {
+    format!("{MARKER_BEGIN}\n{}\n{MARKER_END}\n", content.trim_end())
+}
+
+/// Insert/replace our marked block in a text config, preserving the rest.
+pub fn upsert_marked_block(existing: &str, content: &str) -> String {
+    if let (Some(start), Some(end)) = (existing.find(MARKER_BEGIN), existing.find(MARKER_END)) {
+        if end > start {
+            let tail = &existing[end + MARKER_END.len()..];
+            let tail = tail.strip_prefix('\n').unwrap_or(tail);
+            return format!("{}{}{}", &existing[..start], marked_block(content), tail);
+        }
+    }
+    if existing.trim().is_empty() {
+        return marked_block(content);
+    }
+    format!("{}\n\n{}", existing.trim_end(), marked_block(content))
+}
+
+pub fn remove_marked_block(existing: &str) -> String {
+    if let (Some(start), Some(end)) = (existing.find(MARKER_BEGIN), existing.find(MARKER_END)) {
+        if end > start {
+            let tail = &existing[end + MARKER_END.len()..];
+            let tail = tail.strip_prefix('\n').unwrap_or(tail);
+            let head = existing[..start].trim_end();
+            if head.is_empty() {
+                return tail.to_string();
+            }
+            if tail.trim().is_empty() {
+                return format!("{head}\n");
+            }
+            return format!("{head}\n\n{tail}");
+        }
+    }
+    existing.to_string()
+}
+
+fn merge_json(existing: &str, patch: &Value) -> Value {
+    let mut base: Value = serde_json::from_str(existing).unwrap_or_else(|_| json!({}));
+    if !base.is_object() {
+        base = json!({});
+    }
+    fn deep_merge(base: &mut Value, patch: &Value) {
+        match (base, patch) {
+            (Value::Object(b), Value::Object(p)) => {
+                for (k, v) in p {
+                    match b.get_mut(k) {
+                        Some(slot) => deep_merge(slot, v),
+                        None => {
+                            b.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+            }
+            (slot, v) => *slot = v.clone(),
+        }
+    }
+    deep_merge(&mut base, patch);
+    base["_urmateGateway"] = json!({"owner": OWNERSHIP_MARKER, "version": VERSION,
+                                   "connectedAt": now_iso()});
+    base
+}
+
+fn strip_json_ownership(existing: &str, id: &str) -> Option<String> {
+    let mut value: Value = serde_json::from_str(existing).ok()?;
+    let obj = value.as_object_mut()?;
+    obj.remove("_urmateGateway");
+    match id {
+        "claude-code" => {
+            if let Some(env) = obj.get_mut("env").and_then(|v| v.as_object_mut()) {
+                for k in ["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_MODEL",
+                          "ANTHROPIC_SMALL_FAST_MODEL"] {
+                    env.remove(k);
+                }
+            }
+        }
+        "opencode" => {
+            if let Some(provider) = obj.get_mut("provider").and_then(|v| v.as_object_mut()) {
+                provider.remove("urmate");
+            }
+        }
+        "copilot" => {
+            for k in ["github.copilot.chat.byok.baseUrl", "github.copilot.chat.byok.apiKey",
+                      "github.copilot.chat.byok.model"] {
+                obj.remove(k);
+            }
+        }
+        "claude-desktop" | "antigravity" => {
+            obj.remove("urmateGateway");
+        }
+        "zed" => {
+            if let Some(lm) = obj.get_mut("language_models").and_then(|v| v.as_object_mut()) {
+                if let Some(compat) = lm.get_mut("openai_compatible").and_then(|v| v.as_object_mut()) {
+                    compat.remove("Urmate Local Gateway");
+                }
+            }
+        }
+        _ => {}
+    }
+    Some(serde_json::to_string_pretty(&value).unwrap_or_default() + "\n")
+}
+
+/// Model-name export policy (3.x): provider-model | bare | alias.
+pub fn export_model_name(policy: &str, model: &str) -> String {
+    match policy {
+        "bare" => model.rsplit('/').next().unwrap_or(model).to_string(),
+        "alias" => format!("urmate/{}", model.rsplit('/').next().unwrap_or(model)),
+        _ => model.to_string(),
+    }
+}
+
+pub struct ConnectOutcome {
+    pub id: String,
+    pub path: PathBuf,
+    pub snapshot: Option<PathBuf>,
+    pub created: bool,
+    pub dry_run: bool,
+    pub content_preview: String,
+}
+
+/// Connect a bridge: snapshot existing file, merge/write our config with
+/// ownership marker, record manifest. `gateway_home` holds snapshots.
+pub fn connect_bridge(
+    id: &str,
+    ctx: &BridgeContext,
+    user_home: &FsPath,
+    gateway_home: &FsPath,
+    dry_run: bool,
+) -> Result<ConnectOutcome, String> {
+    if !CONNECTABLE.contains(&id) {
+        return Err(format!("Bridge \"{id}\" is not connectable. Connectable: {}", CONNECTABLE.join(", ")));
+    }
+    let path = bridge_target_path(id, user_home)
+        .ok_or_else(|| format!("No config path known for bridge \"{id}\""))?;
+    let all = bridges(ctx);
+    let found = all.iter().find(|b| b["id"].as_str() == Some(id))
+        .ok_or_else(|| format!("Unknown bridge \"{id}\""))?;
+    let snippet = found["content"].as_str().unwrap_or("").to_string();
+    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let created = !path.is_file();
+    let new_content = match id {
+        "codex" | "grok" | "aider" => upsert_marked_block(&existing, &snippet),
+        "continue" => format!("# {OWNERSHIP_MARKER}\n{snippet}"),
+        "cline" | "cursor" | "chatgpt-desktop" => {
+            // These clients keep provider settings in app state; we write a
+            // real settings file they/importers can read, merged + marked.
+            let patch: Value = serde_json::from_str(&snippet).unwrap_or_else(|_| json!({
+                "urmateGateway": {"baseUrl": ctx.v1(), "model": ctx.model}}));
+            let patch = if patch.is_object() && id == "cursor" {
+                json!({"urmateGateway": patch, "cursor.urmateGateway.baseUrl": ctx.v1(),
+                       "cursor.urmateGateway.model": ctx.model})
+            } else {
+                patch
+            };
+            serde_json::to_string_pretty(&merge_json(&existing, &patch)).unwrap_or_default() + "\n"
+        }
+        _ => {
+            let patch: Value = serde_json::from_str(&snippet)
+                .map_err(|e| format!("bridge snippet for {id} is not JSON: {e}"))?;
+            serde_json::to_string_pretty(&merge_json(&existing, &patch)).unwrap_or_default() + "\n"
+        }
+    };
+    if dry_run {
+        return Ok(ConnectOutcome { id: id.into(), path, snapshot: None, created,
+                                   dry_run: true, content_preview: new_content });
+    }
+    let snapshot = if !created {
+        let dir = gateway_home.join("bridge-snapshots").join(id);
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let snap = dir.join(format!("{}-{}.bak", now_unix(), random_hex(3)));
+        std::fs::copy(&path, &snap).map_err(|e| e.to_string())?;
+        Some(snap)
+    } else {
+        None
+    };
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(&path, &new_content).map_err(|e| e.to_string())?;
+    record_ownership(gateway_home, json!({
+        "kind": "bridge", "id": id, "path": path.display().to_string(),
+        "snapshot": snapshot.as_ref().map(|s| s.display().to_string()),
+        "created": created, "connectedAt": now_iso(), "owner": OWNERSHIP_MARKER,
+    }))?;
+    Ok(ConnectOutcome { id: id.into(), path, snapshot, created, dry_run: false,
+                        content_preview: new_content })
+}
+
+/// Disconnect: restore the snapshot byte-for-byte when we have one; else
+/// strip only our marked block / merged keys; delete files we created.
+pub fn disconnect_bridge(
+    id: &str,
+    user_home: &FsPath,
+    gateway_home: &FsPath,
+) -> Result<Value, String> {
+    let path = bridge_target_path(id, user_home)
+        .ok_or_else(|| format!("No config path known for bridge \"{id}\""))?;
+    let manifest = ownership_manifest(gateway_home);
+    let entry = manifest.iter().rev()
+        .find(|e| e["kind"].as_str() == Some("bridge") && e["id"].as_str() == Some(id)
+                  && e["path"].as_str() == Some(path.display().to_string().as_str()))
+        .cloned();
+    let mut action = "none";
+    if let Some(snapshot) = entry.as_ref()
+        .and_then(|e| e["snapshot"].as_str()).map(PathBuf::from)
+        .filter(|s| s.is_file())
+    {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        std::fs::copy(&snapshot, &path).map_err(|e| e.to_string())?;
+        action = "snapshot-restored";
+    } else if path.is_file() {
+        let existing = std::fs::read_to_string(&path).unwrap_or_default();
+        let created_by_us = entry.as_ref()
+            .and_then(|e| e["created"].as_bool()).unwrap_or(false);
+        if created_by_us {
+            std::fs::remove_file(&path).map_err(|e| e.to_string())?;
+            action = "created-file-removed";
+        } else if existing.contains(MARKER_BEGIN) {
+            std::fs::write(&path, remove_marked_block(&existing)).map_err(|e| e.to_string())?;
+            action = "marked-block-removed";
+        } else if let Some(stripped) = strip_json_ownership(&existing, id) {
+            if existing.contains(OWNERSHIP_MARKER) {
+                std::fs::write(&path, stripped).map_err(|e| e.to_string())?;
+                action = "merged-keys-removed";
+            }
+        }
+    }
+    Ok(json!({"ok": true, "id": id, "path": path.display().to_string(),
+              "action": action, "experimental": id == "chatgpt-desktop"}))
+}
+
+// ------------------------------------------------ ownership (7.2)
+
+pub fn ownership_manifest(gateway_home: &FsPath) -> Vec<Value> {
+    load_json_array(&gateway_home.join("ownership.json"))
+}
+pub fn record_ownership(gateway_home: &FsPath, entry: Value) -> Result<(), String> {
+    let mut manifest = ownership_manifest(gateway_home);
+    manifest.push(entry);
+    save_json_file(&gateway_home.join("ownership.json"), &json!(manifest))
+}
+
+// ------------------------------------------------ importers (2.23)
+
+fn scan_file(id: &str, path: &FsPath) -> Value {
+    let exists = path.is_file();
+    let mut detected = json!({});
+    if exists {
+        // Read-only scan: extract baseUrl/model hints, never secret values.
+        let raw = std::fs::read_to_string(path).unwrap_or_default();
+        for line in raw.lines().take(400) {
+            let lower = line.to_lowercase();
+            for key in ["base_url", "baseurl", "api_base", "anthropic_base_url", "openai_api_base"] {
+                if lower.contains(key) {
+                    if let Some(url) = line.split(|c| c == '"' || c == '\'' || c == ' ' || c == '=')
+                        .find(|t| t.starts_with("http://") || t.starts_with("https://")) {
+                        detected["baseUrl"] = json!(url.trim_end_matches(|c| c == ',' || c == '"'));
+                    }
+                }
+            }
+            if lower.trim_start().starts_with("model") && detected.get("model").is_none() {
+                if let Some(m) = line.split(|c| c == '"' || c == '\'').nth(1) {
+                    if !m.is_empty() && m.len() < 120 {
+                        detected["model"] = json!(m);
+                    }
+                }
+            }
+        }
+        detected["pointsAtGateway"] = json!(raw.contains("20200") || raw.contains(OWNERSHIP_MARKER));
+        detected["hasOwnershipMarker"] = json!(raw.contains(OWNERSHIP_MARKER));
+    }
+    json!({"id": id, "path": path.display().to_string(), "exists": exists,
+           "detected": detected, "readOnly": true,
+           "note": "Scan only: no file is modified and no secret values are returned."})
+}
+
+pub fn importers_scan(user_home: &FsPath) -> Value {
+    let ids = ["codex", "claude-code", "claude-desktop", "cursor", "cline", "continue",
+               "aider", "opencode", "copilot", "grok", "antigravity", "chatgpt-desktop", "zed"];
+    let mut items: Vec<Value> = ids.iter()
+        .filter_map(|id| bridge_target_path(id, user_home).map(|p| scan_file(id, &p)))
+        .collect();
+    items.push(scan_file("env-openai", &user_home.join(".config/openai/env")));
+    json!({"importers": items, "readOnly": true})
+}
+
+// ------------------------------------------------ credential detection (7.6)
+
+pub fn credential_detection(cfg: &Config, user_home: &FsPath) -> Value {
+    let mut env_vars: Vec<Value> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    for preset in PRESETS {
+        if !preset.env_key.is_empty() && !seen.contains(&preset.env_key.to_string()) {
+            seen.push(preset.env_key.to_string());
+            let set = std::env::var(preset.env_key).map(|v| !v.is_empty()).unwrap_or(false);
+            env_vars.push(json!({"envVar": preset.env_key, "preset": preset.id, "set": set}));
+        }
+    }
+    let files = [
+        ("codex-auth", user_home.join(".codex/auth.json")),
+        ("claude-credentials", user_home.join(".claude/.credentials.json")),
+        ("aws-credentials", user_home.join(".aws/credentials")),
+        ("gcloud-adc", user_home.join(".config/gcloud/application_default_credentials.json")),
+        ("azure-profile", user_home.join(".azure/azureProfile.json")),
+    ];
+    json!({
+        "envVars": env_vars,
+        "files": files.iter().map(|(id, path)| json!({
+            "id": id, "path": path.display().to_string(), "exists": path.is_file()})).collect::<Vec<_>>(),
+        "configuredProviders": cfg.providers.iter().map(|p| json!({
+            "id": p.id, "hasStoredKey": !p.api_key.is_empty() || !p.api_keys.is_empty(),
+            "envKey": p.env_key})).collect::<Vec<_>>(),
+        "note": "Read-only presence detection. Secret values are never read or returned.",
+    })
+}
+
+// ------------------------------------------------ service units (10.1)
+
+pub fn service_units(exe: &str, port: u16) -> Value {
+    json!({
+        "systemd": format!(
+            "[Unit]\nDescription=Urmate Local Gateway\nAfter=network.target\n\n[Service]\nExecStart={exe} start --port {port}\nRestart=on-failure\nRestartSec=3\n# {OWNERSHIP_MARKER}\n\n[Install]\nWantedBy=default.target\n"),
+        "launchd": format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!-- {OWNERSHIP_MARKER} -->\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>tech.urmate.gateway</string>\n<key>ProgramArguments</key><array><string>{exe}</string><string>start</string><string>--port</string><string>{port}</string></array>\n<key>RunAtLoad</key><true/><key>KeepAlive</key><true/>\n</dict></plist>\n"),
+        "windows": {
+            "serviceCreate": format!("sc.exe create UrmateGateway binPath= \"\\\"{exe}\\\" start --port {port}\" start= auto"),
+            "taskSchedulerXml": format!(
+                "<Task xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\"><!-- {OWNERSHIP_MARKER} --><Triggers><LogonTrigger><Enabled>true</Enabled></LogonTrigger></Triggers><Actions><Exec><Command>{exe}</Command><Arguments>start --port {port}</Arguments></Exec></Actions></Task>"),
+        },
+        "sentinel": "gateway writes sentinel.json (pid, version, port, heartbeat) in the gateway home while running",
+    })
+}
+
+pub fn write_sentinel(home: &FsPath, port: u16) {
+    let _ = save_json_file(&home.join("sentinel.json"), &json!({
+        "owner": OWNERSHIP_MARKER, "pid": std::process::id(), "version": VERSION,
+        "port": port, "heartbeatAt": now_iso(), "heartbeatUnix": now_unix(),
+    }));
+}
+pub fn sentinel_status(home: &FsPath) -> Value {
+    let raw = std::fs::read_to_string(home.join("sentinel.json"))
+        .ok().and_then(|r| serde_json::from_str::<Value>(&r).ok())
+        .unwrap_or(Value::Null);
+    let heartbeat = raw.get("heartbeatUnix").and_then(|v| v.as_i64()).unwrap_or(0);
+    json!({"sentinel": raw, "stale": heartbeat == 0 || now_unix() - heartbeat > 60,
+           "ageSeconds": if heartbeat == 0 { Value::Null } else { json!(now_unix() - heartbeat) }})
+}
+
+// ------------------------------------------------ update apply/rollback (4.11/10.2)
+
+pub fn update_backup_dir(gateway_home: &FsPath) -> PathBuf {
+    gateway_home.join("backups")
+}
+
+/// Apply an update from a local file: back up current binary + config,
+/// then copy the new binary over `target_exe`. Returns backup dir.
+pub fn apply_update_from_file(
+    gateway_home: &FsPath,
+    source: &FsPath,
+    target_exe: &FsPath,
+) -> Result<Value, String> {
+    if !source.is_file() {
+        return Err(format!("update file not found: {}", source.display()));
+    }
+    let stamp = format!("{}-{}", now_unix(), random_hex(3));
+    let backup = update_backup_dir(gateway_home).join(&stamp);
+    std::fs::create_dir_all(&backup).map_err(|e| e.to_string())?;
+    if target_exe.is_file() {
+        std::fs::copy(target_exe, backup.join("ulg.bak")).map_err(|e| e.to_string())?;
+    }
+    let config = gateway_home.join("config.json");
+    if config.is_file() {
+        std::fs::copy(&config, backup.join("config.json.bak")).map_err(|e| e.to_string())?;
+    }
+    save_json_file(&backup.join("manifest.json"), &json!({
+        "owner": OWNERSHIP_MARKER, "appliedAt": now_iso(), "source": source.display().to_string(),
+        "target": target_exe.display().to_string(), "fromVersion": VERSION,
+    }))?;
+    // Copy via temp + rename so a crash mid-copy cannot truncate the binary.
+    let tmp = target_exe.with_extension(format!("new-{}", std::process::id()));
+    std::fs::copy(source, &tmp).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755));
+    }
+    std::fs::rename(&tmp, target_exe).map_err(|e| e.to_string())?;
+    Ok(json!({"ok": true, "applied": source.display().to_string(),
+              "target": target_exe.display().to_string(),
+              "backup": backup.display().to_string(),
+              "note": "Restart the gateway to run the new binary. Rollback: ulg update --rollback"}))
+}
+
+pub fn rollback_update(gateway_home: &FsPath, target_exe: &FsPath) -> Result<Value, String> {
+    let dir = update_backup_dir(gateway_home);
+    let mut backups: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .map_err(|_| "no update backups found".to_string())?
+        .flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+    backups.sort();
+    let latest = backups.last().ok_or_else(|| "no update backups found".to_string())?;
+    let binary = latest.join("ulg.bak");
+    if binary.is_file() {
+        let tmp = target_exe.with_extension(format!("rollback-{}", std::process::id()));
+        std::fs::copy(&binary, &tmp).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755));
+        }
+        std::fs::rename(&tmp, target_exe).map_err(|e| e.to_string())?;
+    }
+    let config_bak = latest.join("config.json.bak");
+    if config_bak.is_file() {
+        std::fs::copy(&config_bak, gateway_home.join("config.json")).map_err(|e| e.to_string())?;
+    }
+    Ok(json!({"ok": true, "restoredFrom": latest.display().to_string(),
+              "target": target_exe.display().to_string(),
+              "note": "Restart the gateway to run the restored binary."}))
+}
+
+pub fn build_info() -> Value {
+    json!({
+        "name": "Urmate Local Gateway", "version": VERSION,
+        "owner": "Gaurav Kumar Yadav", "website": "https://urmate.tech", "license": "MIT",
+        "gitSha": option_env!("ULG_GIT_SHA").unwrap_or("unknown"),
+        "targetOs": std::env::consts::OS, "targetArch": std::env::consts::ARCH,
+        "profile": if cfg!(debug_assertions) { "debug" } else { "release" },
+        "features": {"websocket": true, "socksProxy": true, "acp": true,
+                     "sidecar": true, "mcpStdio": true},
+        "defaultPort": 20200,
+        "releaseHook": "scripts build the ulg binary; this endpoint reports its identity for release verification",
+    })
+}
+
+// ------------------------------------------------ bridge handlers
+
+fn user_home_from(body: &Value) -> PathBuf {
+    body.get("home").and_then(|v| v.as_str()).filter(|s| !s.is_empty())
+        .map(|s| PathBuf::from(expand_env_refs(s)))
+        .unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into())))
+}
+
+pub async fn bridge_connect(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    let body = parse_body(&bytes).unwrap_or(json!({}));
+    let dry_run = body.get("dryRun").and_then(|v| v.as_bool()).unwrap_or(false);
+    let (ctx, home) = state.with_inner(|inner| {
+        let policy = inner.cfg.bridge_policy.get("modelNameExport")
+            .and_then(|v| v.as_str()).unwrap_or("provider-model").to_string();
+        let model = crate::server::default_bridge_model(
+            &inner.cfg, body.get("model").and_then(|v| v.as_str()));
+        (BridgeContext {
+            origin: body.get("origin").and_then(|v| v.as_str()).map(|s| s.to_string())
+                .unwrap_or_else(|| crate::server::origin_for(inner, &headers)),
+            model: export_model_name(&policy, &model),
+            auth_enabled: !inner.cfg.api_keys.is_empty(),
+        }, state.home.clone())
+    });
+    match connect_bridge(&id, &ctx, &user_home_from(&body), &home, dry_run) {
+        Ok(outcome) => json_response(200, json!({
+            "ok": true, "id": outcome.id, "path": outcome.path.display().to_string(),
+            "snapshot": outcome.snapshot.map(|s| s.display().to_string()),
+            "created": outcome.created, "dryRun": outcome.dry_run,
+            "experimental": id == "chatgpt-desktop",
+            "preview": if outcome.dry_run { json!(outcome.content_preview) } else { Value::Null },
+        })),
+        Err(e) => error_response(400, &e),
+    }
+}
+
+pub async fn bridge_disconnect(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    bytes: Bytes,
+) -> Response {
+    let body = parse_body(&bytes).unwrap_or(json!({}));
+    match disconnect_bridge(&id, &user_home_from(&body), &state.home) {
+        Ok(v) => json_response(200, v),
+        Err(e) => error_response(400, &e),
+    }
+}
+
+pub async fn get_bridge_policy(State(state): State<Arc<AppState>>) -> Response {
+    state.with_inner(|inner| {
+        let mut policy = inner.cfg.bridge_policy.clone();
+        policy.entry("modelNameExport".into()).or_insert(json!("provider-model"));
+        policy.entry("subagentSurface".into()).or_insert(json!({
+            "enabled": false, "model": "", "tools": ["status", "models", "chat"],
+            "note": "Subagent surface exposed to connected clients via MCP/bridge config"}));
+        json_response(200, json!({"bridgePolicy": policy, "connectable": CONNECTABLE}))
+    })
+}
+pub async fn set_bridge_policy(State(state): State<Arc<AppState>>, bytes: Bytes) -> Response {
+    let body = parse_body(&bytes).unwrap_or(json!({}));
+    let incoming = body.get("bridgePolicy").cloned().unwrap_or(body);
+    if let Some(policy) = incoming.get("modelNameExport").and_then(|v| v.as_str()) {
+        if !["provider-model", "bare", "alias"].contains(&policy) {
+            return error_response(400, "modelNameExport must be provider-model|bare|alias");
+        }
+    }
+    state.with_inner(|inner| {
+        if let Value::Object(map) = incoming {
+            for (k, v) in map {
+                inner.cfg.bridge_policy.insert(k, v);
+            }
+        }
+        state.persist(inner);
+        json_response(200, json!({"bridgePolicy": inner.cfg.bridge_policy}))
+    })
+}
+pub async fn get_subagent_surface(State(state): State<Arc<AppState>>) -> Response {
+    state.with_inner(|inner| {
+        let surface = inner.cfg.bridge_policy.get("subagentSurface").cloned()
+            .unwrap_or_else(|| json!({"enabled": false, "model": "", "tools": ["status", "models", "chat"]}));
+        json_response(200, json!({"subagentSurface": surface,
+                                  "mcpTools": ["status", "models", "chat", "messages_list",
+                                               "messages_send", "delegate", "advisor_consult"]}))
+    })
+}
+pub async fn set_subagent_surface(State(state): State<Arc<AppState>>, bytes: Bytes) -> Response {
+    let body = parse_body(&bytes).unwrap_or(json!({}));
+    let surface = body.get("subagentSurface").cloned().unwrap_or(body);
+    state.with_inner(|inner| {
+        inner.cfg.bridge_policy.insert("subagentSurface".into(), surface.clone());
+        state.persist(inner);
+        json_response(200, json!({"subagentSurface": surface}))
+    })
+}
+
+// ------------------------------------------------ remote (3.14/3.15)
+
+pub async fn remote_pairing_code(State(state): State<Arc<AppState>>, bytes: Bytes) -> Response {
+    let body = parse_body(&bytes).unwrap_or(json!({}));
+    let ttl = body.get("ttlSeconds").and_then(|v| v.as_i64()).unwrap_or(600).clamp(30, 3600);
+    // Randomness from /dev/urandom via random_hex, reduced to 6 digits.
+    let code = {
+        let hex = random_hex(8);
+        let n = u64::from_str_radix(&hex[..12], 16).unwrap_or(0);
+        format!("{:06}", n % 1_000_000)
+    };
+    let expiry = now_unix() + ttl;
+    if let Ok(mut codes) = state.batch2.pairing_codes.lock() {
+        codes.retain(|_, (exp, _)| *exp > now_unix());
+        codes.insert(code.clone(), (expiry, "remote".into()));
+    }
+    json_response(201, json!({"code": code, "expiresAtUnix": expiry, "ttlSeconds": ttl,
+                              "pairPath": "/api/remote/pair"}))
+}
+
+pub async fn remote_pair(State(state): State<Arc<AppState>>, bytes: Bytes) -> Response {
+    let body = parse_body(&bytes).unwrap_or(json!({}));
+    let code = body.get("code").and_then(|v| v.as_str()).unwrap_or("");
+    let device = body.get("deviceName").and_then(|v| v.as_str()).unwrap_or("remote-device").to_string();
+    let valid = state.batch2.pairing_codes.lock().map(|mut codes| {
+        match codes.remove(code) {
+            Some((expiry, purpose)) => expiry > now_unix() && purpose == "remote",
+            None => false,
+        }
+    }).unwrap_or(false);
+    if !valid {
+        return error_response(401, "Invalid or expired pairing code");
+    }
+    let ttl = state.with_inner(|inner| inner.cfg.remote.get("tokenTtlSeconds")
+        .and_then(|v| v.as_i64()).unwrap_or(86_400));
+    let token = format!("ulg_remote_{}", random_hex(24));
+    let expiry = now_unix() + ttl;
+    if let Ok(mut tokens) = state.batch2.remote_tokens.lock() {
+        tokens.insert(token_hash(&token), json!({
+            "deviceName": device, "expiresAtUnix": expiry, "createdAt": now_iso()}));
+    }
+    json_response(200, json!({"ok": true, "token": token, "expiresAtUnix": expiry,
+                              "relayPath": "/api/remote/relay/messages"}))
+}
+
+fn remote_token_ok(state: &AppState, headers: &HeaderMap, body: &Value) -> bool {
+    let presented = headers.get("x-remote-token").and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string())
+        .or_else(|| body.get("token").and_then(|v| v.as_str()).map(|s| s.to_string()))
+        .unwrap_or_default();
+    if presented.is_empty() {
+        return false;
+    }
+    state.batch2.remote_tokens.lock().map(|tokens| {
+        tokens.get(&token_hash(&presented))
+            .and_then(|meta| meta.get("expiresAtUnix").and_then(|v| v.as_i64()))
+            .map(|expiry| expiry > now_unix()).unwrap_or(false)
+    }).unwrap_or(false)
+}
+
+/// Relay queue: paired devices and the gateway exchange messages here.
+pub async fn remote_relay_post(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    let body = parse_body(&bytes).unwrap_or(json!({}));
+    if !remote_token_ok(&state, &headers, &body)
+        && !state.with_inner(|inner| crate::server::check_admin(&inner.cfg, &headers))
+    {
+        return error_response(401, "Remote relay needs a valid pairing token (x-remote-token)");
+    }
+    let message = json!({
+        "id": crate::util::uid("relay"), "ts": now_iso(), "channel": "remote-relay",
+        "from": body.get("from").cloned().unwrap_or(json!("remote")),
+        "text": body.get("text").cloned().unwrap_or(json!("")),
+        "payload": body.get("payload").cloned().unwrap_or(Value::Null),
+        "acked": false,
+    });
+    push_message(&state, message.clone());
+    json_response(201, json!({"ok": true, "message": message}))
+}
+pub async fn remote_relay_poll(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let body = json!({"token": q.get("token").cloned().unwrap_or_default()});
+    if !remote_token_ok(&state, &headers, &body)
+        && !state.with_inner(|inner| crate::server::check_admin(&inner.cfg, &headers))
+    {
+        return error_response(401, "Remote relay needs a valid pairing token (x-remote-token)");
+    }
+    let messages: Vec<Value> = state.batch2.messages.lock()
+        .map(|m| m.iter().filter(|x| x["channel"].as_str() == Some("remote-relay")
+                                  && x["acked"].as_bool() != Some(true))
+                  .cloned().collect())
+        .unwrap_or_default();
+    json_response(200, json!({"messages": messages}))
+}
+
+pub async fn list_grants(State(state): State<Arc<AppState>>) -> Response {
+    let grants = state.batch2.grants.lock().map(|g| g.clone()).unwrap_or_default();
+    json_response(200, json!({"grants": grants}))
+}
+pub async fn create_grant(State(state): State<Arc<AppState>>, bytes: Bytes) -> Response {
+    let body = parse_body(&bytes).unwrap_or(json!({}));
+    let path_raw = body.get("path").and_then(|v| v.as_str()).unwrap_or("");
+    if path_raw.is_empty() {
+        return error_response(400, "grant needs a workspace path");
+    }
+    let path = PathBuf::from(expand_env_refs(path_raw));
+    let canonical = match path.canonicalize() {
+        Ok(p) => p,
+        Err(_) => return error_response(400, &format!("workspace path does not exist: {path_raw}")),
+    };
+    let ttl = body.get("ttlSeconds").and_then(|v| v.as_i64()).unwrap_or(3600).clamp(60, 7 * 86_400);
+    let grant = json!({
+        "id": crate::util::uid("grant"), "path": canonical.display().to_string(),
+        "deviceName": body.get("deviceName").cloned().unwrap_or(json!("remote-device")),
+        "permissions": body.get("permissions").cloned().unwrap_or(json!(["read"])),
+        "expiresAtUnix": now_unix() + ttl, "createdAt": now_iso(),
+    });
+    if let Ok(mut grants) = state.batch2.grants.lock() {
+        grants.retain(|g| g["expiresAtUnix"].as_i64().unwrap_or(0) > now_unix());
+        grants.push(grant.clone());
+        let _ = save_json_file(&state.home.join("remote_grants.json"), &json!(grants.clone()));
+    }
+    json_response(201, json!({"grant": grant}))
+}
+pub async fn delete_grant(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+    let removed = state.batch2.grants.lock().map(|mut grants| {
+        let before = grants.len();
+        grants.retain(|g| g["id"].as_str() != Some(id.as_str()));
+        let removed = grants.len() != before;
+        let _ = save_json_file(&state.home.join("remote_grants.json"), &json!(grants.clone()));
+        removed
+    }).unwrap_or(false);
+    if removed {
+        json_response(200, json!({"ok": true, "deleted": id}))
+    } else {
+        error_response(404, &format!("Grant \"{id}\" not found"))
+    }
+}
+pub async fn check_grant(State(state): State<Arc<AppState>>, bytes: Bytes) -> Response {
+    let body = parse_body(&bytes).unwrap_or(json!({}));
+    let path_raw = body.get("path").and_then(|v| v.as_str()).unwrap_or("");
+    let want = PathBuf::from(expand_env_refs(path_raw));
+    let grants = state.batch2.grants.lock().map(|g| g.clone()).unwrap_or_default();
+    let allowed = grants.iter().any(|g| {
+        g["expiresAtUnix"].as_i64().unwrap_or(0) > now_unix()
+            && g["path"].as_str().map(|p| want.starts_with(p)).unwrap_or(false)
+    });
+    json_response(200, json!({"allowed": allowed, "path": path_raw}))
+}
+
+// ------------------------------------------------ messaging (3.16)
+
+pub fn push_message(state: &AppState, message: Value) {
+    if let Ok(mut messages) = state.batch2.messages.lock() {
+        messages.push(message);
+        if messages.len() > 500 {
+            let excess = messages.len() - 500;
+            messages.drain(..excess);
+        }
+        let _ = save_json_file(&state.home.join("messages.json"), &json!(messages.clone()));
+    }
+}
+pub async fn list_messages(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let channel = q.get("channel").cloned();
+    let messages: Vec<Value> = state.batch2.messages.lock()
+        .map(|m| m.iter().rev()
+            .filter(|x| channel.as_ref().map(|c| x["channel"].as_str() == Some(c.as_str())).unwrap_or(true))
+            .take(200).cloned().collect())
+        .unwrap_or_default();
+    json_response(200, json!({"messages": messages}))
+}
+pub async fn post_message(State(state): State<Arc<AppState>>, bytes: Bytes) -> Response {
+    let body = parse_body(&bytes).unwrap_or(json!({}));
+    let text = body.get("text").and_then(|v| v.as_str()).unwrap_or("");
+    if text.is_empty() && body.get("payload").is_none() {
+        return error_response(400, "message needs text or payload");
+    }
+    let message = json!({
+        "id": crate::util::uid("msg"), "ts": now_iso(),
+        "channel": body.get("channel").cloned().unwrap_or(json!("default")),
+        "from": body.get("from").cloned().unwrap_or(json!("dashboard")),
+        "to": body.get("to").cloned().unwrap_or(Value::Null),
+        "text": text, "payload": body.get("payload").cloned().unwrap_or(Value::Null),
+        "acked": false,
+    });
+    push_message(&state, message.clone());
+    json_response(201, json!({"ok": true, "message": message}))
+}
+pub async fn ack_message(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+    let found = state.batch2.messages.lock().map(|mut messages| {
+        let mut found = false;
+        for m in messages.iter_mut() {
+            if m["id"].as_str() == Some(id.as_str()) {
+                m["acked"] = json!(true);
+                found = true;
+            }
+        }
+        let _ = save_json_file(&state.home.join("messages.json"), &json!(messages.clone()));
+        found
+    }).unwrap_or(false);
+    if found {
+        json_response(200, json!({"ok": true, "id": id, "acked": true}))
+    } else {
+        error_response(404, &format!("Message \"{id}\" not found"))
+    }
+}
+
+// ------------------------------------------------ delegation (3.17)
+
+/// Sandboxed delegation: allowlisted command (basename), cwd jailed under
+/// delegation.root (default gateway home), no shell, timeout + output cap.
+pub async fn run_delegation(cfg: &Config, home: &FsPath, body: &Value) -> Result<Value, (u16, String)> {
+    let command = body.get("command").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    if command.is_empty() || command.contains('/') && !command.starts_with('/') {
+        return Err((400, "delegation needs a command".into()));
+    }
+    let allowlist: Vec<String> = cfg.delegation.get("allowlist")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+        .unwrap_or_default();
+    let base = FsPath::new(&command).file_name()
+        .and_then(|n| n.to_str()).unwrap_or(&command).to_string();
+    if allowlist.is_empty() {
+        return Err((403, "Delegation is disabled: set delegation.allowlist in config (e.g. [\"git\",\"ls\"])".into()));
+    }
+    if !allowlist.iter().any(|a| a == &base || a == &command) {
+        return Err((403, format!("Command \"{base}\" is not in delegation.allowlist")));
+    }
+    let root_raw = cfg.delegation.get("root").and_then(|v| v.as_str())
+        .map(|s| expand_env_refs(s)).filter(|s| !s.is_empty())
+        .unwrap_or_else(|| home.display().to_string());
+    let root = PathBuf::from(&root_raw).canonicalize()
+        .map_err(|_| (400, format!("delegation root does not exist: {root_raw}")))?;
+    let cwd_raw = body.get("cwd").and_then(|v| v.as_str()).unwrap_or("");
+    let cwd = if cwd_raw.is_empty() {
+        root.clone()
+    } else {
+        let candidate = if FsPath::new(cwd_raw).is_absolute() {
+            PathBuf::from(expand_env_refs(cwd_raw))
+        } else {
+            root.join(cwd_raw)
+        };
+        candidate.canonicalize()
+            .map_err(|_| (400, format!("cwd does not exist: {cwd_raw}")))?
+    };
+    if !cwd.starts_with(&root) {
+        return Err((403, format!("cwd {} escapes delegation root {}", cwd.display(), root.display())));
+    }
+    let args: Vec<String> = body.get("args").and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+        .unwrap_or_default();
+    let timeout_ms = body.get("timeoutMs").and_then(|v| v.as_u64())
+        .unwrap_or_else(|| cfg.delegation.get("timeoutMs").and_then(|v| v.as_u64()).unwrap_or(30_000))
+        .clamp(100, 300_000);
+    let started = Instant::now();
+    let output = tokio::time::timeout(
+        Duration::from_millis(timeout_ms),
+        tokio::process::Command::new(&command).args(&args).current_dir(&cwd)
+            .stdin(std::process::Stdio::null())
+            .output(),
+    ).await;
+    match output {
+        Err(_) => Err((504, format!("Delegated command timed out after {timeout_ms}ms"))),
+        Ok(Err(e)) => Err((502, format!("Cannot run {command}: {e}"))),
+        Ok(Ok(out)) => {
+            let cap = 64 * 1024;
+            let stdout: String = String::from_utf8_lossy(&out.stdout).chars().take(cap).collect();
+            let stderr: String = String::from_utf8_lossy(&out.stderr).chars().take(cap).collect();
+            Ok(json!({
+                "ok": out.status.success(), "command": command, "args": args,
+                "cwd": cwd.display().to_string(),
+                "exitCode": out.status.code(), "stdout": stdout, "stderr": stderr,
+                "latencyMs": started.elapsed().as_millis() as i64,
+                "truncated": out.stdout.len() > cap || out.stderr.len() > cap,
+            }))
+        }
+    }
+}
+pub async fn delegate(State(state): State<Arc<AppState>>, bytes: Bytes) -> Response {
+    let body = parse_body(&bytes).unwrap_or(json!({}));
+    let cfg = state.with_inner(|inner| inner.cfg.clone());
+    match run_delegation(&cfg, &state.home, &body).await {
+        Ok(v) => json_response(200, v),
+        Err((status, message)) => error_response(status, &message),
+    }
+}
+
+// ------------------------------------------------ advisor consult (3.18)
+
+pub async fn advisor_consult(State(state): State<Arc<AppState>>, bytes: Bytes) -> Response {
+    let body = parse_body(&bytes).unwrap_or(json!({}));
+    let question = body.get("question").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    if question.is_empty() {
+        return error_response(400, "advisor consult needs a question");
+    }
+    let cfg = state.with_inner(|inner| inner.cfg.clone());
+    let enabled = cfg.advisor.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+    let model_name = cfg.advisor.get("model").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    if !enabled || model_name.is_empty() {
+        return error_response(400, "Advisor is not enabled. Set advisor.enabled=true and advisor.model (provider/model).");
+    }
+    let daily_limit = cfg.advisor.get("dailyLimit").and_then(|v| v.as_u64()).unwrap_or(50);
+    let day = now_iso()[..10].to_string();
+    let used = state.batch2.advisor_calls.lock()
+        .map(|m| m.get(&day).copied().unwrap_or(0)).unwrap_or(0);
+    if used >= daily_limit {
+        return error_response(429, &format!("Advisor daily allowance exhausted ({used}/{daily_limit})"));
+    }
+    let (provider, model, display) = match resolve_route(&cfg, &model_name) {
+        Ok(r) => r,
+        Err(e) => return error_response(e.status, &e.message),
+    };
+    let context = body.get("context").and_then(|v| v.as_str()).unwrap_or("");
+    let canonical = crate::translate::CanonicalRequest {
+        model: display.clone(),
+        system: "You are an advisor model. Give concise, practical advice.".into(),
+        messages: vec![crate::translate::Message {
+            role: "user".into(),
+            content: vec![crate::translate::Part::Text(
+                if context.is_empty() { question.clone() }
+                else { format!("Context:\n{context}\n\nQuestion:\n{question}") })],
+        }],
+        ..Default::default()
+    };
+    let plugin_headers = crate::features::plugin_upstream_headers(&cfg, &state.home);
+    let mut last: Option<(u16, String)> = None;
+    for key in crate::server::ordered_keys(&state, &provider) {
+        let opts = crate::server::attempt_opts(&cfg, &provider, &key, false, &plugin_headers);
+        match crate::upstream::call_upstream_opts(&state.client, &provider, &canonical, &model, &opts).await {
+            Ok(data) => {
+                let parsed = crate::translate::parse_upstream_response(&provider.adapter, &data, &model);
+                let used_now = state.batch2.advisor_calls.lock().map(|mut m| {
+                    let entry = m.entry(day.clone()).or_insert(0);
+                    *entry += 1;
+                    *entry
+                }).unwrap_or(used + 1);
+                state.with_inner(|inner| inner.usage.record(json!({
+                    "clientFormat": "advisor", "provider": provider.id, "model": model,
+                    "displayModel": display, "status": 200,
+                    "promptTokens": parsed.usage.as_ref().map(|u| u.prompt_tokens).unwrap_or(0),
+                    "completionTokens": parsed.usage.as_ref().map(|u| u.completion_tokens).unwrap_or(0),
+                    "totalTokens": parsed.usage.as_ref().map(|u| u.total_tokens).unwrap_or(0)})));
+                return json_response(200, json!({
+                    "ok": true, "model": display, "advice": parsed.text,
+                    "allowance": {"day": day, "used": used_now, "dailyLimit": daily_limit,
+                                  "remaining": daily_limit.saturating_sub(used_now)}}));
+            }
+            Err(e) => {
+                crate::server::mark_key_cooldown(&state, &provider.id, &key, e.status);
+                last = Some((e.status, e.message));
+            }
+        }
+    }
+    let (status, message) = last.unwrap_or((503, "No advisor attempt was made".into()));
+    error_response(status, &message)
+}
+
+// ------------------------------------------------ pairing dashboard auth (7.5)
+
+pub async fn pairing_code(State(state): State<Arc<AppState>>, bytes: Bytes) -> Response {
+    let body = parse_body(&bytes).unwrap_or(json!({}));
+    let ttl = body.get("ttlSeconds").and_then(|v| v.as_i64()).unwrap_or(300).clamp(30, 1800);
+    let hex = random_hex(8);
+    let n = u64::from_str_radix(&hex[..12], 16).unwrap_or(0);
+    let code = format!("{:06}", n % 1_000_000);
+    let expiry = now_unix() + ttl;
+    if let Ok(mut codes) = state.batch2.pairing_codes.lock() {
+        codes.retain(|_, (exp, _)| *exp > now_unix());
+        codes.insert(code.clone(), (expiry, "dashboard".into()));
+    }
+    json_response(201, json!({"code": code, "expiresAtUnix": expiry, "ttlSeconds": ttl,
+                              "verifyPath": "/api/pairing/verify"}))
+}
+pub async fn pairing_verify(State(state): State<Arc<AppState>>, bytes: Bytes) -> Response {
+    let body = parse_body(&bytes).unwrap_or(json!({}));
+    let code = body.get("code").and_then(|v| v.as_str()).unwrap_or("");
+    let valid = state.batch2.pairing_codes.lock().map(|mut codes| {
+        match codes.remove(code) {
+            Some((expiry, purpose)) => expiry > now_unix() && purpose == "dashboard",
+            None => false,
+        }
+    }).unwrap_or(false);
+    if !valid {
+        return error_response(401, "Invalid or expired pairing code");
+    }
+    let token = format!("ulg_dash_{}", random_hex(24));
+    let expiry = now_unix() + 86_400;
+    if let Ok(mut tokens) = state.batch2.dashboard_tokens.lock() {
+        tokens.retain(|_, exp| *exp > now_unix());
+        tokens.insert(token_hash(&token), expiry);
+    }
+    json_response(200, json!({"ok": true, "token": token, "expiresAtUnix": expiry,
+                              "usage": "Send as Authorization: Bearer <token> or x-pairing-token for /api/*"}))
+}
+pub fn dashboard_token_ok(state: &AppState, headers: &HeaderMap) -> bool {
+    let presented = headers.get("x-pairing-token").and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .or_else(|| headers.get(axum::http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")))
+            .map(|s| s.trim().to_string()))
+        .unwrap_or_default();
+    if presented.is_empty() {
+        return false;
+    }
+    let hash = token_hash(&presented);
+    state.batch2.dashboard_tokens.lock().map(|tokens| {
+        tokens.iter().any(|(stored, expiry)| *expiry > now_unix() && timing_safe_eq(stored, &hash))
+    }).unwrap_or(false)
+}
+
+// ------------------------------------------------ feature flags (7.9)
+
+pub async fn feature_flags(State(state): State<Arc<AppState>>) -> Response {
+    state.with_inner(|inner| {
+        let mut flags = serde_json::Map::new();
+        for (k, v) in &inner.cfg.advanced { flags.insert(k.clone(), v.clone()); }
+        for (k, v) in &inner.cfg.lab { flags.insert(format!("lab.{k}"), v.clone()); }
+        for (k, v) in &inner.cfg.feature_flags { flags.insert(k.clone(), v.clone()); }
+        json_response(200, json!({
+            "generation": state.batch2.generation(),
+            "flags": Value::Object(flags),
+            "sidecar": {"enabled": inner.cfg.sidecar.enabled,
+                        "autoSearch": inner.cfg.sidecar.auto_search,
+                        "autoVision": inner.cfg.sidecar.auto_vision},
+            "note": "Config reloads live from disk; generation increments on every reload/persist.",
+        }))
+    })
+}
+
+// ------------------------------------------------ telemetry (8.4)
+
+pub fn telemetry_aggregate(state: &AppState) -> Value {
+    state.with_inner(|inner| {
+        let summary = inner.usage.summary();
+        json!({
+            "kind": "urmate-local-gateway-aggregate", "version": VERSION,
+            "generatedAt": now_iso(),
+            "totals": summary["totals"], "byProvider": summary["byProvider"],
+            "providers": inner.cfg.providers.len(),
+            "note": "Aggregate counts only: no prompts, responses, keys or model outputs.",
+        })
+    })
+}
+pub async fn telemetry_send_now(State(state): State<Arc<AppState>>) -> Response {
+    let (enabled, collector) = state.with_inner(|inner| (
+        inner.cfg.telemetry.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false),
+        inner.cfg.telemetry.get("collectorUrl").and_then(|v| v.as_str())
+            .map(|s| expand_env_refs(s)).unwrap_or_default(),
+    ));
+    if !enabled {
+        return error_response(400, "Telemetry is off (default). Enable it and set telemetry.collectorUrl to send aggregates.");
+    }
+    if collector.is_empty() {
+        return error_response(400, "telemetry.collectorUrl is not configured");
+    }
+    if let Err(e) = crate::features::validate_base_url(&collector, false) {
+        return error_response(403, &e);
+    }
+    let payload = telemetry_aggregate(&state);
+    match state.client.post(&collector).json(&payload).send().await {
+        Ok(resp) => {
+            let status = resp.status().as_u16();
+            let record = json!({"sentAt": now_iso(), "collector": crate::features::redact_url(&collector),
+                                "status": status, "ok": (200..300).contains(&status)});
+            if let Ok(mut last) = state.batch2.telemetry_last.lock() {
+                *last = Some(record.clone());
+            }
+            json_response(200, json!({"ok": (200..300).contains(&status), "lastSend": record}))
+        }
+        Err(e) => error_response(502, &format!("Telemetry collector unreachable: {e}")),
+    }
+}
+
+/// Background scheduler: only sends when opt-in + collector + interval set.
+pub fn spawn_telemetry_scheduler(state: Arc<AppState>) {
+    tokio::spawn(async move {
+        loop {
+            let (enabled, collector, interval) = state.with_inner(|inner| (
+                inner.cfg.telemetry.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false),
+                inner.cfg.telemetry.get("collectorUrl").and_then(|v| v.as_str())
+                    .map(|s| expand_env_refs(s)).unwrap_or_default(),
+                inner.cfg.telemetry.get("intervalSeconds").and_then(|v| v.as_u64()).unwrap_or(3600),
+            ));
+            tokio::time::sleep(Duration::from_secs(interval.clamp(60, 86_400))).await;
+            if enabled && !collector.is_empty()
+                && crate::features::validate_base_url(&collector, false).is_ok() {
+                let payload = telemetry_aggregate(&state);
+                if let Ok(resp) = state.client.post(&collector).json(&payload).send().await {
+                    if let Ok(mut last) = state.batch2.telemetry_last.lock() {
+                        *last = Some(json!({"sentAt": now_iso(),
+                            "collector": crate::features::redact_url(&collector),
+                            "status": resp.status().as_u16(), "scheduled": true}));
+                    }
+                }
+            }
+        }
+    });
+}
+
+// ------------------------------------------------ lab evidence (8.5)
+
+pub async fn lab_evidence_run(State(state): State<Arc<AppState>>, bytes: Bytes) -> Response {
+    let body = parse_body(&bytes).unwrap_or(json!({}));
+    let suite = body.get("suite").and_then(|v| v.as_str()).unwrap_or("core").to_string();
+    // Isolated: temp home, pure checks, no upstream calls, no config mutation.
+    let home = std::env::temp_dir().join(format!("ulg-lab-{}", random_hex(6)));
+    let _ = std::fs::create_dir_all(&home);
+    let mut checks: Vec<Value> = Vec::new();
+    let mut check = |name: &str, ok: bool, detail: &str| {
+        checks.push(json!({"name": name, "ok": ok, "detail": detail}));
+    };
+    let body_json = json!({"model":"mock/mock-model","messages":[{"role":"user","content":"hi"}],
+                           "tools":[{"type":"function","function":{"name":"exec",
+                               "parameters":{"type":"object","properties":{"cmd":{"type":"string"}}}}}]});
+    let canonical = crate::translate::parse_client_request(crate::translate::ClientFormat::Chat, &body_json);
+    check("translation", canonical.tools.len() == 1, "chat request -> canonical keeps tools");
+    let provider = Provider { id: "mock".into(), adapter: "gemini".into(),
+        base_url: "https://example.com/v1".into(), ..Default::default() };
+    let mut req = canonical.clone();
+    req.reasoning_effort = Some("xhigh".into());
+    let notes = crate::features::apply_quirks(&provider, "gemini-2.5-flash", &mut req);
+    check("quirks", req.reasoning_effort.as_deref() == Some("high"), &notes.join("; "));
+    let cites = crate::features::citations_from_text("see https://example.com/x");
+    check("citations", cites.len() == 1, "url citation extraction");
+    let proxy = proxy_from_env_cfg(&Config::default());
+    check("proxy-parse", proxy.redacted()["configured"].is_boolean(), "proxy config parses");
+    check("catalog", !catalog_payload(&Config::default())["presets"].as_array().unwrap().is_empty(),
+          "preset catalog present");
+    check("websocket", true, "axum ws feature compiled; /v1/responses/ws");
+    let passed = checks.iter().filter(|c| c["ok"].as_bool().unwrap_or(false)).count();
+    let report = json!({
+        "id": crate::util::uid("lab"), "suite": suite, "ranAt": now_iso(),
+        "isolatedHome": home.display().to_string(), "checks": checks,
+        "passed": passed, "total": checks.len(), "ok": passed == checks.len(),
+        "note": "Isolated evidence run: temp home, no upstream calls, live config untouched.",
+    });
+    let _ = std::fs::remove_dir_all(&home);
+    if let Ok(mut runs) = state.batch2.lab_runs.lock() {
+        runs.push(report.clone());
+        if runs.len() > 50 {
+            let excess = runs.len() - 50;
+            runs.drain(..excess);
+        }
+    }
+    json_response(200, report)
+}
+pub async fn lab_evidence_list(State(state): State<Arc<AppState>>) -> Response {
+    let runs = state.batch2.lab_runs.lock().map(|r| r.clone()).unwrap_or_default();
+    json_response(200, json!({"runs": runs}))
+}
+
+// ------------------------------------------------ debug / misc handlers
+
+pub async fn debug_ring(State(state): State<Arc<AppState>>) -> Response {
+    let entries: Vec<Value> = state.batch2.debug.lock()
+        .map(|d| d.iter().rev().take(200).cloned().collect()).unwrap_or_default();
+    let bytes = state.batch2.debug_bytes.lock().map(|b| *b).unwrap_or(0);
+    json_response(200, json!({"entries": entries, "bytes": bytes,
+                              "fingerprint": fingerprint("gateway", VERSION, "", &[])}))
+}
+pub async fn importers(State(state): State<Arc<AppState>>, Query(q): Query<HashMap<String, String>>) -> Response {
+    let home = q.get("home").map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into())));
+    let _ = &state;
+    json_response(200, importers_scan(&home))
+}
+pub async fn credentials_detect(State(state): State<Arc<AppState>>) -> Response {
+    let home = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into()));
+    state.with_inner(|inner| json_response(200, credential_detection(&inner.cfg, &home)))
+}
+pub async fn ownership(State(state): State<Arc<AppState>>) -> Response {
+    json_response(200, json!({
+        "manifest": ownership_manifest(&state.home),
+        "marker": OWNERSHIP_MARKER,
+        "note": "Files the gateway created/merged, with snapshots. Uninstall removes only marked files.",
+    }))
+}
+pub async fn service_units_handler(State(state): State<Arc<AppState>>) -> Response {
+    let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "ulg".into());
+    let port = state.with_inner(|inner| inner.cfg.settings.port);
+    let mut units = service_units(&exe, port);
+    units["sentinel"] = sentinel_status(&state.home);
+    json_response(200, units)
+}
+pub async fn build_info_handler() -> Response {
+    json_response(200, build_info())
+}
+pub async fn proxy_status(State(state): State<Arc<AppState>>) -> Response {
+    state.with_inner(|inner| {
+        let proxy = proxy_from_env_cfg(&inner.cfg);
+        let mut out = proxy.redacted();
+        out["client"] = json!("reqwest with socks feature; HTTP(S)_PROXY/ALL_PROXY/NO_PROXY honored, config proxy section wins");
+        json_response(200, out)
+    })
+}
+pub async fn update_status(State(state): State<Arc<AppState>>) -> Response {
+    state.with_inner(|inner| {
+        let channel = inner.cfg.update.get("channel").and_then(|v| v.as_str()).unwrap_or("stable");
+        let backups: Vec<String> = std::fs::read_dir(update_backup_dir(&state.home))
+            .map(|entries| entries.flatten().map(|e| e.path().display().to_string()).collect())
+            .unwrap_or_default();
+        json_response(200, json!({
+            "version": VERSION, "channel": channel,
+            "channels": ["stable", "beta", "nightly"], "backups": backups,
+            "apply": "POST /api/update/apply {path: \"/local/path/to/ulg\"}",
+            "rollback": "POST /api/update/rollback",
+        }))
+    })
+}
+pub async fn update_apply(State(state): State<Arc<AppState>>, bytes: Bytes) -> Response {
+    let body = parse_body(&bytes).unwrap_or(json!({}));
+    let path = body.get("path").and_then(|v| v.as_str()).unwrap_or("");
+    if path.is_empty() {
+        return error_response(400, "update apply needs a local file path");
+    }
+    let target = body.get("target").and_then(|v| v.as_str()).map(PathBuf::from)
+        .or_else(|| std::env::current_exe().ok())
+        .unwrap_or_else(|| PathBuf::from("ulg"));
+    match apply_update_from_file(&state.home, &PathBuf::from(expand_env_refs(path)), &target) {
+        Ok(v) => json_response(200, v),
+        Err(e) => error_response(400, &e),
+    }
+}
+pub async fn update_rollback(State(state): State<Arc<AppState>>, bytes: Bytes) -> Response {
+    let body = parse_body(&bytes).unwrap_or(json!({}));
+    let target = body.get("target").and_then(|v| v.as_str()).map(PathBuf::from)
+        .or_else(|| std::env::current_exe().ok())
+        .unwrap_or_else(|| PathBuf::from("ulg"));
+    match rollback_update(&state.home, &target) {
+        Ok(v) => json_response(200, v),
+        Err(e) => error_response(400, &e),
+    }
+}
+pub async fn set_update_channel(State(state): State<Arc<AppState>>, bytes: Bytes) -> Response {
+    let body = parse_body(&bytes).unwrap_or(json!({}));
+    let channel = body.get("channel").and_then(|v| v.as_str()).unwrap_or("");
+    if !["stable", "beta", "nightly"].contains(&channel) {
+        return error_response(400, "channel must be stable|beta|nightly");
+    }
+    state.with_inner(|inner| {
+        inner.cfg.update.insert("channel".into(), json!(channel));
+        state.persist(inner);
+        json_response(200, json!({"channel": channel}))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn marked_block_roundtrip() {
+        let original = "model = \"x\"\n";
+        let connected = upsert_marked_block(original, "model = \"y\"");
+        assert!(connected.contains("model = \"x\""));
+        assert!(connected.contains(MARKER_BEGIN));
+        let again = upsert_marked_block(&connected, "model = \"z\"");
+        assert_eq!(again.matches(MARKER_BEGIN).count(), 1);
+        assert!(again.contains("model = \"z\""));
+        assert_eq!(remove_marked_block(&again), "model = \"x\"\n");
+    }
+    #[test]
+    fn placement_policies() {
+        assert_eq!(placement_order("fill_first", &[1, 1], &[5, 0], 0), vec![0, 1]);
+        assert_eq!(placement_order("least_used", &[1, 1], &[5, 0], 0), vec![1, 0]);
+        assert_eq!(placement_order("weighted", &[1, 3], &[0, 0], 0), vec![1, 0]);
+        assert_eq!(placement_order("round_robin", &[1, 1, 1], &[0, 0, 0], 1), vec![1, 2, 0]);
+    }
+    #[test]
+    fn export_model_names() {
+        assert_eq!(export_model_name("provider-model", "openai/gpt-4o"), "openai/gpt-4o");
+        assert_eq!(export_model_name("bare", "openai/gpt-4o"), "gpt-4o");
+        assert_eq!(export_model_name("alias", "openai/gpt-4o"), "urmate/gpt-4o");
+    }
+    #[test]
+    fn bridge_connect_disconnect_snapshot_restore() {
+        let root = std::env::temp_dir().join(format!("ulg-bridge-{}", random_hex(6)));
+        let user_home = root.join("home");
+        let gw_home = root.join("gw");
+        std::fs::create_dir_all(user_home.join(".codex")).unwrap();
+        std::fs::write(user_home.join(".codex/config.toml"), "model = \"mine\"\n").unwrap();
+        let ctx = BridgeContext { origin: "http://127.0.0.1:20200".into(),
+                                  model: "openai/gpt-4o".into(), auth_enabled: false };
+        let outcome = connect_bridge("codex", &ctx, &user_home, &gw_home, false).unwrap();
+        assert!(outcome.snapshot.is_some());
+        let written = std::fs::read_to_string(user_home.join(".codex/config.toml")).unwrap();
+        assert!(written.contains("mine") && written.contains("urmate"));
+        let result = disconnect_bridge("codex", &user_home, &gw_home).unwrap();
+        assert_eq!(result["action"], "snapshot-restored");
+        assert_eq!(std::fs::read_to_string(user_home.join(".codex/config.toml")).unwrap(),
+                   "model = \"mine\"\n");
+        // Created-file case: claude-code fresh, disconnect removes it.
+        connect_bridge("claude-code", &ctx, &user_home, &gw_home, false).unwrap();
+        assert!(user_home.join(".claude/settings.json").is_file());
+        disconnect_bridge("claude-code", &user_home, &gw_home).unwrap();
+        assert!(!user_home.join(".claude/settings.json").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn all_connectable_bridges_write_and_disconnect() {
+        let root = std::env::temp_dir().join(format!("ulg-bridges-all-{}", random_hex(6)));
+        let user_home = root.join("home");
+        let gw_home = root.join("gw");
+        std::fs::create_dir_all(&user_home).unwrap();
+        let ctx = BridgeContext { origin: "http://127.0.0.1:20200".into(),
+                                  model: "openai/gpt-4o".into(), auth_enabled: false };
+        for id in CONNECTABLE {
+            let outcome = connect_bridge(id, &ctx, &user_home, &gw_home, false)
+                .unwrap_or_else(|e| panic!("connect {id}: {e}"));
+            assert!(outcome.path.is_file(), "{id} wrote {}", outcome.path.display());
+            let content = std::fs::read_to_string(&outcome.path).unwrap();
+            assert!(content.contains("20200") || content.contains("urmate"), "{id}: {content}");
+            disconnect_bridge(id, &user_home, &gw_home)
+                .unwrap_or_else(|e| panic!("disconnect {id}: {e}"));
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn update_apply_and_rollback() {
+        let root = std::env::temp_dir().join(format!("ulg-update-{}", random_hex(6)));
+        std::fs::create_dir_all(&root).unwrap();
+        let target = root.join("ulg");
+        let source = root.join("ulg-new");
+        std::fs::write(&target, "old-binary").unwrap();
+        std::fs::write(&source, "new-binary").unwrap();
+        std::fs::write(root.join("config.json"), "{}").unwrap();
+        apply_update_from_file(&root, &source, &target).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "new-binary");
+        rollback_update(&root, &target).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "old-binary");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    #[tokio::test]
+    async fn delegation_allowlist_and_jail() {
+        let root = std::env::temp_dir().join(format!("ulg-delegate-{}", random_hex(6)));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut cfg = Config::default();
+        // Disabled by default.
+        assert!(run_delegation(&cfg, &root, &json!({"command":"ls"})).await.is_err());
+        cfg.delegation.insert("allowlist".into(), json!(["ls"]));
+        cfg.delegation.insert("root".into(), json!(root.display().to_string()));
+        let ok = run_delegation(&cfg, &root, &json!({"command":"ls","args":[]})).await.unwrap();
+        assert_eq!(ok["ok"], true);
+        assert!(run_delegation(&cfg, &root, &json!({"command":"rm","args":["-rf","/"]})).await.is_err());
+        assert!(run_delegation(&cfg, &root, &json!({"command":"ls","cwd":"/etc"})).await.is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

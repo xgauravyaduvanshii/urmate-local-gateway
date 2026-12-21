@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.0 — Full feature implementation
+- Gemini + Ollama inbound, embeddings/images relay, combos, key pools, quota/pricing, OAuth, MCP, full CLI
+- 31-page Svelte dashboard, i18n, classic theme
+- SDKs, Docker, CI/release, docs site, localized READMEs, bridges for 12 clients
+
+
 All notable changes to Urmate Local Gateway. Format follows
 [Keep a Changelog](https://keepachangelog.com); versions are SemVer-ish
 while pre-1.0. Author: Gaurav Kumar Yadav · https://urmate.tech

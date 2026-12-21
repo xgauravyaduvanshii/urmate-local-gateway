@@ -249,7 +249,13 @@ pub async fn system_memory(State(state): State<Arc<AppState>>) -> Response {
                 .and_then(|v| v.parse::<u64>().ok())
         })
         .unwrap_or(0);
+    let sessions_bytes: usize = state.sessions.lock()
+        .map(|s| s.iter().map(|v| v.to_string().len() + 1).sum()).unwrap_or(0);
+    let sessions_count = state.sessions.lock().map(|s| s.len()).unwrap_or(0);
+    let debug_bytes = state.batch2.debug_bytes.lock().map(|b| *b).unwrap_or(0);
+    let idem_count = state.batch2.idem.lock().map(|m| m.len()).unwrap_or(0);
     state.with_inner(|inner| {
+        let config_bytes = file_size(&crate::config::config_path_in(&state.home));
         json_response(
             200,
             json!({
@@ -258,9 +264,22 @@ pub async fn system_memory(State(state): State<Arc<AppState>>) -> Response {
                 "uptimeSeconds": state.started.elapsed().as_secs(),
                 "usageEntriesInMemory": inner.usage.entries.len(),
                 "logsInMemory": inner.usage.logs.len(),
-                "sessionsInMemory": state.sessions.lock().map(|s| s.len()).unwrap_or(0),
+                "sessionsInMemory": sessions_count,
                 "providers": inner.cfg.providers.len(),
                 "pid": std::process::id(),
+                "stores": {
+                    "usage": inner.usage.memory_json(),
+                    "sessions": {"count": sessions_count, "bytes": sessions_bytes,
+                                 "budgetBytes": inner.cfg.memory.get("sessionsBudgetBytes")
+                                     .and_then(|v| v.as_u64()).unwrap_or(1024 * 1024),
+                                 "maxCount": 500},
+                    "debugRing": {"bytes": debug_bytes,
+                                  "budgetBytes": inner.cfg.memory.get("debugBudgetBytes")
+                                      .and_then(|v| v.as_u64()).unwrap_or(512 * 1024)},
+                    "idempotency": {"records": idem_count},
+                    "configBytes": config_bytes,
+                },
+                "generation": state.batch2.generation(),
             }),
         )
     })
@@ -437,8 +456,14 @@ pub async fn get_advisor(State(state): State<Arc<AppState>>) -> Response {
         advisor.entry("model".into()).or_insert(json!(""));
         advisor
             .entry("note".into())
-            .or_insert(json!("Advisor model used for routing suggestions; config only, no automatic calls."));
-        json_response(200, json!({"advisor": advisor}))
+            .or_insert(json!("POST /api/advisor/consult {question} calls the advisor model within its daily allowance."));
+        let day = now_iso()[..10].to_string();
+        let used = state.batch2.advisor_calls.lock()
+            .map(|m| m.get(&day).copied().unwrap_or(0)).unwrap_or(0);
+        let limit = advisor.get("dailyLimit").and_then(|v| v.as_u64()).unwrap_or(50);
+        json_response(200, json!({"advisor": advisor,
+            "allowance": {"day": day, "used": used, "dailyLimit": limit,
+                          "remaining": limit.saturating_sub(used)}}))
     })
 }
 
@@ -631,6 +656,11 @@ fn advanced_defaults() -> Value {
         "keyPoolCooldownSeconds401": 300,
         "ssrfGuard": true,
         "comboFailover": true,
+        "sidecarAuto": false,
+        "uploadReduction": false,
+        "maxOutputRecovery": false,
+        "autoPauseThreshold": 3,
+        "autoPauseSeconds": 300,
     })
 }
 
@@ -695,7 +725,12 @@ pub async fn get_telemetry(State(state): State<Arc<AppState>>) -> Response {
             json!({
                 "enabled": inner.cfg.telemetry.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false),
                 "consent": inner.cfg.telemetry.get("consent").and_then(|v| v.as_bool()).unwrap_or(false),
-                "note": "Telemetry is off by default and nothing is sent anywhere by this build; this only records consent preference.",
+                "collectorUrl": inner.cfg.telemetry.get("collectorUrl")
+                    .and_then(|v| v.as_str()).map(crate::features::redact_url),
+                "intervalSeconds": inner.cfg.telemetry.get("intervalSeconds")
+                    .and_then(|v| v.as_u64()).unwrap_or(3600),
+                "lastSend": state.batch2.telemetry_last.lock().map(|l| l.clone()).unwrap_or(None),
+                "note": "Off by default. When enabled with a collectorUrl, only aggregate counts are sent (no prompts/keys).",
             }),
         )
     })
@@ -707,9 +742,16 @@ pub async fn set_telemetry(State(state): State<Arc<AppState>>, bytes: Bytes) -> 
     state.with_inner(|inner| {
         inner.cfg.telemetry.insert("enabled".into(), json!(enabled));
         inner.cfg.telemetry.insert("consent".into(), json!(enabled));
+        if let Some(url) = body.get("collectorUrl").and_then(|v| v.as_str()) {
+            inner.cfg.telemetry.insert("collectorUrl".into(), json!(url));
+        }
+        if let Some(interval) = body.get("intervalSeconds").and_then(|v| v.as_u64()) {
+            inner.cfg.telemetry.insert("intervalSeconds".into(), json!(interval));
+        }
         inner.cfg.telemetry.insert("updatedAt".into(), json!(now_iso()));
         state.persist(inner);
-        json_response(200, json!({"enabled": enabled, "consent": enabled}))
+        json_response(200, json!({"enabled": enabled, "consent": enabled,
+            "collectorConfigured": inner.cfg.telemetry.contains_key("collectorUrl")}))
     })
 }
 
@@ -787,8 +829,12 @@ pub fn capabilities_payload() -> Value {
             "reasoningCarryOver": true, "embeddingsRelay": true,
             "imageGenerationRelay": true, "plugins": true, "oauthPkce": true,
             "oauthDevice": true, "mcpStdio": true, "sidecar": true,
-            "websocketResponses": false,
-            "websocketNote": "axum ws feature not compiled; POST /v1/responses stream=true (SSE) is the fallback",
+            "websocketResponses": true,
+            "websocketNote": "GET /v1/responses/ws; send {type:response.create,response:{...}}",
+            "sidecarAutoInject": true, "idempotencyReplayRefusal": true,
+            "uploadReduction": true, "maxOutputRecovery": true,
+            "outboundProxy": true, "acpStdio": true, "bridgeConnect": true,
+            "remotePairing": true, "messagingQueue": true, "delegationSandbox": true,
         },
         "endpoints": [
             "GET /healthz", "GET /readyz", "GET /v1/models",
@@ -801,7 +847,12 @@ pub fn capabilities_payload() -> Value {
             "GET /api/combos", "GET /api/pricing", "GET /api/quota",
             "GET /api/usage", "GET /api/logs", "GET /api/compatibility",
             "GET /api/capabilities", "POST /api/sidecar/search",
-            "POST /api/sidecar/vision",
+            "POST /api/sidecar/vision", "GET /v1/responses/ws",
+            "GET /api/catalog", "GET /api/protocols", "GET /api/free-models",
+            "POST /api/models/diagnose", "GET /api/accounts",
+            "POST /api/bridges/{id}/connect", "POST /api/bridges/{id}/disconnect",
+            "POST /api/advisor/consult", "POST /api/delegate",
+            "GET /api/messages", "GET /api/feature-flags", "GET /api/debug",
         ],
     })
 }
@@ -824,6 +875,23 @@ fn oauth_connected(state: &AppState) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Shared-login slot (2.12): siblings with sharedLogin store/read one token
+/// under "group:<siblingGroup>"; everyone else uses their provider id.
+pub fn oauth_token_slot(cfg: &crate::config::Config, provider_id: &str) -> String {
+    match cfg.oauth_providers.iter().find(|p| p.id == provider_id) {
+        Some(p) if p.shared_login && !p.sibling_group.is_empty() => {
+            format!("group:{}", p.sibling_group)
+        }
+        _ => provider_id.to_string(),
+    }
+}
+fn load_oauth_tokens(state: &AppState) -> serde_json::Map<String, Value> {
+    std::fs::read_to_string(oauth_token_path(state))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default()
+}
 fn save_oauth_token(state: &AppState, provider_id: &str, token: &Value) -> Result<(), String> {
     let path = oauth_token_path(state);
     let mut all: serde_json::Map<String, Value> = std::fs::read_to_string(&path)
@@ -833,7 +901,9 @@ fn save_oauth_token(state: &AppState, provider_id: &str, token: &Value) -> Resul
         .unwrap_or_default();
     let mut stored = token.clone();
     stored["storedAt"] = json!(now_iso());
-    all.insert(provider_id.to_string(), stored);
+    stored["ownerProvider"] = json!(provider_id);
+    let slot = state.with_inner(|inner| oauth_token_slot(&inner.cfg, provider_id));
+    all.insert(slot, stored);
     let tmp = state.home.join(format!("oauth_tokens.json.tmp-{}", std::process::id()));
     std::fs::write(&tmp, serde_json::to_string_pretty(&Value::Object(all)).unwrap_or_default())
         .map_err(|e| e.to_string())?;
@@ -857,7 +927,13 @@ pub async fn oauth_list(State(state): State<Arc<AppState>>) -> Response {
                     "clientId": p.client_id, "scopes": p.scopes,
                     "hasClientSecretEnv": !p.client_secret_env.is_empty()
                         && std::env::var(&p.client_secret_env).map(|v| !v.is_empty()).unwrap_or(false),
-                    "connected": connected.contains(&p.id),
+                    "connected": connected.contains(&p.id)
+                        || (p.shared_login && !p.sibling_group.is_empty()
+                            && connected.contains(&format!("group:{}", p.sibling_group))),
+                    "siblingGroup": p.sibling_group, "sharedLogin": p.shared_login,
+                    "refreshOwner": p.refresh_owner,
+                    "tokenSlot": if p.shared_login && !p.sibling_group.is_empty() {
+                        format!("group:{}", p.sibling_group) } else { p.id.clone() },
                 })).collect::<Vec<_>>(),
                 "note": "Configure oauthProviders in config.json. Client secrets are read from the named env var, never stored inline.",
             }),
@@ -1146,4 +1222,48 @@ pub async fn oauth_device_poll(State(state): State<Arc<AppState>>, bytes: Bytes)
 #[allow(dead_code)]
 fn _env(v: &str) -> String {
     expand_env_refs(v)
+}
+
+/// OAuth refresh with sibling ownership (2.12): only the refresh owner
+/// (refreshOwner=true, or the first sibling in the group) may refresh a
+/// shared token; siblings read the shared slot.
+pub async fn oauth_refresh(State(state): State<Arc<AppState>>, bytes: Bytes) -> Response {
+    let body = parse_body(&bytes).unwrap_or(json!({}));
+    let provider_id = body.get("provider").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let cfg = state.with_inner(|inner| inner.cfg.clone());
+    let Some(provider) = cfg.oauth_providers.iter().find(|p| p.id == provider_id).cloned() else {
+        return error_response(404, &format!("OAuth provider \"{provider_id}\" is not configured"));
+    };
+    if provider.shared_login && !provider.sibling_group.is_empty() && !provider.refresh_owner {
+        let owner_exists = cfg.oauth_providers.iter().any(|p| {
+            p.sibling_group == provider.sibling_group && p.refresh_owner
+        });
+        let first_sibling = cfg.oauth_providers.iter()
+            .find(|p| p.sibling_group == provider.sibling_group)
+            .map(|p| p.id.clone());
+        if owner_exists || first_sibling.as_deref() != Some(provider_id.as_str()) {
+            return error_response(403, &format!(
+                "Provider \"{provider_id}\" is not the refresh owner for sibling group \"{}\"; refresh via the owner",
+                provider.sibling_group));
+        }
+    }
+    let slot = oauth_token_slot(&cfg, &provider_id);
+    let refresh_token = load_oauth_tokens(&state).get(&slot)
+        .and_then(|t| t.get("refresh_token")).and_then(|v| v.as_str())
+        .unwrap_or("").to_string();
+    if refresh_token.is_empty() {
+        return error_response(400, &format!(
+            "No stored refresh_token for \"{provider_id}\" (slot {slot}); connect via /api/oauth/start first"));
+    }
+    match oauth_token_exchange(&state, &provider_id, vec![
+        ("grant_type".into(), "refresh_token".into()),
+        ("refresh_token".into(), refresh_token),
+    ]).await {
+        Ok(mut v) => {
+            v["refreshed"] = json!(true);
+            v["tokenSlot"] = json!(slot);
+            json_response(200, v)
+        }
+        Err((status, message)) => error_response(status, &message),
+    }
 }

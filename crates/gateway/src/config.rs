@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use crate::presets::get_preset;
 use crate::util::{mask_key, slugify, trim_slash};
 
-pub const ADAPTERS: [&str; 4] = ["openai-chat", "anthropic", "responses", "gemini"];
+pub const ADAPTERS: [&str; 5] = ["openai-chat", "anthropic", "responses", "gemini", "acp"];
 
 /// Normalize adapter aliases ("openai", "chat", "openai-responses", ...).
 pub fn normalize_adapter(raw: &str) -> String {
@@ -19,6 +19,7 @@ pub fn normalize_adapter(raw: &str) -> String {
         "anthropic" | "claude" | "messages" => "anthropic".into(),
         "responses" | "openai-responses" | "response" => "responses".into(),
         "gemini" | "google" | "google-gemini" => "gemini".into(),
+        "acp" | "stdio" | "agent-client-protocol" => "acp".into(),
         _ => "openai-chat".into(),
     }
 }
@@ -49,7 +50,58 @@ pub struct Provider {
     pub allow_local: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
+    /// "http" (default) | "acp" (stdio child-process agent, see command/args).
+    #[serde(default = "http_kind", skip_serializing_if = "is_http_kind")]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub command: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cwd: String,
+    /// Auth shape: bearer|x-api-key|api-key|azure-api-key|goog-api-key|
+    /// bedrock-bearer|bedrock-sigv4|vertex-bearer|none|<custom header name via authHeader>
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub auth_style: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub auth_header: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub api_version: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub region: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub project_id: String,
+    /// Declared capabilities: vision, webSearch, tools, reasoning,
+    /// structuredOutput, embeddings, images (bool) + free-form extras.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub capabilities: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub effort_ladder: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub quirks: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sibling_group: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub account_pool: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub paused: bool,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub paused_until_unix: i64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pause_reason: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub free_model: bool,
+    #[serde(default = "one_u32", skip_serializing_if = "is_one_u32")]
+    pub weight: u32,
 }
+pub fn http_kind() -> String { "http".into() }
+pub fn is_http_kind(k: &String) -> bool { k.is_empty() || k == "http" }
+pub fn is_zero_i64(v: &i64) -> bool { *v == 0 }
+pub fn is_one_u32(v: &u32) -> bool { *v == 1 }
 
 pub fn is_false(b: &bool) -> bool { !*b }
 
@@ -93,6 +145,13 @@ impl Default for Provider {
             api_keys: Vec::new(),
             allow_local: false,
             timeout_ms: None,
+            kind: "http".into(), command: String::new(), args: Vec::new(), cwd: String::new(),
+            auth_style: String::new(), auth_header: String::new(), api_version: String::new(),
+            region: String::new(), project_id: String::new(), capabilities: BTreeMap::new(),
+            context_window: None, max_output_tokens: None, effort_ladder: Vec::new(),
+            quirks: BTreeMap::new(), sibling_group: String::new(), account_pool: String::new(),
+            paused: false, paused_until_unix: 0, pause_reason: String::new(),
+            free_model: false, weight: 1,
         }
     }
 }
@@ -217,7 +276,18 @@ pub struct Combo {
     pub strategy: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// Per-target cooldown after a retryable failure (seconds, 0 = off).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub cooldown_seconds: u64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub budget_tokens: i64,
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub budget_usd: f64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub policy: BTreeMap<String, Value>,
 }
+pub fn is_zero_u64(v: &u64) -> bool { *v == 0 }
+pub fn is_zero_f64(v: &f64) -> bool { *v == 0.0 }
 pub fn failover_strategy() -> String { "failover".into() }
 pub fn default_true() -> bool { true }
 
@@ -256,6 +326,14 @@ pub struct OAuthProvider {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub client_secret_env: String,
     pub scopes: Vec<String>,
+    /// Siblings sharing one login/token slot (2.12).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sibling_group: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub shared_login: bool,
+    /// Only the refresh owner may refresh the shared token.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub refresh_owner: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -265,6 +343,13 @@ pub struct Sidecar {
     pub search_model: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub vision_model: String,
+    /// Master opt-in for automatic pre-call sidecar injection (1.10/1.11).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub auto_search: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub auto_vision: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -307,6 +392,35 @@ pub struct Config {
     pub plugins_dir: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disabled_plugins: Vec<String>,
+    // Batch-2 sections (all opt-in / default-empty, preserved verbatim).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub account_pools: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accounts: Vec<Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fallback_policy: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub decision_routing: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub proxy: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub upload_reduction: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub max_output_recovery: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub remote: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub messaging: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub delegation: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub feature_flags: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub update: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bridge_policy: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub memory: BTreeMap<String, Value>,
 }
 
 pub fn gateway_home() -> PathBuf {
@@ -381,14 +495,38 @@ pub fn normalize_provider(
         str_field(o, &["baseUrl", "base_url"]).unwrap_or("").trim(),
     )
     .to_string();
-    if base_url.is_empty() {
-        return Err(format!("provider \"{name}\" needs a baseUrl"));
+    let kind_raw = str_field(o, &["kind"]).unwrap_or("").trim().to_lowercase();
+    let adapter_raw = str_field(o, &["adapter", "dialect"]).unwrap_or("");
+    let kind = if kind_raw == "acp" || adapter_raw.eq_ignore_ascii_case("acp") {
+        "acp".to_string()
+    } else {
+        "http".to_string()
+    };
+    let command = str_field(o, &["command"]).unwrap_or("").trim().to_string();
+    if kind == "acp" {
+        if command.is_empty() {
+            return Err(format!("provider \"{name}\" kind=acp needs a command"));
+        }
+    } else {
+        if base_url.is_empty() {
+            return Err(format!("provider \"{name}\" needs a baseUrl"));
+        }
+        if !(base_url.starts_with("http://") || base_url.starts_with("https://"))
+            || base_url.contains(char::is_whitespace)
+        {
+            return Err(format!("provider \"{name}\" has an invalid baseUrl: {base_url}"));
+        }
     }
-    if !(base_url.starts_with("http://") || base_url.starts_with("https://"))
-        || base_url.contains(char::is_whitespace)
-    {
-        return Err(format!("provider \"{name}\" has an invalid baseUrl: {base_url}"));
-    }
+    let str_list = |keys: &[&str]| -> Vec<String> {
+        keys.iter().find_map(|k| o.get(*k)).and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(|x| x.to_string())).collect())
+            .unwrap_or_default()
+    };
+    let map_field = |keys: &[&str]| -> BTreeMap<String, Value> {
+        keys.iter().find_map(|k| o.get(*k)).and_then(|v| v.as_object())
+            .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+            .unwrap_or_default()
+    };
     let headers = o.get("headers").and_then(|h| h.as_object()).map(|h| {
         h.iter()
             .map(|(k, v)| {
@@ -417,6 +555,27 @@ pub fn normalize_provider(
             .unwrap_or_default(),
         allow_local: o.get("allowLocal").and_then(|v| v.as_bool()).unwrap_or(false),
         timeout_ms: o.get("timeoutMs").and_then(|v| v.as_u64()).filter(|v| *v > 0),
+        kind,
+        command,
+        args: str_list(&["args"]),
+        cwd: str_field(o, &["cwd"]).unwrap_or("").to_string(),
+        auth_style: str_field(o, &["authStyle", "auth_style"]).unwrap_or("").trim().to_lowercase(),
+        auth_header: str_field(o, &["authHeader", "auth_header"]).unwrap_or("").trim().to_string(),
+        api_version: str_field(o, &["apiVersion", "api_version"]).unwrap_or("").trim().to_string(),
+        region: str_field(o, &["region"]).unwrap_or("").trim().to_string(),
+        project_id: str_field(o, &["projectId", "project_id", "project"]).unwrap_or("").trim().to_string(),
+        capabilities: map_field(&["capabilities"]),
+        context_window: o.get("contextWindow").and_then(|v| v.as_u64()).filter(|v| *v > 0),
+        max_output_tokens: o.get("maxOutputTokens").and_then(|v| v.as_u64()).filter(|v| *v > 0),
+        effort_ladder: str_list(&["effortLadder", "effort_ladder"]),
+        quirks: map_field(&["quirks"]),
+        sibling_group: str_field(o, &["siblingGroup"]).unwrap_or("").to_string(),
+        account_pool: str_field(o, &["accountPool", "pool"]).unwrap_or("").to_string(),
+        paused: o.get("paused").and_then(|v| v.as_bool()).unwrap_or(false),
+        paused_until_unix: o.get("pausedUntilUnix").and_then(|v| v.as_i64()).unwrap_or(0),
+        pause_reason: str_field(o, &["pauseReason"]).unwrap_or("").to_string(),
+        free_model: o.get("freeModel").or_else(|| o.get("free")).and_then(|v| v.as_bool()).unwrap_or(false),
+        weight: o.get("weight").and_then(|v| v.as_u64()).map(|v| (v as u32).max(1)).unwrap_or(1),
     })
 }
 
@@ -484,9 +643,22 @@ pub fn normalize_config(raw: &Value) -> Config {
     if let Some(v) = o.get("sidecar") {
         if let Ok(sc) = serde_json::from_value::<Sidecar>(v.clone()) { cfg.sidecar = sc; }
     }
+    cfg.account_pools = parse_vec("accountPools");
+    cfg.accounts = parse_vec("accounts");
     for (key, slot) in [("advisor", &mut cfg.advisor), ("advanced", &mut cfg.advanced),
                         ("lab", &mut cfg.lab), ("quotaLimits", &mut cfg.quota_limits),
-                        ("telemetry", &mut cfg.telemetry)] {
+                        ("telemetry", &mut cfg.telemetry),
+                        ("fallbackPolicy", &mut cfg.fallback_policy),
+                        ("decisionRouting", &mut cfg.decision_routing),
+                        ("proxy", &mut cfg.proxy),
+                        ("uploadReduction", &mut cfg.upload_reduction),
+                        ("maxOutputRecovery", &mut cfg.max_output_recovery),
+                        ("remote", &mut cfg.remote), ("messaging", &mut cfg.messaging),
+                        ("delegation", &mut cfg.delegation),
+                        ("featureFlags", &mut cfg.feature_flags),
+                        ("update", &mut cfg.update),
+                        ("bridgePolicy", &mut cfg.bridge_policy),
+                        ("memory", &mut cfg.memory)] {
         if let Some(Value::Object(m)) = o.get(key) {
             *slot = m.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
         }
