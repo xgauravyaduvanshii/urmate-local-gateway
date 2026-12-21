@@ -42,14 +42,36 @@ pub fn upstream_url(provider: &Provider, model: &str, stream: bool) -> String {
     }
 }
 
+/// Per-attempt overrides: pooled key, timeout, plugin-injected headers.
+#[derive(Debug, Clone, Default)]
+pub struct AttemptOpts {
+    pub api_key: Option<String>,
+    pub timeout: Option<Duration>,
+    pub extra_headers: Vec<(String, String)>,
+}
+
 fn apply_headers(
+    req: reqwest::RequestBuilder,
+    provider: &Provider,
+) -> reqwest::RequestBuilder {
+    apply_headers_opts(req, provider, &AttemptOpts::default())
+}
+
+fn apply_headers_opts(
     mut req: reqwest::RequestBuilder,
     provider: &Provider,
+    opts: &AttemptOpts,
 ) -> reqwest::RequestBuilder {
     req = req
         .header("content-type", "application/json")
         .header("accept", "application/json, text/event-stream");
-    let key = provider.resolved_key();
+    if let Some(timeout) = opts.timeout {
+        req = req.timeout(timeout);
+    }
+    let key = opts
+        .api_key
+        .clone()
+        .unwrap_or_else(|| provider.resolved_key());
     match provider.adapter.as_str() {
         "anthropic" => {
             if !key.is_empty() {
@@ -70,10 +92,18 @@ fn apply_headers(
     }
     if let Some(headers) = &provider.headers {
         for (k, v) in headers {
-            req = req.header(k.as_str(), v.as_str());
+            req = req.header(k.as_str(), crate::config::expand_env_refs(v));
         }
     }
+    for (k, v) in &opts.extra_headers {
+        req = req.header(k.as_str(), v.as_str());
+    }
     req
+}
+
+fn guard(provider: &Provider) -> Result<(), UpstreamError> {
+    crate::features::validate_base_url(&provider.base_url, provider.allow_local)
+        .map_err(|message| UpstreamError { status: 403, message })
 }
 
 fn extract_error_message(data: Option<&Value>, fallback: &str) -> String {
@@ -97,6 +127,12 @@ fn extract_error_message(data: Option<&Value>, fallback: &str) -> String {
 }
 
 fn unreachable(provider: &Provider, e: &reqwest::Error) -> UpstreamError {
+    if e.is_timeout() {
+        return UpstreamError {
+            status: 504,
+            message: format!("Provider \"{}\" timed out: {e}", provider.id),
+        };
+    }
     UpstreamError {
         status: 502,
         message: format!(
@@ -113,10 +149,22 @@ pub async fn call_upstream(
     canonical: &CanonicalRequest,
     model: &str,
 ) -> Result<Value, UpstreamError> {
+    call_upstream_opts(client, provider, canonical, model, &AttemptOpts::default()).await
+}
+
+pub async fn call_upstream_opts(
+    client: &reqwest::Client,
+    provider: &Provider,
+    canonical: &CanonicalRequest,
+    model: &str,
+    opts: &AttemptOpts,
+) -> Result<Value, UpstreamError> {
+    guard(provider)?;
     let payload = build_upstream_payload(&provider.adapter, canonical, model);
-    let resp = apply_headers(
+    let resp = apply_headers_opts(
         client.post(upstream_url(provider, model, false)),
         provider,
+        opts,
     )
     .json(&payload)
     .send()
@@ -150,20 +198,58 @@ pub async fn stream_upstream(
     model: String,
     tx: UnboundedSender<Result<Delta, UpstreamError>>,
 ) {
+    stream_upstream_opts(client, provider, canonical, model, AttemptOpts::default(), tx).await
+}
+
+pub async fn stream_upstream_opts(
+    client: reqwest::Client,
+    provider: Provider,
+    canonical: CanonicalRequest,
+    model: String,
+    opts: AttemptOpts,
+    tx: UnboundedSender<Result<Delta, UpstreamError>>,
+) {
+    if let Err(e) = guard(&provider) {
+        let _ = tx.send(Err(e));
+        return;
+    }
     let payload = build_upstream_payload(&provider.adapter, &canonical, &model);
-    let resp = match apply_headers(
+    // No total-request timeout on streams (it would kill long generations);
+    // opts.timeout bounds the initial response + per-chunk idle time.
+    let mut send_opts = opts.clone();
+    send_opts.timeout = None;
+    let send = apply_headers_opts(
         client.post(upstream_url(&provider, &model, true)),
         &provider,
+        &send_opts,
     )
     .json(&payload)
-    .send()
-    .await
-    {
-        Ok(r) => r,
-        Err(e) => {
-            let _ = tx.send(Err(unreachable(&provider, &e)));
-            return;
-        }
+    .send();
+    let resp = match opts.timeout {
+        Some(t) => match tokio::time::timeout(t, send).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                let _ = tx.send(Err(unreachable(&provider, &e)));
+                return;
+            }
+            Err(_) => {
+                let _ = tx.send(Err(UpstreamError {
+                    status: 504,
+                    message: format!(
+                        "Provider \"{}\" timed out waiting for stream start",
+                        provider.id
+                    ),
+                }));
+                return;
+            }
+        },
+        None => match send.await {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = tx.send(Err(unreachable(&provider, &e)));
+                return;
+            }
+        },
     };
     let status = resp.status().as_u16();
     if !(200..300).contains(&status) {
@@ -214,7 +300,21 @@ pub async fn stream_upstream(
     }
     let mut stream = resp.bytes_stream();
     let mut buffer = String::new();
-    while let Some(chunk) = stream.next().await {
+    loop {
+        let next = match opts.timeout {
+            Some(t) => match tokio::time::timeout(t, stream.next()).await {
+                Ok(n) => n,
+                Err(_) => {
+                    let _ = tx.send(Ok(Delta::Error(format!(
+                        "upstream stream idle timeout after {}ms",
+                        t.as_millis()
+                    ))));
+                    return;
+                }
+            },
+            None => stream.next().await,
+        };
+        let Some(chunk) = next else { break };
         match chunk {
             Ok(bytes) => buffer.push_str(&String::from_utf8_lossy(&bytes)),
             Err(e) => {
@@ -293,12 +393,51 @@ fn emit_sse_block(
 }
 
 /// GET {baseUrl}/models discovery (Gemini uses the same path).
+/// Generic JSON relay to `{baseUrl}/{path}` (embeddings, image
+/// generations, ...). Only OpenAI-shaped adapters make sense here;
+/// the caller rejects others.
+pub async fn relay_json(
+    client: &reqwest::Client,
+    provider: &Provider,
+    path: &str,
+    body: &Value,
+    opts: &AttemptOpts,
+) -> Result<Value, UpstreamError> {
+    guard(provider)?;
+    let url = format!("{}/{}", trim_slash(&provider.base_url), path.trim_start_matches('/'));
+    let resp = apply_headers_opts(client.post(&url), provider, opts)
+        .json(body)
+        .send()
+        .await
+        .map_err(|e| unreachable(provider, &e))?;
+    let status = resp.status().as_u16();
+    let text = resp.text().await.unwrap_or_default();
+    let data: Option<Value> = serde_json::from_str(&text).ok();
+    if !(200..300).contains(&status) {
+        return Err(UpstreamError {
+            status: if (400..600).contains(&status) { status } else { 502 },
+            message: extract_error_message(
+                data.as_ref(),
+                if text.is_empty() { "Upstream error" } else { &text },
+            ),
+        });
+    }
+    data.ok_or_else(|| UpstreamError {
+        status: 502,
+        message: format!("Provider \"{}\" returned a non-JSON response", provider.id),
+    })
+}
+
 pub async fn discover_models(
     client: &reqwest::Client,
     provider: &Provider,
     timeout: Duration,
 ) -> Value {
     let started = Instant::now();
+    if let Err(e) = guard(provider) {
+        return json!({"ok": false, "status": e.status, "latencyMs": 0, "models": [],
+            "error": e.message});
+    }
     let url = format!("{}/models", trim_slash(&provider.base_url));
     let result = tokio::time::timeout(
         timeout,

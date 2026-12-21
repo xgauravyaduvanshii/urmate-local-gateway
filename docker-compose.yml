@@ -1,0 +1,27 @@
+# Urmate Local Gateway — MIT (c) Gaurav Kumar Yadav, urmate.tech
+#   ULG_BOOTSTRAP_TOKEN=$(openssl rand -hex 24) docker compose up -d
+# Dashboard + API: http://127.0.0.1:20200
+services:
+  gateway:
+    build: .
+    image: urmate-local-gateway:latest
+    container_name: urmate-local-gateway
+    restart: unless-stopped
+    ports:
+      # Loopback only by default. Widen deliberately, with a bootstrap token
+      # and gateway keys set — the management API must not face a network bare.
+      - "127.0.0.1:20200:20200"
+    environment:
+      ULG_HOST: "0.0.0.0"          # inside the container; host side stays loopback
+      ULG_PORT: "20200"
+      ULG_BOOTSTRAP_TOKEN: "${ULG_BOOTSTRAP_TOKEN:?set ULG_BOOTSTRAP_TOKEN before starting}"
+    volumes:
+      - ulg-config:/home/ulg/.urmate-gateway
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:20200/healthz"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+volumes:
+  ulg-config:

@@ -1,0 +1,9 @@
+# Merge into ~/.codex/config.toml — snapshot the original first (see README).
+model = "openai/gpt-4o-mini"
+model_provider = "urmate"
+
+[model_providers.urmate]
+name = "Urmate Local Gateway"
+base_url = "http://127.0.0.1:20200/v1"
+env_key = "ULG_API_KEY"
+wire_api = "responses"

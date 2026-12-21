@@ -1,1 +1,43 @@
-{"$schema":"https://schema.tauri.app/config/2","productName":"Urmate Local Gateway","version":"0.2.0","identifier":"tech.urmate.gateway","build":{"frontendDist":"../../dashboard/dist"},"app":{"windows":[{"title":"Urmate Local Gateway","width":1280,"height":860}]},"bundle":{"active":true,"targets":"all"}}
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Urmate Local Gateway",
+  "version": "0.3.0",
+  "identifier": "tech.urmate.gateway",
+  "build": {
+    "frontendDist": "../../dashboard/dist",
+    "beforeBuildCommand": "npm --prefix ../../dashboard run build"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Urmate Local Gateway",
+        "url": "http://127.0.0.1:20200",
+        "width": 1280,
+        "height": 860,
+        "minWidth": 900,
+        "minHeight": 600
+      }
+    ],
+    "security": { "csp": "default-src 'self' http://127.0.0.1:20200; connect-src 'self' http://127.0.0.1:20200 ws://127.0.0.1:20200; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'" }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "publisher": "Gaurav Kumar Yadav",
+    "homepage": "https://urmate.tech",
+    "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.icns", "icons/icon.ico"],
+    "externalBin": ["binaries/ulg"],
+    "macOS": { "minimumSystemVersion": "11.0" },
+    "windows": { "certificateThumbprint": null, "digestAlgorithm": "sha256" },
+    "linux": { "deb": { "depends": ["libwebkit2gtk-4.1-0", "libgtk-3-0"] } }
+  },
+  "plugins": {
+    "updater": {
+      "active": true,
+      "endpoints": ["https://github.com/xgauravyaduvanshii/urmate-local-gateway/releases/latest/download/latest.json"],
+      "pubkey": "REPLACE_WITH_TAURI_UPDATER_PUBLIC_KEY",
+      "dialog": false
+    }
+  }
+}

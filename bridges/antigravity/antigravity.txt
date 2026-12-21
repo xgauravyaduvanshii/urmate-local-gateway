@@ -1,0 +1,3 @@
+Custom endpoint base URL: http://127.0.0.1:20200/v1
+API key:                  <gateway-key>
+Model id:                 openai/gpt-4o-mini   (any id from GET /v1/models)

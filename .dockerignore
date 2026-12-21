@@ -1,0 +1,9 @@
+.git
+**/target
+**/node_modules
+**/dist
+dist-release
+*.log
+.env
+config.json
+design

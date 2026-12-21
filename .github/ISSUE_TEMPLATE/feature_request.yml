@@ -1,0 +1,17 @@
+name: Feature request
+description: Suggest a provider, client bridge, or capability
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes: { label: "What problem would this solve?" }
+    validations: { required: true }
+  - type: textarea
+    id: proposal
+    attributes: { label: "Proposed solution / client or provider details" }
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: "I checked the client matrix (docs/CLIENT_MATRIX.md) — this is not already supported"

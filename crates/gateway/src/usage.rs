@@ -96,6 +96,7 @@ impl UsageStore {
                 "promptTokens": entry.get("promptTokens").cloned().unwrap_or(json!(0)),
                 "completionTokens": entry.get("completionTokens").cloned().unwrap_or(json!(0)),
                 "totalTokens": entry.get("totalTokens").cloned().unwrap_or(json!(0)),
+                "costUsd": entry.get("costUsd").cloned().unwrap_or(json!(0)),
             }),
         );
     }
@@ -117,15 +118,17 @@ impl UsageStore {
 
     pub fn summary(&self) -> Value {
         let (mut errors, mut prompt, mut completion, mut total, mut latency) = (0i64, 0i64, 0i64, 0i64, 0i64);
+        let mut cost = 0f64;
         let mut by_provider: BTreeMap<String, Value> = BTreeMap::new();
         let mut by_model: BTreeMap<String, Value> = BTreeMap::new();
         let mut by_day: BTreeMap<String, Value> = BTreeMap::new();
-        let bump = |map: &mut BTreeMap<String, Value>, key: &str, tokens: i64, is_error: bool| {
+        let bump = |map: &mut BTreeMap<String, Value>, key: &str, tokens: i64, is_error: bool, entry_cost: f64| {
             let e = map
                 .entry(key.to_string())
-                .or_insert_with(|| json!({"requests":0,"errors":0,"totalTokens":0}));
+                .or_insert_with(|| json!({"requests":0,"errors":0,"totalTokens":0,"costUsd":0.0}));
             e["requests"] = json!(e["requests"].as_i64().unwrap_or(0) + 1);
             e["totalTokens"] = json!(e["totalTokens"].as_i64().unwrap_or(0) + tokens);
+            e["costUsd"] = json!(e["costUsd"].as_f64().unwrap_or(0.0) + entry_cost);
             if is_error {
                 e["errors"] = json!(e["errors"].as_i64().unwrap_or(0) + 1);
             }
@@ -141,8 +144,9 @@ impl UsageStore {
             let tokens = e.get("totalTokens").and_then(|v| v.as_i64()).unwrap_or(0);
             total += tokens;
             latency += e.get("latencyMs").and_then(|v| v.as_i64()).unwrap_or(0);
+            cost += e.get("costUsd").and_then(|v| v.as_f64()).unwrap_or(0.0);
             let provider = e.get("provider").and_then(|v| v.as_str()).unwrap_or("unknown");
-            bump(&mut by_provider, provider, tokens, is_error);
+            bump(&mut by_provider, provider, tokens, is_error, e.get("costUsd").and_then(|v| v.as_f64()).unwrap_or(0.0));
             let model_key = e
                 .get("displayModel")
                 .and_then(|v| v.as_str())
@@ -150,7 +154,7 @@ impl UsageStore {
                 .unwrap_or_else(|| {
                     format!("{provider}/{}", e.get("model").and_then(|v| v.as_str()).unwrap_or(""))
                 });
-            bump(&mut by_model, &model_key, tokens, is_error);
+            bump(&mut by_model, &model_key, tokens, is_error, e.get("costUsd").and_then(|v| v.as_f64()).unwrap_or(0.0));
             let day = e.get("ts").and_then(|v| v.as_str()).unwrap_or("");
             if day.len() >= 10 {
                 let day = &day[..10];
@@ -168,12 +172,12 @@ impl UsageStore {
         json!({
             "totals": {"requests": requests, "errors": errors, "promptTokens": prompt,
                        "completionTokens": completion, "totalTokens": total,
-                       "avgLatencyMs": avg_latency},
+                       "avgLatencyMs": avg_latency, "costUsd": cost},
             "byProvider": by_provider,
             "byModel": by_model,
             "requests": requests, "errors": errors, "promptTokens": prompt,
             "completionTokens": completion, "totalTokens": total,
-            "avgLatencyMs": avg_latency,
+            "avgLatencyMs": avg_latency, "costUsd": cost,
             "series": by_day.into_values().collect::<Vec<_>>(),
             "recent": recent,
             "entries": entries,

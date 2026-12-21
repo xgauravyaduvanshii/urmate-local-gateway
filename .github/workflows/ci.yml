@@ -1,0 +1,55 @@
+name: CI
+on:
+  push: { branches: [main] }
+  pull_request:
+permissions: { contents: read }
+concurrency: { group: "ci-${{ github.ref }}", cancel-in-progress: true }
+
+jobs:
+  privacy:
+    name: Privacy & branding scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash scripts/privacy-scan.sh
+
+  rust:
+    name: Rust gateway tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with: { workspaces: crates }
+      - run: cargo test --manifest-path crates/gateway/Cargo.toml
+      - run: cargo clippy --manifest-path crates/gateway/Cargo.toml -- -D warnings
+        continue-on-error: true
+
+  dashboard:
+    name: Dashboard build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm, cache-dependency-path: dashboard/package-lock.json }
+      - run: npm ci --no-audit --no-fund || npm install --no-audit --no-fund
+        working-directory: dashboard
+      - run: npm run build
+        working-directory: dashboard
+
+  sdk:
+    name: SDK tests (offline)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: npm test
+        working-directory: sdk/js
+      - run: python3 -m unittest discover -s sdk/python/tests -v
+      - run: |
+          for s in scripts/*.sh; do bash -n "$s"; done
+          python3 scripts/generate-client-matrix.py
+          git diff --exit-code docs/CLIENT_MATRIX.md docs-site/clients.html

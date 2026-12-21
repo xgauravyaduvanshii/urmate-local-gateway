@@ -1,1 +1,17 @@
-{"author":"Gaurav Kumar Yadav <gaurav@urmate.tech>","description":"JavaScript/TypeScript SDK for Urmate Local Gateway — local AI gateway & universal LLM proxy by Gaurav Kumar Yadav (urmate.tech)","homepage":"https://urmate.tech","license":"MIT","main":"src/index.js","name":"@urmate/local-gateway-sdk","type":"module","types":"src/index.d.ts","version":"0.2.0"}
+{
+  "name": "@urmate/local-gateway-sdk",
+  "version": "0.3.0",
+  "description": "JavaScript/TypeScript SDK for Urmate Local Gateway — local AI gateway & universal LLM proxy (127.0.0.1:20200)",
+  "author": "Gaurav Kumar Yadav <gaurav@urmate.tech>",
+  "homepage": "https://urmate.tech",
+  "repository": { "type": "git", "url": "https://github.com/xgauravyaduvanshii/urmate-local-gateway.git", "directory": "sdk/js" },
+  "license": "MIT",
+  "type": "module",
+  "main": "src/index.js",
+  "types": "src/index.d.ts",
+  "exports": { ".": { "types": "./src/index.d.ts", "import": "./src/index.js", "default": "./src/index.js" } },
+  "files": ["src", "README.md"],
+  "engines": { "node": ">=18" },
+  "scripts": { "test": "node --test" },
+  "keywords": ["llm", "gateway", "openai-compatible", "anthropic", "urmate"]
+}

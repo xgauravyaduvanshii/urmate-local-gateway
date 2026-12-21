@@ -1,0 +1,6 @@
+{
+  "name": "Urmate Local Gateway (experimental)",
+  "baseUrl": "http://127.0.0.1:20200/v1",
+  "apiKey": "<gateway-key>",
+  "model": "openai/gpt-4o-mini"
+}

@@ -1,0 +1,5 @@
+# Register the gateway as a model source (merge, do not replace).
+[models.urmate]
+base_url = "http://127.0.0.1:20200/v1"
+api_key_env = "ULG_API_KEY"
+model = "xai/grok-4"

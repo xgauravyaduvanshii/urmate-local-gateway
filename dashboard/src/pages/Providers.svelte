@@ -1,10 +1,68 @@
 <script>
-  import { api, copyText } from '../lib/api.js';
+  import { api, copyText, loadEndpoint, mutate } from '../lib/api.js';
+  import { demoAccounts } from '../lib/demo-extra.js';
+  import { fmtNum, fmtRelative } from '../lib/i18n.js';
   let { data, toast, refresh } = $props();
   let tab = $state('all'), query = $state(''), presetQuery = $state('');
   let drawer = $state(null); // {mode:'add'|'edit', form:{...}}
   let busy = $state(''), testResult = $state(null);
+  let expanded = $state(''); // provider id with OAuth / account-pool panel open
+  let accounts = $state({}); // providerId -> {oauth, pool}
+  let accountsDemo = $state(true);
   const ADAPTERS = ['openai-chat', 'anthropic', 'responses', 'gemini'];
+
+  // OAuth status + account pools: prefer fields on the provider payload, else
+  // /api/providers/:id/accounts, else labelled demo data.
+  async function toggleAccounts(p) {
+    if (expanded === p.id) { expanded = ''; return; }
+    expanded = p.id;
+    if (accounts[p.id]) return;
+    if (p.oauth || p.accounts || p.pool) {
+      accounts[p.id] = { oauth: p.oauth || { connected: false },
+        pool: p.pool || { strategy: 'round-robin', accounts: p.accounts || [] } };
+      accountsDemo = false; return;
+    }
+    const r = await loadEndpoint(`/api/providers/${encodeURIComponent(p.id)}/accounts`,
+      demoAccounts[p.id] || { oauth: { connected: false, account: '', scopes: [] },
+        pool: { strategy: 'single', accounts: [{ id: `${p.id}-1`, label: p.hasApiKey ? `Key ${p.apiKeyMasked || 'set'}` : 'No key',
+          kind: isLocal(p) ? 'local' : 'api-key', status: p.enabled ? 'healthy' : 'standby', quotaUsedPct: null, requests: 0 }] } });
+    accounts[p.id] = r.data.accounts ? { oauth: r.data.oauth || { connected: false }, pool: r.data.pool || { strategy: 'round-robin', accounts: r.data.accounts } } : r.data;
+    accountsDemo = r.demo;
+  }
+  async function oauthAction(p, action) {
+    busy = `oauth-${p.id}`;
+    const r = await mutate(`/api/providers/${encodeURIComponent(p.id)}/oauth/${action}`, 'POST', {});
+    if (r.data?.url) window.open(r.data.url, '_blank', 'noopener');
+    else if (accounts[p.id]) {
+      accounts[p.id].oauth = action === 'disconnect'
+        ? { connected: false, account: '', scopes: [] }
+        : { connected: true, account: 'gaurav@urmate.tech', scopes: ['models.read', 'chat'],
+            expiresAt: new Date(Date.now() + 86400000 * 12).toISOString() };
+      accounts = accounts;
+    }
+    toast(action === 'disconnect' ? `${p.name} OAuth disconnected${r.demo ? ' (demo)' : ''}`
+      : r.data?.url ? `Opening ${p.name} sign-in…` : `${p.name} OAuth connected${r.demo ? ' (demo)' : ''}`);
+    busy = '';
+  }
+  async function poolAction(p, action, acct) {
+    const r = await mutate(`/api/providers/${encodeURIComponent(p.id)}/accounts${acct ? `/${encodeURIComponent(acct.id)}` : ''}`,
+      action === 'remove' ? 'DELETE' : 'POST', action === 'add' ? { label: 'New account' } : {});
+    const pool = accounts[p.id]?.pool;
+    if (pool) {
+      if (action === 'add') pool.accounts = [...pool.accounts,
+        { id: `${p.id}-${pool.accounts.length + 1}`, label: `Account ${pool.accounts.length + 1}`,
+          kind: 'api-key', status: 'standby', quotaUsedPct: 0, requests: 0 }];
+      if (action === 'remove') pool.accounts = pool.accounts.filter((a) => a.id !== acct.id);
+      accounts = accounts;
+    }
+    toast(`Account pool ${action}${r.demo ? ' (demo)' : ''}`);
+  }
+  async function setStrategy(p, strategy) {
+    accounts[p.id].pool.strategy = strategy; accounts = accounts;
+    const r = await mutate(`/api/providers/${encodeURIComponent(p.id)}/accounts`, 'PUT', { strategy });
+    toast(`${p.name} pool strategy: ${strategy}${r.demo ? ' (demo)' : ''}`);
+  }
+  const acctPill = (s) => s === 'healthy' ? '' : s === 'rate-limited' ? 'pink' : s === 'standby' ? 'grey' : 'amber';
 
   const isLocal = (p) => /localhost|127\.0\.0\.1|\[::1\]/.test(p.baseUrl || '');
   const filtered = $derived(data.providers.filter((p) =>
@@ -138,10 +196,71 @@
           <span class="right row" style="gap:6px">
             <button class="btn sm" disabled={busy === p.id} onclick={() => test(p)}>{busy === p.id ? 'Testing…' : 'Test'}</button>
             <button class="btn sm" disabled={busy === p.id} onclick={() => test(p, true)}>Discover models</button>
+            <button class="btn sm" aria-expanded={expanded === p.id} onclick={() => toggleAccounts(p)}>
+              {expanded === p.id ? 'Hide accounts' : 'Accounts & OAuth'}</button>
             <button class="btn sm" onclick={() => openEdit(p)}>Edit</button>
             <button class="btn sm danger" onclick={() => remove(p)}>Delete</button>
           </span>
         </div>
+        {#if expanded === p.id}
+          <div style="margin-top:16px;border-top:1px solid rgba(255,255,255,.06);padding-top:16px">
+            {#if !accounts[p.id]}
+              <p class="muted small">Loading accounts…</p>
+            {:else}
+                            <div class="row">
+                <b class="small">OAuth</b>
+                {#if accounts[p.id].oauth?.connected}
+                  <span class="pill">● Connected</span>
+                  <span class="muted small">{accounts[p.id].oauth.account}
+                    {#if accounts[p.id].oauth.expiresAt}· expires {fmtRelative(accounts[p.id].oauth.expiresAt)}{/if}
+                    {#if accounts[p.id].oauth.scopes?.length}· {accounts[p.id].oauth.scopes.join(', ')}{/if}</span>
+                  <span class="right row" style="gap:6px">
+                    <button class="btn sm" disabled={busy === `oauth-${p.id}`} onclick={() => oauthAction(p, 'reauth')}>Re-authenticate</button>
+                    <button class="btn sm danger" disabled={busy === `oauth-${p.id}`} onclick={() => oauthAction(p, 'disconnect')}>Disconnect</button>
+                  </span>
+                {:else}
+                  <span class="pill grey">○ Not connected</span>
+                  <span class="muted small">Sign in instead of pasting a key, where the provider supports it.</span>
+                  <button class="btn sm primary right" disabled={busy === `oauth-${p.id}`} onclick={() => oauthAction(p, 'connect')}>
+                    Connect with OAuth</button>
+                {/if}
+                {#if accountsDemo}<span class="pill amber">demo</span>{/if}
+              </div>
+
+              <div class="row" style="margin-top:18px">
+                <b class="small">Account pool</b>
+                <span class="muted small">{accounts[p.id].pool.accounts.length} account{accounts[p.id].pool.accounts.length === 1 ? '' : 's'} share this provider's traffic</span>
+                <select class="right" style="width:auto;padding:7px 11px" value={accounts[p.id].pool.strategy}
+                  aria-label="Pool strategy for {p.name}" onchange={(e) => setStrategy(p, e.target.value)}>
+                  <option value="round-robin">Round-robin</option>
+                  <option value="fallback">Fallback</option>
+                  <option value="least-used">Least used</option>
+                  <option value="single">Single account</option>
+                </select>
+                <button class="btn sm" onclick={() => poolAction(p, 'add')}>+ Add account</button>
+              </div>
+              {#each accounts[p.id].pool.accounts as a (a.id)}
+                <div style="margin-top:12px">
+                  <div class="row">
+                    <span class="avatar" style="width:30px;height:30px;font-size:12px;border-radius:9px">{(a.label || '?')[0]}</span>
+                    <b class="small">{a.label}</b><span class="pill grey">{a.kind}</span>
+                    <span class="pill {acctPill(a.status)}">{a.status}</span>
+                    <span class="muted small right">{fmtNum(a.requests || 0)} requests</span>
+                    {#if accounts[p.id].pool.accounts.length > 1}
+                      <button class="iconbtn" aria-label="Remove {a.label} from pool" onclick={() => poolAction(p, 'remove', a)}>✕</button>
+                    {/if}
+                  </div>
+                  {#if a.quotaUsedPct != null}
+                    <div class="bar" style="margin-top:7px" role="progressbar" aria-valuenow={a.quotaUsedPct}
+                      aria-valuemin="0" aria-valuemax="100" aria-label="{a.label} quota">
+                      <i style="width:{Math.min(100, a.quotaUsedPct)}%"></i></div>
+                    <div class="muted small" style="margin-top:3px">{a.quotaUsedPct}% of quota used</div>
+                  {/if}
+                </div>
+              {/each}
+            {/if}
+          </div>
+        {/if}
       </div>
     {/each}
   </div>

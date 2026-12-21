@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Local AI gateway — Urmate Local Gateway</title>
+<meta name="description" content="Local AI gateway & universal LLM proxy on 127.0.0.1:20200 by Gaurav Kumar Yadav (urmate.tech)">
+<link rel="stylesheet" href="style.css"></head>
+<body><header class="top"><a href="index.html">Urmate Local Gateway</a>
+<nav><a href="guides.html">Guides</a><a href="api.html">API</a><a href="clients.html">Clients</a></nav></header>
+<main>
+<h1>One local gateway.<br>Every model, every tool.</h1>
+<p class="lead">Urmate Local Gateway is a fast Rust proxy on
+<code>127.0.0.1:20200</code> that speaks OpenAI Chat Completions, OpenAI
+Responses, Anthropic Messages and Gemini dialects, routes
+<code>provider/model</code> ids across 60+ providers, and preserves
+streaming + tool calls. Keys stay on your machine.</p>
+<p><a class="btn" href="guides.html">Get started</a><a class="btn" href="clients.html">Client matrix</a></p>
+<div class="card"><h2>Quick start</h2><pre><code>./scripts/install.sh   # build + install ulg (no sudo)
+ulg start              # gateway + dashboard
+open http://127.0.0.1:20200</code></pre>
+<pre><code>curl http://127.0.0.1:20200/v1/chat/completions \
+  -H "Authorization: Bearer $ULG_API_KEY" -H 'Content-Type: application/json' \
+  -d '{"model":"openai/gpt-4o-mini","messages":[{"role":"user","content":"Hello"}]}'</code></pre></div>
+<div class="grid">
+<div class="card"><h3>Providers &amp; combos</h3><p>60+ presets, live model discovery, failover / round-robin combos behind one virtual model id.</p></div>
+<div class="card"><h3>Client bridges</h3><p>Snapshot-safe configs for Codex, Claude Code, Cursor, Cline, Continue, Aider, OpenCode and more.</p></div>
+<div class="card"><h3>SDKs</h3><p>Zero-dependency JavaScript/TypeScript and Python clients covering inference + management.</p></div>
+<div class="card"><h3>Local-first</h3><p>Loopback by default, owner-only config, masked keys, opt-in telemetry, clean restore of any client config it touches.</p></div>
+</div>
+</main>
+<footer>MIT © Gaurav Kumar Yadav · <a href="https://urmate.tech">urmate.tech</a> ·
+<a href="https://github.com/xgauravyaduvanshii/urmate-local-gateway">GitHub</a></footer>
+</body></html>

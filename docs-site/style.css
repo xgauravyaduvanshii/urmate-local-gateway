@@ -1,0 +1,16 @@
+/* Urmate Local Gateway docs — dark pink glass. MIT (c) Gaurav Kumar Yadav */
+:root{--bg:#0a0a0c;--panel:rgba(255,255,255,.045);--border:rgba(255,105,160,.22);
+--text:#f5eef2;--muted:#b8a6b1;--pink:#ff4d8d;--pink2:#ff7ab0;--code:#141016}
+*{box-sizing:border-box}body{margin:0;background:radial-gradient(1000px 500px at 80% -10%,rgba(255,45,120,.22),transparent 60%),radial-gradient(800px 400px at 0% 110%,rgba(160,30,90,.18),transparent 60%),var(--bg);color:var(--text);font:16px/1.65 system-ui,-apple-system,"Segoe UI",sans-serif}
+a{color:var(--pink2);text-decoration:none}a:hover{text-decoration:underline}
+.top{display:flex;justify-content:space-between;align-items:center;padding:16px 28px;border-bottom:1px solid var(--border);backdrop-filter:blur(12px);position:sticky;top:0;background:rgba(10,10,12,.72)}
+.top>a{font-weight:700;color:var(--text)}.top nav a{margin-left:20px;color:var(--muted)}
+main{max-width:920px;margin:0 auto;padding:36px 22px 64px}
+h1{font-size:2.2rem;line-height:1.15}h2{margin-top:2em}.lead{color:var(--muted);font-size:1.12rem}
+.card{background:var(--panel);border:1px solid var(--border);border-radius:16px;padding:20px 22px;margin:18px 0;backdrop-filter:blur(10px);overflow-x:auto}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:16px}
+pre{background:var(--code);border:1px solid var(--border);border-radius:12px;padding:14px 16px;overflow-x:auto}
+code{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.92em}
+table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--border)}
+.btn{display:inline-block;background:linear-gradient(135deg,var(--pink),#c2185b);color:#fff;padding:10px 18px;border-radius:999px;font-weight:600;margin-right:10px}
+footer{border-top:1px solid var(--border);padding:20px 28px;color:var(--muted);text-align:center}

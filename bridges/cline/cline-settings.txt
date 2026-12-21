@@ -1,0 +1,4 @@
+API Provider:  OpenAI Compatible
+Base URL:      http://127.0.0.1:20200/v1
+API Key:       <gateway-key>
+Model ID:      openai/gpt-4o-mini   (any id from GET /v1/models)

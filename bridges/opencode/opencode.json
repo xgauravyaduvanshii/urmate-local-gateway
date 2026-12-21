@@ -1,0 +1,11 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "urmate": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Urmate Local Gateway",
+      "options": { "baseURL": "http://127.0.0.1:20200/v1", "apiKey": "<gateway-key>" },
+      "models": { "openai/gpt-4o-mini": { "name": "GPT-4o mini via gateway" } }
+    }
+  }
+}

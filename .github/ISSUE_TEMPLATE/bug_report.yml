@@ -1,0 +1,30 @@
+name: Bug report
+description: Something in the gateway, dashboard, SDKs or bridges misbehaves
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. Never paste provider keys, gateway keys, or a
+        full config file — `scripts/diagnostics.sh` output is masked and safe
+        after a quick review.
+  - type: input
+    id: version
+    attributes: { label: "ulg version (ulg --version)", placeholder: "0.3.0" }
+    validations: { required: true }
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options: [gateway, dashboard, desktop, sdk-js, sdk-python, bridges, docs, docker, other]
+    validations: { required: true }
+  - type: textarea
+    id: what
+    attributes: { label: "What happened? (include x-request-id if you have one)" }
+    validations: { required: true }
+  - type: textarea
+    id: expected
+    attributes: { label: "What did you expect?" }
+  - type: textarea
+    id: diagnostics
+    attributes: { label: "scripts/diagnostics.sh output (masked)" }

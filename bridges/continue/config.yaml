@@ -1,0 +1,16 @@
+name: Urmate Local Gateway
+version: 0.0.1
+schema: v1
+models:
+  - name: Gateway (GPT-4o mini)
+    provider: openai
+    model: openai/gpt-4o-mini
+    apiBase: http://127.0.0.1:20200/v1
+    apiKey: <gateway-key>
+    roles: [chat, edit, apply]
+  - name: Gateway (Claude Sonnet)
+    provider: openai
+    model: anthropic/claude-sonnet-4-5
+    apiBase: http://127.0.0.1:20200/v1
+    apiKey: <gateway-key>
+    roles: [chat, edit, apply]

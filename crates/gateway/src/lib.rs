@@ -8,6 +8,8 @@
 
 pub mod bridges;
 pub mod config;
+pub mod features;
+pub mod mgmt;
 pub mod presets;
 pub mod server;
 pub mod translate;

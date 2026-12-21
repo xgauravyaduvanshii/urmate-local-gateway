@@ -1,6 +1,14 @@
 <script>
   import { untrack } from 'svelte';
   import { api } from '../lib/api.js';
+  import { t, locale, LOCALES, fmtNum, fmtMoney, fmtDate } from '../lib/i18n.js';
+  let theme = $state(document.documentElement.dataset.theme === 'classic' ? 'classic' : 'glass');
+  function setTheme(v) {
+    theme = v;
+    document.documentElement.dataset.theme = v;
+    try { localStorage.setItem('ulg-theme', v); } catch { /* noop */ }
+    toast(v === 'classic' ? 'Classic theme on' : 'Glass theme on');
+  }
   let { data, toast, refresh } = $props();
   // Initial values only — the form is edited locally, then saved explicitly.
   let form = $state(untrack(() => {
@@ -60,6 +68,22 @@
         {#if data.settings?.configPath}<tr><td class="muted">Config</td><td><code class="small" style="word-break:break-all">{data.settings.configPath}</code></td></tr>{/if}
         <tr><td class="muted">Mode</td><td>{data.demo ? 'Demo data (API unreachable)' : 'Live'}</td></tr>
       </tbody></table>
+    </div>
+    <div class="card">
+      <h3>Appearance & language</h3>
+      <p class="sub">Stored in this browser only.</p>
+      <div class="grid g2" style="margin-top:16px">
+        <div class="field"><label for="set-lang">{$t('language')}</label>
+          <select id="set-lang" bind:value={$locale}>
+            {#each LOCALES as [code, label]}<option value={code}>{label}</option>{/each}
+          </select></div>
+        <div class="field"><label for="set-theme">Theme</label>
+          <select id="set-theme" value={theme} onchange={(e) => setTheme(e.target.value)}>
+            <option value="glass">Glass (gradient)</option>
+            <option value="classic">Classic (flat)</option>
+          </select></div>
+      </div>
+      <p class="muted small">Locale preview: {fmtNum(1234567)} · {fmtMoney(24.61)} · {fmtDate(Date.now())}</p>
     </div>
     <div class="card">
       <h3>Privacy</h3>

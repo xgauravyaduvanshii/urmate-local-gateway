@@ -7,6 +7,7 @@ use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{header, HeaderMap, Method, StatusCode, Uri};
 use axum::response::Response;
+use axum::middleware::{self, Next};
 use axum::routing::{any, delete, get, post};
 use axum::Router;
 use serde_json::{json, Value};
@@ -25,7 +26,14 @@ use crate::translate::{
     build_client_error, build_client_response, parse_client_request, parse_upstream_response,
     ClientFormat, ClientStreamWriter, Delta, Usage,
 };
-use crate::upstream::{call_upstream, discover_models, stream_upstream};
+use crate::features::{
+    cost_for, error_code, error_type, find_combo, is_retryable, plugin_upstream_headers,
+    smooth_wrr_pick, structured_emulation_note, validate_base_url, validate_structured,
+};
+use crate::translate::{CanonicalRequest, Message, Part};
+use crate::upstream::{
+    call_upstream_opts, discover_models, relay_json, stream_upstream_opts, AttemptOpts,
+};
 use crate::usage::UsageStore;
 use crate::util::{
     estimate_tokens, is_masked_key, key_id, mask_key, now_iso, random_hex, timing_safe_eq,
@@ -36,8 +44,23 @@ const MAX_BODY: usize = 25 * 1024 * 1024;
 
 pub struct Inner {
     pub cfg: Config,
-    cfg_mtime: Option<SystemTime>,
+    pub(crate) cfg_mtime: Option<SystemTime>,
     pub usage: UsageStore,
+}
+
+/// Key-pool rotation + cooldown state (per provider).
+#[derive(Default)]
+pub struct KeyPool {
+    pub counters: HashMap<String, usize>,
+    pub cooldowns: HashMap<(String, String), Instant>,
+}
+
+#[derive(Clone)]
+pub struct OAuthPending {
+    pub provider_id: String,
+    pub code_verifier: String,
+    pub redirect_uri: String,
+    pub created: Instant,
 }
 
 pub struct AppState {
@@ -45,6 +68,10 @@ pub struct AppState {
     pub client: reqwest::Client,
     pub home: PathBuf,
     pub started: Instant,
+    pub key_pool: Mutex<KeyPool>,
+    pub wrr: Mutex<HashMap<String, Vec<i64>>>,
+    pub oauth_pending: Mutex<HashMap<String, OAuthPending>>,
+    pub sessions: Mutex<Vec<Value>>,
 }
 
 impl AppState {
@@ -61,14 +88,26 @@ impl AppState {
             ),
             json!({}),
         );
+        let sessions = std::fs::read_to_string(home.join("sessions.jsonl"))
+            .map(|raw| {
+                raw.lines()
+                    .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let connect_timeout = Duration::from_millis(cfg.settings.connect_timeout_ms.max(1));
         Arc::new(AppState {
             inner: Mutex::new(Inner { cfg, cfg_mtime, usage }),
             client: reqwest::Client::builder()
-                .connect_timeout(Duration::from_secs(15))
+                .connect_timeout(connect_timeout)
                 .build()
                 .unwrap_or_else(|_| reqwest::Client::new()),
             home,
             started: Instant::now(),
+            key_pool: Mutex::new(KeyPool::default()),
+            wrr: Mutex::new(HashMap::new()),
+            oauth_pending: Mutex::new(HashMap::new()),
+            sessions: Mutex::new(sessions),
         })
     }
 
@@ -91,7 +130,7 @@ impl AppState {
         }
     }
 
-    fn persist(&self, inner: &mut Inner) {
+    pub(crate) fn persist(&self, inner: &mut Inner) {
         if let Ok(cfg) = save_config_to(&self.home, &inner.cfg) {
             inner.cfg = cfg;
             inner.cfg_mtime = std::fs::metadata(config_path_in(&self.home))
@@ -100,7 +139,7 @@ impl AppState {
         }
     }
 
-    fn with_inner<R>(&self, f: impl FnOnce(&mut Inner) -> R) -> R {
+    pub(crate) fn with_inner<R>(&self, f: impl FnOnce(&mut Inner) -> R) -> R {
         let mut inner = self.inner.lock().expect("state lock");
         self.reload_if_changed(&mut inner);
         f(&mut inner)
@@ -111,15 +150,18 @@ impl AppState {
 pub struct HttpError {
     pub status: u16,
     pub message: String,
+    pub code: String,
 }
 
 impl HttpError {
-    fn new(status: u16, message: impl Into<String>) -> Self {
-        HttpError { status, message: message.into() }
+    pub(crate) fn new(status: u16, message: impl Into<String>) -> Self {
+        let message = message.into();
+        let code = error_code(status, &message).to_string();
+        HttpError { status, message, code }
     }
 }
 
-fn json_response(status: u16, value: Value) -> Response {
+pub(crate) fn json_response(status: u16, value: Value) -> Response {
     let body = value.to_string();
     Response::builder()
         .status(StatusCode::from_u16(status).unwrap_or(StatusCode::OK))
@@ -129,11 +171,35 @@ fn json_response(status: u16, value: Value) -> Response {
         .expect("response")
 }
 
-fn error_response(status: u16, message: &str) -> Response {
-    json_response(status, json!({"error": {"message": message, "type": "api_error", "code": status}}))
+pub(crate) fn json_response_headers(
+    status: u16,
+    value: Value,
+    extra: &[(&str, String)],
+) -> Response {
+    let mut builder = Response::builder()
+        .status(StatusCode::from_u16(status).unwrap_or(StatusCode::OK))
+        .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*");
+    for (k, v) in extra {
+        let safe: String = v
+            .chars()
+            .filter(|c| c.is_ascii() && !c.is_control())
+            .take(200)
+            .collect();
+        builder = builder.header(*k, safe);
+    }
+    builder.body(Body::from(value.to_string())).expect("response")
 }
 
-fn parse_body(bytes: &Bytes) -> Result<Value, HttpError> {
+pub(crate) fn error_response(status: u16, message: &str) -> Response {
+    json_response(
+        status,
+        json!({"error": {"message": message, "type": error_type(status), "code": status,
+                          "errorCode": error_code(status, message)}}),
+    )
+}
+
+pub(crate) fn parse_body(bytes: &Bytes) -> Result<Value, HttpError> {
     if bytes.is_empty() {
         return Ok(json!({}));
     }
@@ -161,11 +227,91 @@ pub fn aggregate_models(cfg: &Config, enabled_only: bool) -> Vec<Value> {
             }));
         }
     }
+    for c in &cfg.combos {
+        if enabled_only && !c.enabled {
+            continue;
+        }
+        out.push(json!({
+            "id": format!("combo/{}", c.id),
+            "model": c.id,
+            "providerId": "combo",
+            "provider": "combo",
+            "providerName": c.name,
+            "adapter": "combo",
+            "enabled": c.enabled,
+            "object": "model",
+            "owned_by": "combo",
+            "combo": true,
+            "strategy": c.strategy,
+            "targets": c.targets.iter().map(|t| json!({"model": t.model, "weight": t.weight})).collect::<Vec<_>>(),
+        }));
+    }
     out
+}
+
+/// Resolve to an ordered attempt list: aliases expand first, combos give
+/// failover/weighted targets, anything else is a single route.
+/// Each item is (provider, model, displayModel).
+pub fn resolve_routes(
+    cfg: &Config,
+    requested: &str,
+    wrr: Option<&mut HashMap<String, Vec<i64>>>,
+) -> Result<(Vec<(Provider, String, String)>, Option<String>), HttpError> {
+    let mut want = requested.trim().to_string();
+    if want.is_empty() {
+        want = cfg.default_model.trim().to_string();
+    }
+    // Alias expansion (one hop is enough; loop guards cycles).
+    for _ in 0..4 {
+        match cfg.aliases.get(&want) {
+            Some(target) if target != &want => want = target.clone(),
+            _ => break,
+        }
+    }
+    if let Some(combo) = find_combo(cfg, &want) {
+        let combo = combo.clone();
+        let mut order: Vec<usize> = (0..combo.targets.len()).collect();
+        if combo.strategy == "weighted" && combo.targets.len() > 1 {
+            if let Some(state) = wrr {
+                let weights: Vec<u32> = combo.targets.iter().map(|t| t.weight.max(1)).collect();
+                let current = state
+                    .entry(combo.id.clone())
+                    .or_insert_with(|| vec![0; weights.len()]);
+                if current.len() != weights.len() {
+                    *current = vec![0; weights.len()];
+                }
+                let start = smooth_wrr_pick(&weights, current);
+                order.rotate_left(start);
+            }
+        }
+        let mut attempts = Vec::new();
+        let mut last_err: Option<HttpError> = None;
+        for idx in order {
+            match resolve_single(cfg, &combo.targets[idx].model) {
+                Ok(route) => attempts.push(route),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        if attempts.is_empty() {
+            return Err(last_err.unwrap_or_else(|| {
+                HttpError::new(503, format!("Combo \"{}\" has no resolvable targets", combo.id))
+            }));
+        }
+        return Ok((attempts, Some(combo.id)));
+    }
+    Ok((vec![resolve_single(cfg, &want)?], None))
 }
 
 /// Resolve "provider/model" (or a bare model) to (provider, model, displayModel).
 pub fn resolve_route(
+    cfg: &Config,
+    requested: &str,
+) -> Result<(Provider, String, String), HttpError> {
+    let (mut attempts, _) = resolve_routes(cfg, requested, None)?;
+    Ok(attempts.remove(0))
+}
+
+fn resolve_single(
     cfg: &Config,
     requested: &str,
 ) -> Result<(Provider, String, String), HttpError> {
@@ -265,6 +411,7 @@ fn check_auth(cfg: &Config, headers: &HeaderMap) -> bool {
     } else {
         headers
             .get("x-api-key")
+            .or_else(|| headers.get("x-goog-api-key"))
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .trim()
@@ -273,7 +420,45 @@ fn check_auth(cfg: &Config, headers: &HeaderMap) -> bool {
     !presented.is_empty() && cfg.api_keys.iter().any(|k| timing_safe_eq(k, &presented))
 }
 
-fn status_payload(state: &AppState, inner: &Inner) -> Value {
+/// Admin auth for /api/* management. Open when no admin keys are set
+/// (local dashboard); otherwise a gateway key is NOT enough — the split
+/// is deliberate. Accepts Bearer or x-admin-key.
+pub(crate) fn check_admin(cfg: &Config, headers: &HeaderMap) -> bool {
+    if cfg.admin_keys.is_empty() {
+        return true;
+    }
+    let bearer = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")))
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let presented = if !bearer.is_empty() {
+        bearer
+    } else {
+        headers
+            .get("x-admin-key")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    };
+    !presented.is_empty()
+        && cfg
+            .admin_keys
+            .iter()
+            .any(|k| timing_safe_eq(&crate::config::expand_env_refs(k), &presented))
+}
+
+pub(crate) fn auth_error() -> HttpError {
+    HttpError::new(
+        401,
+        "Invalid or missing gateway API key. Send it as Authorization: Bearer <key> or x-api-key.",
+    )
+}
+
+pub(crate) fn status_payload(state: &AppState, inner: &Inner) -> Value {
     json!({
         "ok": true,
         "name": "Urmate Local Gateway",
@@ -288,13 +473,16 @@ fn status_payload(state: &AppState, inner: &Inner) -> Value {
         "models": aggregate_models(&inner.cfg, true).len(),
         "defaultModel": inner.cfg.default_model,
         "authEnabled": !inner.cfg.api_keys.is_empty(),
+        "adminAuthEnabled": !inner.cfg.admin_keys.is_empty(),
+        "combos": inner.cfg.combos.len(),
+        "ready": inner.cfg.providers.iter().any(|p| p.enabled),
         "time": now_iso(),
     })
 }
 
 fn settings_payload(state: &AppState, inner: &Inner) -> Value {
-    let host = std::env::var("HOST").unwrap_or_else(|_| inner.cfg.settings.host.clone());
-    let port: u16 = std::env::var("PORT")
+    let host = std::env::var("ULG_HOST").or_else(|_| std::env::var("HOST")).unwrap_or_else(|_| inner.cfg.settings.host.clone());
+    let port: u16 = std::env::var("ULG_PORT").or_else(|_| std::env::var("PORT"))
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(inner.cfg.settings.port);
@@ -347,7 +535,7 @@ fn default_bridge_model(cfg: &Config, requested: Option<&str>) -> String {
 
 // ---------- completion handling ----------
 
-struct RecordCtx {
+pub(crate) struct RecordCtx {
     format: ClientFormat,
     provider_id: String,
     model: String,
@@ -355,10 +543,33 @@ struct RecordCtx {
     started: Instant,
     prompt_estimate: i64,
     stream: bool,
+    pricing: Vec<crate::config::Price>,
+    combo: Option<String>,
+    capture_sessions: bool,
+    prompt_preview: String,
 }
 
 impl RecordCtx {
-    fn record(&self, state: &AppState, status: u16, usage: Option<&Usage>, text: &str, error: Option<&str>) {
+    fn record(
+        &self,
+        state: &AppState,
+        status: u16,
+        usage: Option<&Usage>,
+        text: &str,
+        error: Option<&str>,
+    ) {
+        self.record_extra(state, status, usage, text, error, None);
+    }
+
+    fn record_extra(
+        &self,
+        state: &AppState,
+        status: u16,
+        usage: Option<&Usage>,
+        text: &str,
+        error: Option<&str>,
+        structured_valid: Option<bool>,
+    ) {
         let prompt = usage.map(|u| u.prompt_tokens).filter(|v| *v > 0).unwrap_or(self.prompt_estimate);
         let completion = usage
             .map(|u| u.completion_tokens)
@@ -368,6 +579,14 @@ impl RecordCtx {
             .map(|u| u.total_tokens)
             .filter(|v| *v > 0)
             .unwrap_or(prompt + completion);
+        let cost = cost_for(
+            &self.pricing,
+            &self.provider_id,
+            &self.model,
+            &self.display_model,
+            prompt,
+            completion,
+        );
         let mut entry = json!({
             "clientFormat": self.format.as_str(),
             "provider": self.provider_id,
@@ -381,10 +600,120 @@ impl RecordCtx {
             "estimated": usage.is_none(),
             "stream": self.stream,
         });
+        if let Some(c) = cost {
+            entry["costUsd"] = json!(c);
+        }
+        if let Some(combo) = &self.combo {
+            entry["combo"] = json!(combo);
+        }
+        if let Some(valid) = structured_valid {
+            entry["structuredValid"] = json!(valid);
+        }
         if let Some(e) = error {
             entry["error"] = json!(e);
+            entry["errorCode"] = json!(error_code(status, e));
         }
         state.with_inner(|inner| inner.usage.record(entry));
+        if self.capture_sessions {
+            let session = json!({
+                "id": crate::util::uid("sess"),
+                "ts": now_iso(),
+                "clientFormat": self.format.as_str(),
+                "provider": self.provider_id,
+                "model": self.display_model,
+                "status": status,
+                "stream": self.stream,
+                "promptPreview": self.prompt_preview.chars().take(200).collect::<String>(),
+                "responsePreview": text.chars().take(200).collect::<String>(),
+            });
+            if let Ok(mut sessions) = state.sessions.lock() {
+                sessions.push(session.clone());
+                if sessions.len() > 500 {
+                    let excess = sessions.len() - 500;
+                    sessions.drain(..excess);
+                }
+            }
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(state.home.join("sessions.jsonl"))
+            {
+                let _ = writeln!(f, "{session}");
+            }
+        }
+    }
+}
+
+/// Ordered usable keys for a provider: rotation offset advances per
+/// request, cooled-down keys (429/401) go last.
+pub(crate) fn ordered_keys(state: &AppState, provider: &Provider) -> Vec<Option<String>> {
+    let keys = provider.resolved_keys();
+    if keys.is_empty() {
+        return vec![None];
+    }
+    let mut pool = state.key_pool.lock().expect("key pool lock");
+    let counter = pool.counters.entry(provider.id.clone()).or_insert(0);
+    let start = *counter % keys.len();
+    *counter = counter.wrapping_add(1);
+    let now = Instant::now();
+    let mut fresh: Vec<Option<String>> = Vec::new();
+    let mut cooled: Vec<Option<String>> = Vec::new();
+    for i in 0..keys.len() {
+        let key = &keys[(start + i) % keys.len()];
+        let cooling = pool
+            .cooldowns
+            .get(&(provider.id.clone(), key_id(key)))
+            .map(|until| *until > now)
+            .unwrap_or(false);
+        if cooling {
+            cooled.push(Some(key.clone()));
+        } else {
+            fresh.push(Some(key.clone()));
+        }
+    }
+    if fresh.is_empty() {
+        cooled
+    } else {
+        fresh
+    }
+}
+
+pub(crate) fn mark_key_cooldown(state: &AppState, provider_id: &str, key: &Option<String>, status: u16) {
+    let Some(key) = key else { return };
+    let cooldown = match status {
+        429 => Duration::from_secs(60),
+        401 | 403 => Duration::from_secs(300),
+        _ => return,
+    };
+    if let Ok(mut pool) = state.key_pool.lock() {
+        pool.cooldowns.insert(
+            (provider_id.to_string(), key_id(key)),
+            Instant::now() + cooldown,
+        );
+    }
+}
+
+fn attempt_opts(
+    cfg: &Config,
+    provider: &Provider,
+    key: &Option<String>,
+    stream: bool,
+    plugin_headers: &[(String, String)],
+) -> AttemptOpts {
+    let timeout_ms = provider.timeout_ms.unwrap_or(if stream {
+        cfg.settings.stream_timeout_ms
+    } else {
+        cfg.settings.request_timeout_ms
+    });
+    AttemptOpts {
+        api_key: key.clone(),
+        timeout: if timeout_ms > 0 {
+            Some(Duration::from_millis(timeout_ms))
+        } else {
+            None
+        },
+        extra_headers: plugin_headers.to_vec(),
     }
 }
 
@@ -394,182 +723,350 @@ async fn handle_completion(
     headers: HeaderMap,
     bytes: Bytes,
 ) -> Response {
+    handle_completion_ex(state, format, headers, bytes, None, None).await
+}
+
+async fn handle_completion_ex(
+    state: Arc<AppState>,
+    format: ClientFormat,
+    headers: HeaderMap,
+    bytes: Bytes,
+    model_override: Option<String>,
+    stream_override: Option<bool>,
+) -> Response {
     let started = Instant::now();
     let body = match parse_body(&bytes) {
         Ok(b) => b,
         Err(e) => return json_response(e.status, build_client_error(format, e.status, &e.message)),
     };
-    let canonical = parse_client_request(format, &body);
+    let mut canonical = parse_client_request(format, &body);
+    if let Some(model) = model_override {
+        canonical.model = model;
+    }
+    if let Some(stream) = stream_override {
+        canonical.stream = stream;
+    }
+    let prompt_preview = canonical
+        .messages
+        .iter()
+        .flat_map(|m| m.content.iter())
+        .filter_map(|p| if let Part::Text(t) = p { Some(t.clone()) } else { None })
+        .collect::<Vec<_>>()
+        .join(" ");
     let prompt_estimate = estimate_tokens(&format!(
         "{}{}",
-        serde_json::to_string(&body.get("messages").cloned().unwrap_or(json!([])))
-            .unwrap_or_default(),
+        serde_json::to_string(&body).unwrap_or_default(),
         canonical.system
     ));
-    let (provider, model, display_model) = {
-        let result = state.with_inner(|inner| {
-            if !check_auth(&inner.cfg, &headers) {
-                return Err(HttpError::new(
-                    401,
-                    "Invalid or missing gateway API key. Send it as Authorization: Bearer <key> or x-api-key.",
-                ));
-            }
-            resolve_route(&inner.cfg, &canonical.model)
-        });
-        match result {
-            Ok(r) => r,
-            Err(e) => {
-                state.with_inner(|inner| {
-                    inner.usage.record(json!({
-                        "clientFormat": format.as_str(),
-                        "provider": Value::Null,
-                        "model": canonical.model,
-                        "status": e.status,
-                        "latencyMs": started.elapsed().as_millis() as i64,
-                        "promptTokens": prompt_estimate,
-                        "completionTokens": 0,
-                        "totalTokens": prompt_estimate,
-                        "error": e.message,
-                        "stream": canonical.stream,
-                    }))
-                });
-                return json_response(e.status, build_client_error(format, e.status, &e.message));
-            }
+
+    // Snapshot config-derived state under one lock.
+    let snapshot = state.with_inner(|inner| {
+        if !check_auth(&inner.cfg, &headers) {
+            return Err(auth_error());
         }
-    };
-    let ctx = RecordCtx {
-        format,
-        provider_id: provider.id.clone(),
-        model: model.clone(),
-        display_model: display_model.clone(),
-        started,
-        prompt_estimate,
-        stream: canonical.stream,
-    };
-
-    if !canonical.stream {
-        return match call_upstream(&state.client, &provider, &canonical, &model).await {
-            Ok(data) => {
-                let mut parsed = parse_upstream_response(&provider.adapter, &data, &model);
-                if parsed.usage.is_none() {
-                    let completion =
-                        estimate_tokens(&format!("{}{:?}", parsed.text, parsed.tool_calls.len()));
-                    parsed.usage = Some(Usage {
-                        prompt_tokens: prompt_estimate,
-                        completion_tokens: completion,
-                        total_tokens: prompt_estimate + completion,
-                    });
-                }
-                ctx.record(&state, 200, parsed.usage.as_ref(), &parsed.text, None);
-                json_response(200, build_client_response(format, &parsed, &display_model))
-            }
-            Err(e) => {
-                ctx.record(&state, e.status, None, "", Some(&e.message));
-                json_response(e.status, build_client_error(format, e.status, &e.message))
-            }
-        };
-    }
-
-    // Streaming: peek the first delta so upstream errors still return JSON.
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    tokio::spawn(stream_upstream(
-        state.client.clone(),
-        provider.clone(),
-        canonical.clone(),
-        model.clone(),
-        tx,
-    ));
-    let first = rx.recv().await;
-    let first_delta = match first {
-        Some(Err(e)) => {
-            ctx.record(&state, e.status, None, "", Some(&e.message));
+        let mut wrr = state.wrr.lock().expect("wrr lock");
+        let (attempts, combo) = resolve_routes(&inner.cfg, &canonical.model, Some(&mut wrr))?;
+        Ok((
+            attempts,
+            combo,
+            inner.cfg.clone(),
+            plugin_upstream_headers(&inner.cfg, &state.home),
+        ))
+    });
+    let (attempts, combo, cfg, plugin_headers) = match snapshot {
+        Ok(v) => v,
+        Err(e) => {
+            state.with_inner(|inner| {
+                inner.usage.record(json!({
+                    "clientFormat": format.as_str(),
+                    "provider": Value::Null,
+                    "model": canonical.model,
+                    "status": e.status,
+                    "latencyMs": started.elapsed().as_millis() as i64,
+                    "promptTokens": prompt_estimate,
+                    "completionTokens": 0,
+                    "totalTokens": prompt_estimate,
+                    "error": e.message,
+                    "errorCode": e.code,
+                    "stream": canonical.stream,
+                }))
+            });
             return json_response(e.status, build_client_error(format, e.status, &e.message));
         }
-        Some(Ok(d)) => Some(d),
-        None => None,
     };
 
-    let (frame_tx, frame_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-    let state2 = state.clone();
-    tokio::spawn(async move {
-        let mut writer = ClientStreamWriter::new(format, &display_model);
-        for frame in writer.start() {
-            if frame_tx.send(frame).is_err() {
-                return;
-            }
+    // Structured-output emulation: optional JSON-only system instruction.
+    let emulation = cfg
+        .advanced
+        .get("structuredOutputEmulation")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if emulation {
+        if let Some(rf) = &canonical.response_format {
+            let note = structured_emulation_note(rf);
+            canonical.system = [canonical.system.clone(), note]
+                .into_iter()
+                .filter(|x| !x.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n\n");
         }
-        let mut finish_reason: Option<String> = None;
-        let mut usage: Option<Usage> = None;
-        let mut stream_error: Option<String> = None;
-        let mut pending = first_delta;
-        loop {
-            let delta = match pending.take() {
-                Some(d) => Some(d),
-                None => match rx.recv().await {
-                    Some(Ok(d)) => Some(d),
-                    Some(Err(e)) => {
-                        stream_error = Some(e.message);
-                        None
-                    }
-                    None => None,
-                },
+    }
+
+    let attempts: Vec<(Provider, String, String, Vec<Option<String>>)> = attempts
+        .into_iter()
+        .map(|(p, m, d)| {
+            let keys = ordered_keys(&state, &p);
+            (p, m, d, keys)
+        })
+        .collect();
+    let total_attempts: usize = attempts.iter().map(|a| a.3.len()).sum();
+    let mut attempt_no = 0usize;
+    let mut last_error: Option<(u16, String, RecordCtx)> = None;
+
+    for (provider, model, display_model, keys) in &attempts {
+        for key in keys {
+            attempt_no += 1;
+            let is_last = attempt_no >= total_attempts;
+            let ctx = RecordCtx {
+                format,
+                provider_id: provider.id.clone(),
+                model: model.clone(),
+                display_model: display_model.clone(),
+                started,
+                prompt_estimate,
+                stream: canonical.stream,
+                pricing: cfg.pricing.clone(),
+                combo: combo.clone(),
+                capture_sessions: cfg.capture_sessions,
+                prompt_preview: prompt_preview.clone(),
             };
-            let Some(delta) = delta else { break };
-            match delta {
-                Delta::Usage(u) => {
-                    usage = Some(merge_usage(usage, u));
-                }
-                Delta::Finish { finish_reason: fr, usage: u } => {
-                    finish_reason = Some(fr);
-                    if let Some(u) = u {
-                        usage = Some(merge_usage(usage, u));
+            let opts = attempt_opts(&cfg, provider, key, canonical.stream, &plugin_headers);
+
+            if !canonical.stream {
+                match call_upstream_opts(&state.client, provider, &canonical, model, &opts).await {
+                    Ok(data) => {
+                        let mut parsed =
+                            parse_upstream_response(&provider.adapter, &data, model);
+                        if parsed.usage.is_none() {
+                            let completion = estimate_tokens(&format!(
+                                "{}{:?}",
+                                parsed.text,
+                                parsed.tool_calls.len()
+                            ));
+                            parsed.usage = Some(Usage {
+                                prompt_tokens: prompt_estimate,
+                                completion_tokens: completion,
+                                total_tokens: prompt_estimate + completion,
+                            });
+                        }
+                        let structured = validate_structured(
+                            &parsed.text,
+                            canonical.response_format.as_ref(),
+                        );
+                        let (structured_valid, structured_header) = match &structured {
+                            Ok(true) => (Some(true), "valid".to_string()),
+                            Ok(false) => (None, "n/a".to_string()),
+                            Err(reason) => (Some(false), format!("invalid: {reason}")),
+                        };
+                        ctx.record_extra(
+                            &state,
+                            200,
+                            parsed.usage.as_ref(),
+                            &parsed.text,
+                            None,
+                            structured_valid,
+                        );
+                        return json_response_headers(
+                            200,
+                            build_client_response(format, &parsed, display_model),
+                            &[
+                                ("x-ulg-provider", provider.id.clone()),
+                                ("x-ulg-model", display_model.clone()),
+                                ("x-ulg-structured-output", structured_header),
+                            ],
+                        );
+                    }
+                    Err(e) => {
+                        mark_key_cooldown(&state, &provider.id, key, e.status);
+                        if !is_last && is_retryable(e.status) {
+                            state.with_inner(|inner| {
+                                inner.usage.log(
+                                    "warn",
+                                    &format!(
+                                        "Failover: {}/{} -> {} ({}), trying next target/key",
+                                        provider.id, model, e.status, e.message
+                                    ),
+                                    json!({"provider": provider.id, "status": e.status}),
+                                )
+                            });
+                            last_error = Some((e.status, e.message, ctx));
+                            continue;
+                        }
+                        ctx.record(&state, e.status, None, "", Some(&e.message));
+                        return json_response(
+                            e.status,
+                            build_client_error(format, e.status, &e.message),
+                        );
                     }
                 }
-                Delta::Error(m) => {
-                    stream_error = Some(m);
-                    break;
+            }
+
+            // Streaming: peek the first delta so upstream errors (and
+            // failover) still return JSON instead of a broken stream.
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            tokio::spawn(stream_upstream_opts(
+                state.client.clone(),
+                provider.clone(),
+                canonical.clone(),
+                model.clone(),
+                opts,
+                tx,
+            ));
+            let first_delta = match rx.recv().await {
+                Some(Err(e)) => {
+                    mark_key_cooldown(&state, &provider.id, key, e.status);
+                    if !is_last && is_retryable(e.status) {
+                        state.with_inner(|inner| {
+                            inner.usage.log(
+                                "warn",
+                                &format!(
+                                    "Failover (stream): {}/{} -> {} ({}), trying next target/key",
+                                    provider.id, model, e.status, e.message
+                                ),
+                                json!({"provider": provider.id, "status": e.status}),
+                            )
+                        });
+                        last_error = Some((e.status, e.message, ctx));
+                        continue;
+                    }
+                    ctx.record(&state, e.status, None, "", Some(&e.message));
+                    return json_response(
+                        e.status,
+                        build_client_error(format, e.status, &e.message),
+                    );
                 }
-                other => {
-                    for frame in writer.delta(&other) {
-                        if frame_tx.send(frame).is_err() {
-                            return;
+                Some(Ok(d)) => Some(d),
+                None => None,
+            };
+
+            let (frame_tx, frame_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+            let state2 = state.clone();
+            let stream_display_model = display_model.clone();
+            let response_format = canonical.response_format.clone();
+            tokio::spawn(async move {
+                let mut writer = ClientStreamWriter::new(format, &stream_display_model);
+                for frame in writer.start() {
+                    if frame_tx.send(frame).is_err() {
+                        return;
+                    }
+                }
+                let mut finish_reason: Option<String> = None;
+                let mut usage: Option<Usage> = None;
+                let mut stream_error: Option<String> = None;
+                let mut pending = first_delta;
+                loop {
+                    let delta = match pending.take() {
+                        Some(d) => Some(d),
+                        None => match rx.recv().await {
+                            Some(Ok(d)) => Some(d),
+                            Some(Err(e)) => {
+                                stream_error = Some(e.message);
+                                None
+                            }
+                            None => None,
+                        },
+                    };
+                    let Some(delta) = delta else { break };
+                    match delta {
+                        Delta::Usage(u) => {
+                            usage = Some(merge_usage(usage, u));
+                        }
+                        Delta::Finish { finish_reason: fr, usage: u } => {
+                            finish_reason = Some(fr);
+                            if let Some(u) = u {
+                                usage = Some(merge_usage(usage, u));
+                            }
+                        }
+                        Delta::Error(m) => {
+                            stream_error = Some(m);
+                            break;
+                        }
+                        other => {
+                            for frame in writer.delta(&other) {
+                                if frame_tx.send(frame).is_err() {
+                                    return;
+                                }
+                            }
                         }
                     }
                 }
-            }
-        }
-        if let Some(err) = &stream_error {
-            for frame in writer.error(err) {
-                let _ = frame_tx.send(frame);
-            }
-            ctx.record(&state2, 502, usage.as_ref(), &writer.text.clone(), Some(err));
-        } else {
-            if let Some(u) = &mut usage {
-                if u.total_tokens == 0 {
-                    u.total_tokens = u.prompt_tokens + u.completion_tokens;
+                if let Some(err) = &stream_error {
+                    for frame in writer.error(err) {
+                        let _ = frame_tx.send(frame);
+                    }
+                    ctx.record(&state2, 502, usage.as_ref(), &writer.text.clone(), Some(err));
+                } else {
+                    if let Some(u) = &mut usage {
+                        if u.total_tokens == 0 {
+                            u.total_tokens = u.prompt_tokens + u.completion_tokens;
+                        }
+                    }
+                    let structured_valid =
+                        match validate_structured(&writer.text, response_format.as_ref()) {
+                            Ok(true) => Some(true),
+                            Ok(false) => None,
+                            Err(_) => Some(false),
+                        };
+                    for frame in writer.finish(finish_reason.as_deref(), usage.as_ref()) {
+                        let _ = frame_tx.send(frame);
+                    }
+                    ctx.record_extra(
+                        &state2,
+                        200,
+                        usage.as_ref(),
+                        &writer.text.clone(),
+                        None,
+                        structured_valid,
+                    );
                 }
-            }
-            for frame in writer.finish(finish_reason.as_deref(), usage.as_ref()) {
-                let _ = frame_tx.send(frame);
-            }
-            ctx.record(&state2, 200, usage.as_ref(), &writer.text.clone(), None);
-        }
-    });
+            });
 
-    let stream = futures_util::stream::unfold(frame_rx, |mut rx| async move {
-        rx.recv()
-            .await
-            .map(|frame| (Ok::<Bytes, std::io::Error>(Bytes::from(frame)), rx))
-    });
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
-        .header(header::CACHE_CONTROL, "no-cache, no-transform")
-        .header(header::CONNECTION, "keep-alive")
-        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-        .header("x-accel-buffering", "no")
-        .body(Body::from_stream(stream))
-        .expect("stream response")
+            let stream = futures_util::stream::unfold(frame_rx, |mut rx| async move {
+                rx.recv()
+                    .await
+                    .map(|frame| (Ok::<Bytes, std::io::Error>(Bytes::from(frame)), rx))
+            });
+            let content_type = match format {
+                ClientFormat::OllamaChat | ClientFormat::OllamaGenerate => {
+                    "application/x-ndjson; charset=utf-8"
+                }
+                _ => "text/event-stream; charset=utf-8",
+            };
+            return Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, content_type)
+                .header(header::CACHE_CONTROL, "no-cache, no-transform")
+                .header(header::CONNECTION, "keep-alive")
+                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                .header("x-accel-buffering", "no")
+                .header("x-ulg-provider", &provider.id)
+                .header("x-ulg-model", display_model)
+                .body(Body::from_stream(stream))
+                .expect("stream response");
+        }
+    }
+
+    // All attempts exhausted with retryable errors.
+    match last_error {
+        Some((status, message, ctx)) => {
+            ctx.record(&state, status, None, "", Some(&message));
+            json_response(status, build_client_error(format, status, &message))
+        }
+        None => json_response(
+            503,
+            build_client_error(format, 503, "No provider attempt was made"),
+        ),
+    }
 }
 
 fn merge_usage(current: Option<Usage>, next: Usage) -> Usage {
@@ -631,6 +1128,26 @@ fn provider_from_body(body: &Value, existing: Option<&Provider>) -> Result<Value
         if merged.get("clearApiKey").and_then(|v| v.as_bool()).unwrap_or(false) {
             merged.insert("apiKey".into(), json!(""));
         }
+        // Masked/empty key pool from the dashboard means "keep existing".
+        let sent_pool: Vec<String> = merged
+            .get("apiKeys")
+            .and_then(|v| v.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|k| k.as_str().map(|s| s.to_string()))
+                    .filter(|k| !k.is_empty() && !is_masked_key(k))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if sent_pool.is_empty()
+            && !existing.api_keys.is_empty()
+            && !merged.get("clearApiKeys").and_then(|v| v.as_bool()).unwrap_or(false)
+        {
+            merged.insert("apiKeys".into(), json!(existing.api_keys));
+        }
+        merged.remove("clearApiKeys");
+        merged.remove("apiKeyCount");
         merged.remove("clearApiKey");
         merged.remove("apiKeyMasked");
         merged.remove("hasApiKey");
@@ -727,8 +1244,35 @@ async fn api_status(State(state): State<Arc<AppState>>) -> Response {
     healthz(State(state)).await
 }
 
-async fn api_usage(State(state): State<Arc<AppState>>) -> Response {
-    state.with_inner(|inner| json_response(200, inner.usage.summary()))
+async fn api_usage(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    state.with_inner(|inner| {
+        let mut summary = inner.usage.summary();
+        let filtered: Vec<Value> = inner
+            .usage
+            .entries
+            .iter()
+            .rev()
+            .filter(|e| {
+                q.get("provider").map(|v| e.get("provider").and_then(|x| x.as_str()) == Some(v)).unwrap_or(true)
+                    && q.get("model").map(|v| {
+                        e.get("displayModel").and_then(|x| x.as_str()) == Some(v)
+                            || e.get("model").and_then(|x| x.as_str()) == Some(v)
+                    }).unwrap_or(true)
+                    && q.get("status").and_then(|v| v.parse::<i64>().ok())
+                        .map(|v| e.get("status").and_then(|x| x.as_i64()) == Some(v)).unwrap_or(true)
+                    && q.get("from").map(|v| e.get("ts").and_then(|x| x.as_str()).unwrap_or("") >= v.as_str()).unwrap_or(true)
+                    && q.get("to").map(|v| e.get("ts").and_then(|x| x.as_str()).unwrap_or("") <= v.as_str()).unwrap_or(true)
+            })
+            .take(q.get("limit").and_then(|v| v.parse().ok()).unwrap_or(500usize).min(500))
+            .cloned()
+            .collect();
+        summary["filtered"] = json!(filtered);
+        summary["filteredCount"] = json!(summary["filtered"].as_array().map(|a| a.len()).unwrap_or(0));
+        json_response(200, summary)
+    })
 }
 
 async fn api_logs(
@@ -741,8 +1285,25 @@ async fn api_logs(
         .unwrap_or(200)
         .min(500);
     state.with_inner(|inner| {
-        let logs: Vec<Value> = inner.usage.logs.iter().rev().take(limit).cloned().collect();
-        json_response(200, json!({"logs": logs}))
+        let logs: Vec<Value> = inner
+            .usage
+            .logs
+            .iter()
+            .rev()
+            .filter(|e| {
+                q.get("level").map(|v| e.get("level").and_then(|x| x.as_str()) == Some(v)).unwrap_or(true)
+                    && q.get("provider").map(|v| e.get("provider").and_then(|x| x.as_str()) == Some(v)).unwrap_or(true)
+                    && q.get("status").and_then(|v| v.parse::<i64>().ok())
+                        .map(|v| e.get("status").and_then(|x| x.as_i64()) == Some(v)).unwrap_or(true)
+                    && q.get("q").map(|v| {
+                        e.get("message").and_then(|x| x.as_str()).unwrap_or("")
+                            .to_lowercase().contains(&v.to_lowercase())
+                    }).unwrap_or(true)
+            })
+            .take(limit)
+            .cloned()
+            .collect();
+        json_response(200, json!({"logs": logs, "count": logs.len()}))
     })
 }
 
@@ -782,6 +1343,12 @@ async fn create_provider(State(state): State<Arc<AppState>>, bytes: Bytes) -> Re
         }
         let ids: HashSet<String> = inner.cfg.providers.iter().map(|p| p.id.clone()).collect();
         match normalize_provider(&input, Some(&ids)) {
+            Ok(provider) if validate_base_url(&provider.base_url, provider.allow_local).is_err() => {
+                error_response(
+                    403,
+                    &validate_base_url(&provider.base_url, provider.allow_local).unwrap_err(),
+                )
+            }
             Ok(provider) => {
                 let public = provider.public_json();
                 inner.usage.log(
@@ -827,6 +1394,12 @@ async fn update_provider(
             Err(e) => return error_response(e.status, &e.message),
         };
         match normalize_provider(&merged, None) {
+            Ok(updated) if validate_base_url(&updated.base_url, updated.allow_local).is_err() => {
+                error_response(
+                    403,
+                    &validate_base_url(&updated.base_url, updated.allow_local).unwrap_err(),
+                )
+            }
             Ok(updated) => {
                 let public = updated.public_json();
                 inner.cfg.providers[pos] = updated;
@@ -870,6 +1443,9 @@ async fn test_unsaved_provider(State(state): State<Arc<AppState>>, bytes: Bytes)
         Ok(p) => p,
         Err(e) => return error_response(400, &e),
     };
+    if let Err(e) = validate_base_url(&provider.base_url, provider.allow_local) {
+        return error_response(403, &e);
+    }
     let mut result = discover_models(&state.client, &provider, Duration::from_secs(15)).await;
     result["providerId"] = json!(provider.id);
     json_response(200, result)
@@ -1104,11 +1680,477 @@ async fn api_bridges_post(
     })
 }
 
+
+// ---------- readiness / Gemini / Ollama / relay / sidecar ----------
+
+async fn readyz(State(state): State<Arc<AppState>>) -> Response {
+    state.with_inner(|inner| {
+        let enabled = inner.cfg.providers.iter().filter(|p| p.enabled).count();
+        let ready = enabled > 0;
+        json_response(
+            if ready { 200 } else { 503 },
+            json!({
+                "ready": ready,
+                "ok": ready,
+                "checks": {
+                    "configLoaded": true,
+                    "enabledProviders": enabled,
+                    "models": aggregate_models(&inner.cfg, true).len(),
+                    "combos": inner.cfg.combos.iter().filter(|c| c.enabled).count(),
+                },
+                "version": VERSION,
+                "uptimeSeconds": state.started.elapsed().as_secs(),
+                "errorCode": if ready { Value::Null } else { json!("no_provider_configured") },
+            }),
+        )
+    })
+}
+
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(v) = u8::from_str_radix(&raw[i + 1..i + 3], 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn gemini_model_json(cfg: &Config) -> Vec<Value> {
+    aggregate_models(cfg, true)
+        .into_iter()
+        .map(|m| {
+            let id = m["id"].as_str().unwrap_or("").to_string();
+            json!({
+                "name": format!("models/{id}"),
+                "baseModelId": id,
+                "displayName": id,
+                "description": format!("{} via Urmate Local Gateway", m["providerName"].as_str().unwrap_or("")),
+                "inputTokenLimit": 1048576,
+                "outputTokenLimit": 65536,
+                "supportedGenerationMethods": ["generateContent", "streamGenerateContent", "countTokens"],
+            })
+        })
+        .collect()
+}
+
+async fn gemini_models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    state.with_inner(|inner| {
+        if !check_auth(&inner.cfg, &headers) {
+            return json_response(401, build_client_error(ClientFormat::Gemini, 401, "Invalid or missing gateway API key."));
+        }
+        json_response(200, json!({"models": gemini_model_json(&inner.cfg)}))
+    })
+}
+
+/// Wildcard: /v1beta/models/{provider}/{model}:generateContent etc.
+/// Model may itself contain slashes, so parse the action suffix off.
+async fn gemini_model_action(
+    State(state): State<Arc<AppState>>,
+    Path(rest): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+    mut headers: HeaderMap,
+    method: Method,
+    bytes: Bytes,
+) -> Response {
+    if let Some(key) = q.get("key") {
+        if let Ok(v) = key.parse() {
+            headers.entry("x-goog-api-key").or_insert(v);
+        }
+    }
+    let rest = percent_decode(&rest);
+    if method == Method::GET {
+        let want = rest.strip_prefix("models/").unwrap_or(&rest).to_string();
+        return state.with_inner(|inner| {
+            if !check_auth(&inner.cfg, &headers) {
+                return json_response(401, build_client_error(ClientFormat::Gemini, 401, "Invalid or missing gateway API key."));
+            }
+            match gemini_model_json(&inner.cfg)
+                .into_iter()
+                .find(|m| m["baseModelId"].as_str() == Some(want.as_str()))
+            {
+                Some(model) => json_response(200, model),
+                None => json_response(404, build_client_error(ClientFormat::Gemini, 404, &format!("Model \"{want}\" not found"))),
+            }
+        });
+    }
+    let (model, stream) = if let Some(m) = rest.strip_suffix(":streamGenerateContent") {
+        (m.to_string(), true)
+    } else if let Some(m) = rest.strip_suffix(":generateContent") {
+        (m.to_string(), false)
+    } else if let Some(_m) = rest.strip_suffix(":countTokens") {
+        let body = parse_body(&bytes).unwrap_or(json!({}));
+        let canonical = parse_client_request(ClientFormat::Gemini, &body);
+        let text = serde_json::to_string(&body).unwrap_or_default();
+        let _ = canonical;
+        return json_response(200, json!({"totalTokens": estimate_tokens(&text)}));
+    } else {
+        return json_response(
+            404,
+            build_client_error(
+                ClientFormat::Gemini,
+                404,
+                "Expected /v1beta/models/{model}:generateContent or :streamGenerateContent",
+            ),
+        );
+    };
+    let model = model.strip_prefix("models/").unwrap_or(&model).to_string();
+    handle_completion_ex(state, ClientFormat::Gemini, headers, bytes, Some(model), Some(stream)).await
+}
+
+async fn ollama_version() -> Response {
+    json_response(200, json!({"version": VERSION}))
+}
+
+fn ollama_tags(cfg: &Config) -> Vec<Value> {
+    aggregate_models(cfg, true)
+        .into_iter()
+        .map(|m| {
+            let id = m["id"].as_str().unwrap_or("").to_string();
+            json!({
+                "name": id,
+                "model": id,
+                "modified_at": now_iso(),
+                "size": 0,
+                "digest": "",
+                "details": {
+                    "parent_model": "",
+                    "format": "remote",
+                    "family": m["adapter"].as_str().unwrap_or(""),
+                    "families": [m["adapter"].as_str().unwrap_or("")],
+                    "parameter_size": "",
+                    "quantization_level": ""
+                }
+            })
+        })
+        .collect()
+}
+
+async fn ollama_tags_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    state.with_inner(|inner| {
+        if !check_auth(&inner.cfg, &headers) {
+            return json_response(401, build_client_error(ClientFormat::OllamaChat, 401, "Invalid or missing gateway API key."));
+        }
+        json_response(200, json!({"models": ollama_tags(&inner.cfg)}))
+    })
+}
+
+async fn ollama_show(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    let body = parse_body(&bytes).unwrap_or(json!({}));
+    let want = body
+        .get("model")
+        .or_else(|| body.get("name"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    state.with_inner(|inner| {
+        if !check_auth(&inner.cfg, &headers) {
+            return json_response(401, build_client_error(ClientFormat::OllamaChat, 401, "Invalid or missing gateway API key."));
+        }
+        match resolve_route(&inner.cfg, &want) {
+            Ok((provider, model, display)) => json_response(
+                200,
+                json!({
+                    "model": display,
+                    "details": {"format": "remote", "family": provider.adapter,
+                                "parameter_size": "", "quantization_level": ""},
+                    "model_info": {"general.architecture": provider.adapter,
+                                   "general.name": model},
+                    "capabilities": ["completion", "tools", "vision"],
+                    "parameters": "",
+                    "template": "",
+                }),
+            ),
+            Err(e) => json_response(e.status, build_client_error(ClientFormat::OllamaChat, e.status, &e.message)),
+        }
+    })
+}
+
+async fn ollama_chat(State(state): State<Arc<AppState>>, headers: HeaderMap, bytes: Bytes) -> Response {
+    // Ollama streams by default; only stream:false opts out.
+    let body = parse_body(&bytes).unwrap_or(json!({}));
+    let stream = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(true);
+    handle_completion_ex(state, ClientFormat::OllamaChat, headers, bytes, None, Some(stream)).await
+}
+
+async fn ollama_generate(State(state): State<Arc<AppState>>, headers: HeaderMap, bytes: Bytes) -> Response {
+    let body = parse_body(&bytes).unwrap_or(json!({}));
+    let stream = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(true);
+    handle_completion_ex(state, ClientFormat::OllamaGenerate, headers, bytes, None, Some(stream)).await
+}
+
+/// POST /v1/embeddings and /v1/images/generations: relay to an
+/// OpenAI-shaped upstream with combo failover + key-pool rotation.
+async fn relay_handler(
+    state: Arc<AppState>,
+    kind: &'static str,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    let started = Instant::now();
+    let body = match parse_body(&bytes) {
+        Ok(b) => b,
+        Err(e) => return error_response(e.status, &e.message),
+    };
+    let requested = body.get("model").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let snapshot = state.with_inner(|inner| {
+        if !check_auth(&inner.cfg, &headers) {
+            return Err(auth_error());
+        }
+        let mut wrr = state.wrr.lock().expect("wrr lock");
+        let (attempts, combo) = resolve_routes(&inner.cfg, &requested, Some(&mut wrr))?;
+        Ok((attempts, combo, inner.cfg.clone(), plugin_upstream_headers(&inner.cfg, &state.home)))
+    });
+    let (attempts, combo, cfg, plugin_headers) = match snapshot {
+        Ok(v) => v,
+        Err(e) => return error_response(e.status, &e.message),
+    };
+    let path = if kind == "embeddings" { "embeddings" } else { "images/generations" };
+    let mut last: Option<(u16, String)> = None;
+    let total: usize = attempts.iter().map(|(p, _, _)| p.resolved_keys().len().max(1)).sum();
+    let mut n = 0usize;
+    for (provider, model, display) in &attempts {
+        if !matches!(provider.adapter.as_str(), "openai-chat" | "responses") {
+            let message = format!(
+                "{kind} relay needs an OpenAI-shaped upstream; provider \"{}\" uses adapter \"{}\"",
+                provider.id, provider.adapter
+            );
+            state.with_inner(|inner| {
+                inner.usage.record(json!({"clientFormat": kind, "provider": provider.id,
+                    "model": model, "displayModel": display, "status": 501,
+                    "latencyMs": started.elapsed().as_millis() as i64,
+                    "promptTokens": 0, "completionTokens": 0, "totalTokens": 0,
+                    "error": message, "errorCode": "not_implemented"}))
+            });
+            return error_response(501, &message);
+        }
+        for key in ordered_keys(&state, provider) {
+            n += 1;
+            let mut payload = body.clone();
+            payload["model"] = json!(model);
+            let opts = attempt_opts(&cfg, provider, &key, false, &plugin_headers);
+            match relay_json(&state.client, provider, path, &payload, &opts).await {
+                Ok(mut data) => {
+                    let prompt = data.get("usage").and_then(|u| u.get("prompt_tokens")).and_then(|v| v.as_i64()).unwrap_or(0);
+                    let total_tokens = data.get("usage").and_then(|u| u.get("total_tokens")).and_then(|v| v.as_i64()).unwrap_or(prompt);
+                    let cost = cost_for(&cfg.pricing, &provider.id, model, display, prompt, 0);
+                    state.with_inner(|inner| {
+                        let mut entry = json!({"clientFormat": kind, "provider": provider.id,
+                            "model": model, "displayModel": display, "status": 200,
+                            "latencyMs": started.elapsed().as_millis() as i64,
+                            "promptTokens": prompt, "completionTokens": 0,
+                            "totalTokens": total_tokens});
+                        if let Some(c) = cost { entry["costUsd"] = json!(c); }
+                        if let Some(combo) = &combo { entry["combo"] = json!(combo); }
+                        inner.usage.record(entry);
+                    });
+                    if data.get("model").is_some() {
+                        data["model"] = json!(display);
+                    }
+                    return json_response_headers(
+                        200,
+                        data,
+                        &[("x-ulg-provider", provider.id.clone()), ("x-ulg-model", display.clone())],
+                    );
+                }
+                Err(e) => {
+                    mark_key_cooldown(&state, &provider.id, &key, e.status);
+                    if n < total && is_retryable(e.status) {
+                        last = Some((e.status, e.message));
+                        continue;
+                    }
+                    state.with_inner(|inner| {
+                        inner.usage.record(json!({"clientFormat": kind, "provider": provider.id,
+                            "model": model, "displayModel": display, "status": e.status,
+                            "latencyMs": started.elapsed().as_millis() as i64,
+                            "promptTokens": 0, "completionTokens": 0, "totalTokens": 0,
+                            "error": e.message, "errorCode": error_code(e.status, &e.message)}))
+                    });
+                    return error_response(e.status, &e.message);
+                }
+            }
+        }
+    }
+    let (status, message) = last.unwrap_or((503, "No provider attempt was made".into()));
+    error_response(status, &message)
+}
+
+async fn embeddings(State(state): State<Arc<AppState>>, headers: HeaderMap, bytes: Bytes) -> Response {
+    relay_handler(state, "embeddings", headers, bytes).await
+}
+
+async fn images_generations(State(state): State<Arc<AppState>>, headers: HeaderMap, bytes: Bytes) -> Response {
+    relay_handler(state, "images", headers, bytes).await
+}
+
+/// WebSocket Responses transport. axum's `ws` feature is not compiled in
+/// (enabling it needs new crates), so this is an honest 426 scaffold:
+/// clients should use POST /v1/responses with stream=true (SSE).
+async fn responses_ws() -> Response {
+    json_response(
+        426,
+        json!({"error": {
+            "message": "WebSocket transport is not compiled into this build (axum ws feature unavailable). Use POST /v1/responses with \"stream\": true for SSE streaming.",
+            "type": "invalid_request_error",
+            "code": 426,
+            "errorCode": "upgrade_required",
+            "fallback": {"method": "POST", "path": "/v1/responses", "stream": true}
+        }}),
+    )
+}
+
+/// Web-search / vision sidecars: relay to a configured provider model
+/// (config sidecar.searchModel / sidecar.visionModel, provider/model).
+async fn sidecar_handler(
+    state: Arc<AppState>,
+    kind: &'static str,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    let started = Instant::now();
+    let body = match parse_body(&bytes) {
+        Ok(b) => b,
+        Err(e) => return error_response(e.status, &e.message),
+    };
+    let snapshot = state.with_inner(|inner| {
+        if !check_auth(&inner.cfg, &headers) {
+            return Err(auth_error());
+        }
+        Ok(inner.cfg.clone())
+    });
+    let cfg = match snapshot {
+        Ok(c) => c,
+        Err(e) => return error_response(e.status, &e.message),
+    };
+    let configured = if kind == "search" {
+        cfg.sidecar.search_model.clone()
+    } else {
+        cfg.sidecar.vision_model.clone()
+    };
+    let requested = body
+        .get("model")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&configured)
+        .to_string();
+    if requested.is_empty() {
+        return error_response(
+            400,
+            &format!(
+                "Sidecar \"{kind}\" is not configured. Set sidecar.{}Model in config (provider/model) or pass \"model\" in the request.",
+                kind
+            ),
+        );
+    }
+    let (provider, model, display) = match resolve_route(&cfg, &requested) {
+        Ok(r) => r,
+        Err(e) => return error_response(e.status, &e.message),
+    };
+    let mut canonical = CanonicalRequest {
+        model: display.clone(),
+        ..Default::default()
+    };
+    if kind == "search" {
+        let query = body.get("query").and_then(|v| v.as_str()).unwrap_or("");
+        if query.is_empty() {
+            return error_response(400, "sidecar search needs a \"query\"");
+        }
+        canonical.system = "You are a web-search sidecar. Answer the query with the most \
+            relevant, current information you know, cite sources inline when possible, \
+            and say plainly when you are unsure or the information may be stale."
+            .into();
+        canonical.messages.push(Message {
+            role: "user".into(),
+            content: vec![Part::Text(query.to_string())],
+        });
+    } else {
+        let prompt = body
+            .get("prompt")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Describe this image in detail.");
+        let mut parts = vec![Part::Text(prompt.to_string())];
+        if let Some(url) = body.get("imageUrl").and_then(|v| v.as_str()) {
+            parts.push(Part::Image { url: Some(url.to_string()), data: None, media_type: None });
+        } else if let Some(data) = body.get("imageData").and_then(|v| v.as_str()) {
+            parts.push(Part::Image {
+                url: None,
+                data: Some(data.to_string()),
+                media_type: Some(
+                    body.get("mediaType").and_then(|v| v.as_str()).unwrap_or("image/png").to_string(),
+                ),
+            });
+        } else {
+            return error_response(400, "sidecar vision needs \"imageUrl\" or \"imageData\" (base64)");
+        }
+        canonical.system = "You are a vision sidecar. Answer about the image precisely.".into();
+        canonical.messages.push(Message { role: "user".into(), content: parts });
+    }
+    let plugin_headers = plugin_upstream_headers(&cfg, &state.home);
+    let mut last: Option<(u16, String)> = None;
+    for key in ordered_keys(&state, &provider) {
+        let opts = attempt_opts(&cfg, &provider, &key, false, &plugin_headers);
+        match call_upstream_opts(&state.client, &provider, &canonical, &model, &opts).await {
+            Ok(data) => {
+                let parsed = parse_upstream_response(&provider.adapter, &data, &model);
+                let usage = parsed.usage.clone().unwrap_or_default();
+                let cost = cost_for(&cfg.pricing, &provider.id, &model, &display, usage.prompt_tokens, usage.completion_tokens);
+                state.with_inner(|inner| {
+                    let mut entry = json!({"clientFormat": format!("sidecar-{kind}"),
+                        "provider": provider.id, "model": model, "displayModel": display,
+                        "status": 200, "latencyMs": started.elapsed().as_millis() as i64,
+                        "promptTokens": usage.prompt_tokens,
+                        "completionTokens": usage.completion_tokens,
+                        "totalTokens": usage.total_tokens});
+                    if let Some(c) = cost { entry["costUsd"] = json!(c); }
+                    inner.usage.record(entry);
+                });
+                return json_response(
+                    200,
+                    json!({"ok": true, "kind": kind, "model": display, "text": parsed.text,
+                           "usage": {"promptTokens": usage.prompt_tokens,
+                                     "completionTokens": usage.completion_tokens,
+                                     "totalTokens": usage.total_tokens}}),
+                );
+            }
+            Err(e) => {
+                mark_key_cooldown(&state, &provider.id, &key, e.status);
+                if is_retryable(e.status) {
+                    last = Some((e.status, e.message));
+                    continue;
+                }
+                return error_response(e.status, &e.message);
+            }
+        }
+    }
+    let (status, message) = last.unwrap_or((503, "No provider attempt was made".into()));
+    error_response(status, &message)
+}
+
+async fn sidecar_search(State(state): State<Arc<AppState>>, headers: HeaderMap, bytes: Bytes) -> Response {
+    sidecar_handler(state, "search", headers, bytes).await
+}
+
+async fn sidecar_vision(State(state): State<Arc<AppState>>, headers: HeaderMap, bytes: Bytes) -> Response {
+    sidecar_handler(state, "vision", headers, bytes).await
+}
+
 // ---------- static dashboard ----------
 
 fn dashboard_dir() -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(dir) = std::env::var("URMATE_DASHBOARD_DIR") {
+    if let Ok(dir) = std::env::var("ULG_DASHBOARD_DIR").or_else(|_| std::env::var("URMATE_DASHBOARD_DIR")) {
         if !dir.is_empty() {
             candidates.push(PathBuf::from(dir));
         }
@@ -1195,7 +2237,7 @@ async fn fallback(method: Method, uri: Uri) -> Response {
             .body(Body::empty())
             .expect("options");
     }
-    if path.starts_with("/api/") || path.starts_with("/v1/") {
+    if path.starts_with("/api/") || path.starts_with("/v1/") || path.starts_with("/v1beta/") {
         return error_response(404, &format!("Unknown endpoint: {method} {path}"));
     }
     if method != Method::GET && method != Method::HEAD {
@@ -1234,14 +2276,35 @@ async fn fallback(method: Method, uri: Uri) -> Response {
     }
 }
 
+/// Admin guard for management /api/* routes. Gateway-shaped routes that
+/// happen to live under /api (Ollama, sidecar) and the OAuth callback
+/// (protected by state) are exempt and do their own auth.
+async fn admin_guard(
+    State(state): State<Arc<AppState>>,
+    req: axum::extract::Request,
+    next: Next,
+) -> Response {
+    let path = req.uri().path().to_string();
+    let exempt = matches!(
+        path.as_str(),
+        "/api/version" | "/api/tags" | "/api/show" | "/api/chat" | "/api/generate"
+            | "/api/oauth/callback"
+    ) || path.starts_with("/api/sidecar/");
+    if !exempt {
+        let headers = req.headers().clone();
+        let ok = state.with_inner(|inner| check_admin(&inner.cfg, &headers));
+        if !ok {
+            return error_response(
+                401,
+                "Admin key required for management API. Send Authorization: Bearer <admin-key> or x-admin-key. Gateway keys do not grant admin access.",
+            );
+        }
+    }
+    next.run(req).await
+}
+
 pub fn build_app(state: Arc<AppState>) -> Router {
-    Router::new()
-        .route("/healthz", get(healthz))
-        .route("/health", get(healthz))
-        .route("/v1/models", get(v1_models))
-        .route("/v1/chat/completions", post(chat_completions))
-        .route("/v1/responses", post(responses_api))
-        .route("/v1/messages", post(messages_api))
+    let api = Router::new()
         .route("/api/overview", get(api_overview))
         .route("/api/status", get(api_status))
         .route("/api/usage", get(api_usage))
@@ -1266,6 +2329,83 @@ pub fn build_app(state: Arc<AppState>) -> Router {
             "/api/settings",
             get(get_settings).put(update_settings).patch(update_settings).post(update_settings),
         )
+        // Combos / pricing / quota
+        .route("/api/combos", get(crate::mgmt::list_combos).post(crate::mgmt::create_combo))
+        .route(
+            "/api/combos/:id",
+            get(crate::mgmt::get_combo)
+                .put(crate::mgmt::update_combo)
+                .patch(crate::mgmt::update_combo)
+                .delete(crate::mgmt::delete_combo),
+        )
+        .route(
+            "/api/pricing",
+            get(crate::mgmt::list_pricing)
+                .post(crate::mgmt::upsert_pricing)
+                .put(crate::mgmt::upsert_pricing)
+                .delete(crate::mgmt::delete_pricing),
+        )
+        .route("/api/quota", get(crate::mgmt::quota))
+        .route("/api/aliases", get(crate::mgmt::list_aliases).post(crate::mgmt::upsert_alias).delete(crate::mgmt::delete_alias))
+        // Management surface
+        .route("/api/system/memory", get(crate::mgmt::system_memory))
+        .route("/api/connections", get(crate::mgmt::connections))
+        .route("/api/integrations", get(crate::mgmt::integrations))
+        .route("/api/advisor", get(crate::mgmt::get_advisor).post(crate::mgmt::set_advisor).put(crate::mgmt::set_advisor))
+        .route(
+            "/api/sessions",
+            get(crate::mgmt::list_sessions)
+                .post(crate::mgmt::set_session_capture)
+                .delete(crate::mgmt::clear_sessions),
+        )
+        .route("/api/storage", get(crate::mgmt::storage))
+        .route("/api/startup", get(crate::mgmt::startup))
+        .route("/api/profiles", get(crate::mgmt::list_profiles).post(crate::mgmt::create_profile))
+        .route(
+            "/api/profiles/:id",
+            get(crate::mgmt::get_profile)
+                .put(crate::mgmt::update_profile)
+                .delete(crate::mgmt::delete_profile),
+        )
+        .route("/api/profiles/:id/apply", post(crate::mgmt::apply_profile))
+        .route("/api/compatibility", get(crate::mgmt::compatibility))
+        .route("/api/advanced", get(crate::mgmt::get_advanced).post(crate::mgmt::set_advanced).put(crate::mgmt::set_advanced))
+        .route("/api/telemetry", get(crate::mgmt::get_telemetry).post(crate::mgmt::set_telemetry).put(crate::mgmt::set_telemetry))
+        .route("/api/plugins", get(crate::mgmt::list_plugins_handler))
+        .route("/api/plugins/:id", post(crate::mgmt::toggle_plugin))
+        .route("/api/lab", get(crate::mgmt::get_lab).post(crate::mgmt::set_lab).put(crate::mgmt::set_lab))
+        .route("/api/capabilities", get(crate::mgmt::capabilities))
+        // OAuth (generic, config-driven)
+        .route("/api/oauth", get(crate::mgmt::oauth_list))
+        .route("/api/oauth/start", get(crate::mgmt::oauth_start).post(crate::mgmt::oauth_start_post))
+        .route("/api/oauth/callback", get(crate::mgmt::oauth_callback))
+        .route("/api/oauth/device", post(crate::mgmt::oauth_device))
+        .route("/api/oauth/device/poll", post(crate::mgmt::oauth_device_poll))
+        // Sidecar + Ollama (gateway auth, admin-exempt)
+        .route("/api/sidecar/search", post(sidecar_search))
+        .route("/api/sidecar/vision", post(sidecar_vision))
+        .route("/api/version", get(ollama_version))
+        .route("/api/tags", get(ollama_tags_handler))
+        .route("/api/show", post(ollama_show))
+        .route("/api/chat", post(ollama_chat))
+        .route("/api/generate", post(ollama_generate))
+        .route_layer(middleware::from_fn_with_state(state.clone(), admin_guard));
+
+    Router::new()
+        .route("/healthz", get(healthz))
+        .route("/health", get(healthz))
+        .route("/readyz", get(readyz))
+        .route("/ready", get(readyz))
+        .route("/v1/models", get(v1_models))
+        .route("/v1/chat/completions", post(chat_completions))
+        .route("/v1/responses", post(responses_api))
+        .route("/v1/responses/ws", get(responses_ws))
+        .route("/v1/messages", post(messages_api))
+        .route("/v1/embeddings", post(embeddings))
+        .route("/v1/images/generations", post(images_generations))
+        .route("/v1beta/models", get(gemini_models))
+        .route("/v1beta/models/*rest", get(gemini_model_action).post(gemini_model_action))
+        .merge(api)
         .fallback(any(fallback))
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .with_state(state)
@@ -1288,13 +2428,17 @@ pub async fn serve(host: &str, port: u16, state: Arc<AppState>) -> Result<(), St
     println!("Dashboard : http://{display_host}:{port}/");
     println!("API       : http://{display_host}:{port}/v1  (chat/completions, responses, messages, models)");
     println!("Config    : {}", config_path_in(&state.home).display());
-    axum::serve(listener, build_app(state))
+    let pid_file = state.home.join("gateway.pid");
+    let _ = std::fs::write(&pid_file, std::process::id().to_string());
+    let result = axum::serve(listener, build_app(state))
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
             println!("\nShutting down…");
         })
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string());
+    let _ = std::fs::remove_file(&pid_file);
+    result
 }
 
 #[cfg(test)]

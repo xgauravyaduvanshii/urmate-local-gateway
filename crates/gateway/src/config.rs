@@ -41,6 +41,40 @@ pub struct Provider {
     pub env_key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub headers: Option<BTreeMap<String, String>>,
+    /// Key pool: rotated round-robin, cooled down on 429/401.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub api_keys: Vec<String>,
+    /// Allow metadata/link-local base URLs (SSRF guard opt-out, local dev).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_local: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+}
+
+pub fn is_false(b: &bool) -> bool { !*b }
+
+/// Expand `${VAR}` references from the environment (missing vars -> empty).
+pub fn expand_env_refs(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find("${") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        match after.find('}') {
+            Some(end) => {
+                let name = &after[..end];
+                if !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                    out.push_str(&std::env::var(name).unwrap_or_default());
+                } else {
+                    out.push_str(&rest[start..start + 2 + end + 1]);
+                }
+                rest = &after[end + 1..];
+            }
+            None => { out.push_str(&rest[start..]); rest = ""; }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 impl Default for Provider {
@@ -56,16 +90,29 @@ impl Default for Provider {
             preset_id: None,
             env_key: None,
             headers: None,
+            api_keys: Vec::new(),
+            allow_local: false,
+            timeout_ms: None,
         }
     }
 }
 
 impl Provider {
-    /// Stored key, else `$env_key`, else the preset's env var.
-    pub fn resolved_key(&self) -> String {
-        if !self.api_key.is_empty() {
-            return self.api_key.clone();
+    /// All usable keys: pool first, then single key, env refs expanded.
+    pub fn resolved_keys(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for raw in self.api_keys.iter().chain(std::iter::once(&self.api_key)) {
+            let k = expand_env_refs(raw).trim().to_string();
+            if !k.is_empty() && !out.contains(&k) { out.push(k); }
         }
+        if out.is_empty() {
+            let single = self.env_fallback_key();
+            if !single.is_empty() { out.push(single); }
+        }
+        out
+    }
+
+    fn env_fallback_key(&self) -> String {
         let env_name = self
             .env_key
             .clone()
@@ -83,6 +130,18 @@ impl Provider {
         }
     }
 
+    /// Stored key, else `$env_key`, else the preset's env var.
+    pub fn resolved_key(&self) -> String {
+        if !self.api_key.is_empty() {
+            return expand_env_refs(&self.api_key);
+        }
+        if let Some(k) = self.api_keys.first() {
+            let k = expand_env_refs(k);
+            if !k.is_empty() { return k; }
+        }
+        self.env_fallback_key()
+    }
+
     /// Dashboard-safe view: key masked, never the raw secret.
     pub fn public_json(&self) -> Value {
         let masked = mask_key(&self.api_key);
@@ -91,7 +150,9 @@ impl Provider {
             m.insert("apiKey".into(), Value::String(masked.clone()));
             m.insert("apiKeyMasked".into(), Value::String(masked));
             m.insert("hasApiKey".into(), Value::Bool(!self.api_key.is_empty()));
-            m.insert("hasKey".into(), Value::Bool(!self.api_key.is_empty()));
+            m.insert("hasKey".into(), Value::Bool(!self.api_key.is_empty() || !self.api_keys.is_empty()));
+            m.insert("apiKeys".into(), Value::Array(self.api_keys.iter().map(|k| Value::String(mask_key(k))).collect()));
+            m.insert("apiKeyCount".into(), Value::from(self.resolved_keys().len()));
             m.insert(
                 "envKeySet".into(),
                 Value::Bool(
@@ -112,9 +173,19 @@ pub struct Settings {
     pub host: String,
     pub port: u16,
     pub log_level: String,
+    #[serde(default = "default_request_timeout_ms")]
+    pub request_timeout_ms: u64,
+    #[serde(default = "default_stream_timeout_ms")]
+    pub stream_timeout_ms: u64,
+    #[serde(default = "default_connect_timeout_ms")]
+    pub connect_timeout_ms: u64,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
+
+pub fn default_request_timeout_ms() -> u64 { 120_000 }
+pub fn default_stream_timeout_ms() -> u64 { 300_000 }
+pub fn default_connect_timeout_ms() -> u64 { 15_000 }
 
 impl Default for Settings {
     fn default() -> Self {
@@ -122,9 +193,78 @@ impl Default for Settings {
             host: "127.0.0.1".into(),
             port: 20200,
             log_level: "info".into(),
+            request_timeout_ms: default_request_timeout_ms(),
+            stream_timeout_ms: default_stream_timeout_ms(),
+            connect_timeout_ms: default_connect_timeout_ms(),
             extra: BTreeMap::new(),
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ComboTarget { pub model: String, #[serde(default = "one_u32")] pub weight: u32 }
+pub fn one_u32() -> u32 { 1 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Combo {
+    pub id: String,
+    pub name: String,
+    pub targets: Vec<ComboTarget>,
+    /// "failover" (listed order) | "weighted" (smooth weighted round-robin start)
+    #[serde(default = "failover_strategy")]
+    pub strategy: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+pub fn failover_strategy() -> String { "failover".into() }
+pub fn default_true() -> bool { true }
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Price {
+    /// "provider/model", bare model, "provider/*" or "*"
+    pub model: String,
+    pub input_per_1m: f64,
+    pub output_per_1m: f64,
+    #[serde(default = "usd")]
+    pub currency: String,
+}
+pub fn usd() -> String { "USD".into() }
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Profile {
+    pub id: String,
+    pub name: String,
+    pub default_model: String,
+    pub settings: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct OAuthProvider {
+    pub id: String,
+    pub name: String,
+    pub auth_url: String,
+    pub token_url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub device_url: String,
+    pub client_id: String,
+    /// Name of env var holding the client secret (never stored inline).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub client_secret_env: String,
+    pub scopes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Sidecar {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub search_model: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub vision_model: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -133,13 +273,45 @@ pub struct Config {
     pub providers: Vec<Provider>,
     /// Gateway API keys clients must present (empty = no auth, local only).
     pub api_keys: Vec<String>,
+    /// Admin keys for /api/* management (empty = local dashboard open).
+    /// Separate from gateway keys: a gateway key never grants admin.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub admin_keys: Vec<String>,
     pub default_model: String,
     pub settings: Settings,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub combos: Vec<Combo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pricing: Vec<Price>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub aliases: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub profiles: Vec<Profile>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub oauth_providers: Vec<OAuthProvider>,
+    #[serde(default)]
+    pub sidecar: Sidecar,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub advisor: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub advanced: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub lab: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub quota_limits: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub telemetry: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub capture_sessions: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub plugins_dir: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_plugins: Vec<String>,
 }
 
 pub fn gateway_home() -> PathBuf {
-    match std::env::var("URMATE_GATEWAY_HOME") {
-        Ok(v) if !v.trim().is_empty() => PathBuf::from(v),
+    match std::env::var("ULG_CONFIG").map(|v| std::path::PathBuf::from(v.clone()).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or(v)).or_else(|_| std::env::var("URMATE_GATEWAY_HOME")) {
+        Ok(v) if !v.trim().is_empty() => PathBuf::from(v.clone()),
         _ => {
             let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
             PathBuf::from(home).join(".urmate-gateway")
@@ -238,6 +410,13 @@ pub fn normalize_provider(
         preset_id: str_field(o, &["presetId", "preset_id"]).map(|s| s.to_string()),
         env_key: str_field(o, &["envKey", "env_key"]).map(|s| s.to_string()),
         headers,
+        api_keys: o.get("apiKeys").or_else(|| o.get("api_keys"))
+            .and_then(|v| v.as_array())
+            .map(|items| items.iter().filter_map(|k| k.as_str().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty() && !crate::util::is_masked_key(s)).collect())
+            .unwrap_or_default(),
+        allow_local: o.get("allowLocal").and_then(|v| v.as_bool()).unwrap_or(false),
+        timeout_ms: o.get("timeoutMs").and_then(|v| v.as_u64()).filter(|v| *v > 0),
     })
 }
 
@@ -267,6 +446,55 @@ pub fn normalize_config(raw: &Value) -> Config {
     if let Some(dm) = o.get("defaultModel").and_then(|v| v.as_str()) {
         cfg.default_model = dm.to_string();
     }
+    let parse_vec = |key: &str| -> Vec<Value> {
+        o.get(key).and_then(|v| v.as_array()).cloned().unwrap_or_default()
+    };
+    for item in parse_vec("combos") {
+        if let Ok(mut c) = serde_json::from_value::<Combo>(item.clone()) {
+            if c.id.is_empty() { c.id = slugify(&c.name); }
+            c.targets.retain(|t| !t.model.trim().is_empty());
+            for t in &mut c.targets { if t.weight == 0 { t.weight = 1; } }
+            if !c.id.is_empty() && !c.targets.is_empty() { cfg.combos.push(c); }
+        }
+    }
+    for item in parse_vec("pricing") {
+        if let Ok(p) = serde_json::from_value::<Price>(item) {
+            if !p.model.is_empty() { cfg.pricing.push(p); }
+        }
+    }
+    for item in parse_vec("profiles") {
+        if let Ok(mut p) = serde_json::from_value::<Profile>(item) {
+            if p.id.is_empty() { p.id = slugify(&p.name); }
+            if !p.id.is_empty() { cfg.profiles.push(p); }
+        }
+    }
+    for item in parse_vec("oauthProviders") {
+        if let Ok(mut p) = serde_json::from_value::<OAuthProvider>(item) {
+            if p.id.is_empty() { p.id = slugify(&p.name); }
+            if !p.id.is_empty() { cfg.oauth_providers.push(p); }
+        }
+    }
+    if let Some(Value::Array(keys)) = o.get("adminKeys") {
+        cfg.admin_keys = keys.iter().filter_map(|k| k.as_str().map(|s| s.to_string()))
+            .filter(|s| !s.is_empty()).collect();
+    }
+    if let Some(Value::Object(m)) = o.get("aliases") {
+        cfg.aliases = m.iter().filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string()))).collect();
+    }
+    if let Some(v) = o.get("sidecar") {
+        if let Ok(sc) = serde_json::from_value::<Sidecar>(v.clone()) { cfg.sidecar = sc; }
+    }
+    for (key, slot) in [("advisor", &mut cfg.advisor), ("advanced", &mut cfg.advanced),
+                        ("lab", &mut cfg.lab), ("quotaLimits", &mut cfg.quota_limits),
+                        ("telemetry", &mut cfg.telemetry)] {
+        if let Some(Value::Object(m)) = o.get(key) {
+            *slot = m.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        }
+    }
+    cfg.capture_sessions = o.get("captureSessions").and_then(|v| v.as_bool()).unwrap_or(false);
+    cfg.plugins_dir = o.get("pluginsDir").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    cfg.disabled_plugins = parse_vec("disabledPlugins").iter()
+        .filter_map(|v| v.as_str().map(|s| s.to_string())).collect();
     if let Some(s) = o.get("settings") {
         if let Ok(settings) = serde_json::from_value::<Settings>(s.clone()) {
             cfg.settings = settings;
@@ -278,6 +506,9 @@ pub fn normalize_config(raw: &Value) -> Config {
     if cfg.settings.port == 0 {
         cfg.settings.port = 20200;
     }
+    if cfg.settings.request_timeout_ms == 0 { cfg.settings.request_timeout_ms = default_request_timeout_ms(); }
+    if cfg.settings.stream_timeout_ms == 0 { cfg.settings.stream_timeout_ms = default_stream_timeout_ms(); }
+    if cfg.settings.connect_timeout_ms == 0 { cfg.settings.connect_timeout_ms = default_connect_timeout_ms(); }
     cfg
 }
 

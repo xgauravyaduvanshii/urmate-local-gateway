@@ -1,0 +1,101 @@
+{
+  "gateway": "http://127.0.0.1:20200",
+  "clients": [
+    {
+      "id": "codex",
+      "name": "Codex",
+      "status": "supported",
+      "protocol": "OpenAI Responses + Chat",
+      "config": "~/.codex/config.toml",
+      "restore": "snapshot + restore (see bridges/codex/README.md)"
+    },
+    {
+      "id": "claude-code",
+      "name": "Claude Code",
+      "status": "supported",
+      "protocol": "Anthropic Messages",
+      "config": "~/.claude/settings.json (env)",
+      "restore": "snapshot + restore (see bridges/claude-code/README.md)"
+    },
+    {
+      "id": "claude-desktop",
+      "name": "Claude Desktop",
+      "status": "supported",
+      "protocol": "Anthropic Messages (gateway profile)",
+      "config": "app config library (profile)",
+      "restore": "snapshot + restore (see bridges/claude-desktop/README.md)"
+    },
+    {
+      "id": "cursor",
+      "name": "Cursor",
+      "status": "supported",
+      "protocol": "OpenAI Chat",
+      "config": "Settings > Models > OpenAI API Key + Base URL override",
+      "restore": "snapshot + restore (see bridges/cursor/README.md)"
+    },
+    {
+      "id": "cline",
+      "name": "Cline",
+      "status": "supported",
+      "protocol": "OpenAI Chat (OpenAI Compatible provider)",
+      "config": "VS Code extension settings",
+      "restore": "snapshot + restore (see bridges/cline/README.md)"
+    },
+    {
+      "id": "continue",
+      "name": "Continue",
+      "status": "supported",
+      "protocol": "OpenAI Chat",
+      "config": "~/.continue/config.yaml",
+      "restore": "snapshot + restore (see bridges/continue/README.md)"
+    },
+    {
+      "id": "aider",
+      "name": "Aider",
+      "status": "supported",
+      "protocol": "OpenAI Chat",
+      "config": "~/.aider.conf.yml or env",
+      "restore": "snapshot + restore (see bridges/aider/README.md)"
+    },
+    {
+      "id": "opencode",
+      "name": "OpenCode",
+      "status": "supported",
+      "protocol": "OpenAI Chat",
+      "config": "~/.config/opencode/opencode.json",
+      "restore": "snapshot + restore (see bridges/opencode/README.md)"
+    },
+    {
+      "id": "copilot",
+      "name": "GitHub Copilot (CLI / VS Code BYOK)",
+      "status": "supported",
+      "protocol": "OpenAI Chat",
+      "config": "VS Code language-model provider settings",
+      "restore": "snapshot + restore (see bridges/copilot/README.md)"
+    },
+    {
+      "id": "grok",
+      "name": "Grok Build",
+      "status": "supported",
+      "protocol": "OpenAI Chat",
+      "config": "~/.grok/config.toml (model registration)",
+      "restore": "snapshot + restore (see bridges/grok/README.md)"
+    },
+    {
+      "id": "antigravity",
+      "name": "Antigravity",
+      "status": "supported",
+      "protocol": "OpenAI Chat",
+      "config": "app settings > custom model endpoint",
+      "restore": "snapshot + restore (see bridges/antigravity/README.md)"
+    },
+    {
+      "id": "chatgpt-desktop",
+      "name": "ChatGPT Desktop",
+      "status": "experimental",
+      "protocol": "OpenAI Chat (experimental shim)",
+      "config": "app profile (experimental)",
+      "restore": "snapshot + restore (see bridges/chatgpt-desktop/README.md)"
+    }
+  ]
+}

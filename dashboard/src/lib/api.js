@@ -133,6 +133,56 @@ export const api = {
   logs: () => get('/api/logs?limit=200')
 };
 
+// ---- Management endpoints (newer pages) -----------------------------------
+// Each read tries the real endpoint and falls back to labelled demo data, so
+// pages render before/without the backend route. Mutations try the API and
+// report `demo: true` when the caller should apply the change locally.
+export async function loadEndpoint(path, fallback) {
+  try {
+    const data = await get(path);
+    if (data == null) throw new Error('empty response');
+    return { data, demo: false };
+  } catch {
+    return { data: structuredClone(fallback), demo: true };
+  }
+}
+/** Unwrap list payloads: array | {items|combos|sessions|...: []} -> [] */
+export const asList = (data, ...keys) => {
+  if (Array.isArray(data)) return data;
+  for (const k of [...keys, 'items', 'data', 'results']) if (Array.isArray(data?.[k])) return data[k];
+  return [];
+};
+export async function mutate(path, method = 'POST', body) {
+  try { return { data: await send(method, path, body), demo: false }; }
+  catch (e) { return { data: null, demo: true, error: e }; }
+}
+export function download(name, text, type = 'application/json') {
+  const url = URL.createObjectURL(new Blob([text], { type }));
+  const a = document.createElement('a');
+  a.href = url; a.download = name; a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 4000);
+}
+Object.assign(api, {
+  combos: () => get('/api/combos'),
+  usage: (range) => get(`/api/usage${range ? `?range=${range}` : ''}`),
+  quota: () => get('/api/quota'),
+  pricing: () => get('/api/pricing'),
+  connections: () => get('/api/connections'),
+  integrations: () => get('/api/integrations'),
+  sessions: () => get('/api/sessions'),
+  storage: () => get('/api/storage'),
+  startup: () => get('/api/startup'),
+  profiles: () => get('/api/profiles'),
+  compatibility: () => get('/api/compatibility'),
+  advanced: () => get('/api/advanced'),
+  advisor: () => get('/api/advisor'),
+  telemetry: () => get('/api/telemetry'),
+  plugins: () => get('/api/plugins'),
+  lab: () => get('/api/lab'),
+  memory: () => get('/api/system/memory'),
+  raw: (method, path, body) => send(method, path, body)
+});
+
 /** Stream a chat completion; onToken(text) per delta. Throws on HTTP error. */
 export async function streamChat({ model, messages, temperature, apiKey, signal, onToken }) {
   const res = await fetch('/v1/chat/completions', {

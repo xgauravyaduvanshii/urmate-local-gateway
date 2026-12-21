@@ -1,7 +1,37 @@
 <script>
   import { fmt, compact, ago } from '../lib/api.js';
-  let { data, go } = $props();
+  let { data, go, toast } = $props();
   const o = $derived(data.overview);
+  // Getting-started checklist + recent failures
+  let gsDismissed = $state(typeof localStorage !== 'undefined' && localStorage.getItem('ulg-gs-dismissed') === '1');
+  const steps = $derived([
+    { done: data.providers.some((p) => p.enabled), title: 'Add a provider',
+      sub: 'Connect OpenAI, Anthropic, Gemini, Ollama or any OpenAI-compatible endpoint', page: 'providers', cta: 'Providers' },
+    { done: data.models.some((m) => m.enabled !== false), title: 'Discover models',
+      sub: 'Pick which models clients can call, set a default and effort', page: 'models', cta: 'Models' },
+    { done: data.authEnabled, title: 'Create a gateway key',
+      sub: 'Turn auth on so only your clients can call the gateway', page: 'keys', cta: 'API Keys' },
+    { done: o.requests > 0, title: 'Send your first request',
+      sub: 'Stream a chat in the Playground, then point your tools at Bridges', page: 'playground', cta: 'Playground' },
+    { done: false, title: 'Connect a client',
+      sub: 'Copy an env block or SDK snippet for your coding tool', page: 'bridges', cta: 'Bridges' }
+  ]);
+  const gsDone = $derived(steps.filter((s) => s.done).length);
+  const failures = $derived.by(() => {
+    const errs = data.logs.filter((l) => l.level === 'error' || (l.status && l.status >= 400));
+    const byKey = {};
+    for (const l of errs) {
+      const k = `${l.status || 'error'} · ${l.model || 'gateway'}`;
+      byKey[k] = byKey[k] || { key: k, count: 0, last: l };
+      byKey[k].count++;
+    }
+    return { total: errs.length, groups: Object.values(byKey).sort((a, b) => b.count - a.count).slice(0, 5), recent: errs.slice(0, 4) };
+  });
+  function dismissGs() {
+    gsDismissed = true;
+    try { localStorage.setItem('ulg-gs-dismissed', '1'); } catch { /* noop */ }
+    toast?.('Getting started hidden — everything is still in the sidebar');
+  }
   const enabled = $derived(data.providers.filter((p) => p.enabled).length);
   const modelCount = $derived(data.models.filter((m) => m.enabled !== false).length);
   let hover = $state(-1);
@@ -48,6 +78,56 @@
     <div class="val">{fmt(o.avgLatencyMs)}<small>ms</small></div>
     <span class="muted small">{compact(o.totalTokens)} tokens · uptime {uptime}</span></div>
 </div>
+
+{#if !gsDismissed && gsDone < steps.length}
+  <div class="card" style="margin-bottom:18px">
+    <div class="row"><div><h3>Getting started</h3>
+      <p class="sub">{gsDone} of {steps.length} done — a working gateway in five steps</p></div>
+      <span class="pill pink right">{Math.round(gsDone / steps.length * 100)}%</span>
+      <button class="iconbtn" aria-label="Dismiss getting started" onclick={dismissGs}>✕</button></div>
+    <div class="bar" style="margin:14px 0 4px" role="progressbar" aria-valuenow={gsDone} aria-valuemin="0"
+      aria-valuemax={steps.length} aria-label="Getting started progress">
+      <i style="width:{gsDone / steps.length * 100}%"></i></div>
+    {#each steps as s, i}
+      <div class="check {s.done ? 'done' : ''}">
+        <span class="box" aria-hidden="true">{s.done ? '✓' : i + 1}</span>
+        <div style="min-width:0"><b>{s.title}</b><div class="muted small">{s.sub}</div></div>
+        {#if !s.done}<button class="btn sm primary right" onclick={() => go(s.page)}>{s.cta} →</button>
+        {:else}<span class="pill right">Done</span>{/if}
+      </div>
+    {/each}
+  </div>
+{/if}
+
+{#if failures.total}
+  <div class="card" style="margin-bottom:18px;border-color:rgba(255,59,48,.35)">
+    <div class="row"><div><h3>Recent failures</h3>
+      <p class="sub">{fmt(failures.total)} error{failures.total === 1 ? '' : 's'} in the log window, grouped by status and model</p></div>
+      <span class="right row" style="gap:6px">
+        <button class="btn sm" onclick={() => go('advisor')}>Ask Advisor</button>
+        <button class="btn sm primary" onclick={() => go('logs')}>Open Logs →</button>
+      </span></div>
+    <div class="grid g2" style="margin-top:14px">
+      <div>
+        {#each failures.groups as g}
+          <div class="row" style="padding:9px 0;border-bottom:1px solid rgba(255,255,255,.05)">
+            <span class="pill pink">{g.count}×</span><code class="small">{g.key}</code>
+            <span class="muted small right">{ago(g.last.ts)}</span>
+          </div>
+        {/each}
+      </div>
+      <div>
+        {#each failures.recent as l}
+          <div class="row" style="padding:9px 0;border-bottom:1px solid rgba(255,255,255,.05)">
+            <span class="dot off"></span>
+            <code class="small" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{l.message}</code>
+            <span class="muted small right">{ago(l.ts)}</span>
+          </div>
+        {/each}
+      </div>
+    </div>
+  </div>
+{/if}
 
 <div class="grid" style="grid-template-columns:2fr 1fr;margin-bottom:18px" id="ov-mid">
   <div class="card">

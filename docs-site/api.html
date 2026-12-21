@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>API reference — Urmate Local Gateway</title>
+<meta name="description" content="Local AI gateway & universal LLM proxy on 127.0.0.1:20200 by Gaurav Kumar Yadav (urmate.tech)">
+<link rel="stylesheet" href="style.css"></head>
+<body><header class="top"><a href="index.html">Urmate Local Gateway</a>
+<nav><a href="guides.html">Guides</a><a href="api.html">API</a><a href="clients.html">Clients</a></nav></header>
+<main>
+<h1>API reference</h1>
+<p class="lead">Base <code>http://127.0.0.1:20200</code>. Data plane uses a
+gateway API key; management uses the admin credential. Errors:
+<code>{error:{message,code}}</code> + <code>x-request-id</code> header.</p>
+<div class="card"><h2>Inference</h2><table>
+<tr><th>Method</th><th>Path</th><th>Notes</th></tr>
+<tr><td>GET</td><td><code>/healthz</code> · <code>/readyz</code></td><td>liveness / readiness</td></tr>
+<tr><td>GET</td><td><code>/v1/models</code></td><td><code>provider/model</code> catalog</td></tr>
+<tr><td>POST</td><td><code>/v1/chat/completions</code></td><td>OpenAI Chat, streaming + tools</td></tr>
+<tr><td>POST</td><td><code>/v1/responses</code></td><td>OpenAI Responses, streaming</td></tr>
+<tr><td>POST</td><td><code>/v1/messages</code></td><td>Anthropic Messages, streaming</td></tr>
+<tr><td>POST</td><td><code>/v1/embeddings</code></td><td><code>{model, input}</code></td></tr>
+<tr><td>POST</td><td><code>/v1/images/generations</code> · <code>/v1/images/edits</code></td><td>image relay</td></tr>
+</table></div>
+<div class="card"><h2>Management (admin)</h2><table>
+<tr><th>Resource</th><th>Paths</th></tr>
+<tr><td>Providers</td><td><code>GET/POST /api/providers</code>, <code>GET/PUT/PATCH/DELETE /api/providers/{id}</code>, <code>POST /api/providers/{id}/test</code></td></tr>
+<tr><td>Combos</td><td><code>/api/combos</code> CRUD</td></tr>
+<tr><td>Gateway keys</td><td><code>/api/keys</code> CRUD (secret shown once)</td></tr>
+<tr><td>Usage / logs</td><td><code>GET /api/usage?days=7</code>, <code>GET /api/logs?limit=50</code></td></tr>
+<tr><td>Bridges</td><td><code>GET /api/bridges</code>, <code>POST /api/bridges/{id}/apply|restore</code></td></tr>
+<tr><td>System</td><td><code>GET /api/system</code></td></tr>
+</table></div>
+<div class="card"><h2>SDKs</h2>
+<pre><code>// JS/TS
+import { GatewayClient } from "@urmate/local-gateway-sdk";
+const gw = new GatewayClient({ apiKey: process.env.ULG_API_KEY });
+await gw.chat.create({ model: "openai/gpt-4o-mini",
+  messages: [{ role: "user", content: "Hello" }] });</code></pre>
+<pre><code># Python
+from urmate_gateway import GatewayClient
+gw = GatewayClient(api_key="...")
+gw.chat.create("openai/gpt-4o-mini", [{"role": "user", "content": "Hello"}])</code></pre></div>
+</main>
+<footer>MIT © Gaurav Kumar Yadav · <a href="https://urmate.tech">urmate.tech</a> ·
+<a href="https://github.com/xgauravyaduvanshii/urmate-local-gateway">GitHub</a></footer>
+</body></html>

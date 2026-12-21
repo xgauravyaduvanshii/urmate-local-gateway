@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Guides — Urmate Local Gateway</title>
+<meta name="description" content="Local AI gateway & universal LLM proxy on 127.0.0.1:20200 by Gaurav Kumar Yadav (urmate.tech)">
+<link rel="stylesheet" href="style.css"></head>
+<body><header class="top"><a href="index.html">Urmate Local Gateway</a>
+<nav><a href="guides.html">Guides</a><a href="api.html">API</a><a href="clients.html">Clients</a></nav></header>
+<main>
+<h1>Guides</h1>
+<div class="card"><h2>Install &amp; first run</h2>
+<pre><code>./scripts/install.sh        # Linux/macOS
+.\scripts\install.ps1       # Windows PowerShell
+ulg start                   # http://127.0.0.1:20200</code></pre>
+<p>Docker: <code>ULG_BOOTSTRAP_TOKEN=$(openssl rand -hex 24) docker compose up -d</code>
+(loopback-only port mapping; the token claims admin on first boot).</p></div>
+<div class="card"><h2>Add a provider</h2>
+<p>Dashboard → Providers → pick a preset → paste the provider key. Keys are
+stored locally in <code>~/.urmate-gateway/config.json</code> (owner-only)
+and only ever sent to that provider. Verify with the provider's
+<strong>Test</strong> button, then <code>GET /v1/models</code>.</p></div>
+<div class="card"><h2>Combos (failover)</h2>
+<pre><code>curl -X POST http://127.0.0.1:20200/api/combos \
+  -H "Authorization: Bearer $ULG_ADMIN_KEY" -H 'Content-Type: application/json' \
+  -d '{"id":"fast","strategy":"failover",
+       "targets":["groq/llama-3.3-70b-versatile","openai/gpt-4o-mini"]}'</code></pre>
+<p>Use <code>"model":"fast"</code> anywhere a model id fits.</p></div>
+<div class="card"><h2>Wire a coding tool</h2>
+<p>See the <a href="clients.html">client matrix</a>. Generic rule:
+OpenAI-shaped tools get base URL <code>http://127.0.0.1:20200/v1</code>,
+Anthropic-shaped tools get <code>http://127.0.0.1:20200</code>, both with a
+gateway key and a <code>provider/model</code> id. Always snapshot the
+client config before applying a bridge; restore puts it back byte-for-byte.</p></div>
+<div class="card"><h2>Troubleshooting</h2>
+<ul>
+<li><code>curl http://127.0.0.1:20200/healthz</code> fails → gateway not running: <code>ulg start</code>.</li>
+<li>401 → wrong credential: gateway key for <code>/v1/*</code>, admin credential for <code>/api/*</code>.</li>
+<li>Unknown model → copy the exact id from <code>GET /v1/models</code>.</li>
+<li>Still stuck → <code>./scripts/diagnostics.sh</code> (secrets masked) and attach it to an issue.</li>
+</ul></div>
+</main>
+<footer>MIT © Gaurav Kumar Yadav · <a href="https://urmate.tech">urmate.tech</a> ·
+<a href="https://github.com/xgauravyaduvanshii/urmate-local-gateway">GitHub</a></footer>
+</body></html>

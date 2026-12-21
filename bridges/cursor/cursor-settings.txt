@@ -1,0 +1,4 @@
+OpenAI API Key:   <gateway-key>
+Override OpenAI Base URL: http://127.0.0.1:20200/v1
+Model names: add ids from GET http://127.0.0.1:20200/v1/models
+             e.g. openai/gpt-4o-mini, anthropic/claude-sonnet-4-5

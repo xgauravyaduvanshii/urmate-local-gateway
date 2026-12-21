@@ -13,6 +13,9 @@ pub enum ClientFormat {
     Chat,
     Responses,
     Anthropic,
+    Gemini,
+    OllamaChat,
+    OllamaGenerate,
 }
 
 impl ClientFormat {
@@ -21,6 +24,9 @@ impl ClientFormat {
             ClientFormat::Chat => "chat",
             ClientFormat::Responses => "responses",
             ClientFormat::Anthropic => "anthropic",
+            ClientFormat::Gemini => "gemini",
+            ClientFormat::OllamaChat => "ollama-chat",
+            ClientFormat::OllamaGenerate => "ollama-generate",
         }
     }
     pub fn path(&self) -> &'static str {
@@ -28,6 +34,9 @@ impl ClientFormat {
             ClientFormat::Chat => "/v1/chat/completions",
             ClientFormat::Responses => "/v1/responses",
             ClientFormat::Anthropic => "/v1/messages",
+            ClientFormat::Gemini => "/v1beta/models/{model}:generateContent",
+            ClientFormat::OllamaChat => "/api/chat",
+            ClientFormat::OllamaGenerate => "/api/generate",
         }
     }
 }
@@ -38,6 +47,10 @@ pub enum Part {
     Image { url: Option<String>, data: Option<String>, media_type: Option<String> },
     ToolUse { id: String, name: String, input: Value },
     ToolResult { tool_use_id: String, content: String, is_error: bool },
+    /// Reasoning/thinking carried across turns. `opaque` keeps the verbatim
+    /// source item (Responses reasoning item, Anthropic thinking block with
+    /// signature) so it can be replayed to a same-dialect upstream.
+    Reasoning { text: String, opaque: Option<Value> },
 }
 
 #[derive(Debug, Clone)]
@@ -102,11 +115,13 @@ pub struct CanonicalResponse {
     pub tool_calls: Vec<ToolCall>,
     pub finish_reason: String, // stop | tool_calls | length | content_filter
     pub usage: Option<Usage>,
+    pub reasoning: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Delta {
     Text(String),
+    Reasoning(String),
     Tool { index: Option<i64>, id: Option<String>, name: Option<String>, args_delta: String },
     Finish { finish_reason: String, usage: Option<Usage> },
     Usage(Usage),
@@ -209,6 +224,59 @@ fn normalize_tool_choice(tc: Option<&Value>) -> Option<ToolChoice> {
     }
 }
 
+/// Normalize any dialect's structured-output ask into canonical
+/// response_format: {type:"json_object"} |
+/// {type:"json_schema",json_schema:{name,schema,strict}}.
+pub fn canonical_response_format(body: &Value) -> Option<Value> {
+    if let Some(rf) = body.get("response_format") {
+        return Some(rf.clone());
+    }
+    // Responses: text.format
+    if let Some(fmt) = body.get("text").and_then(|t| t.get("format")) {
+        return Some(match s(fmt.get("type")).as_str() {
+            "json_schema" => json!({"type":"json_schema","json_schema":{
+                "name": fmt.get("name").cloned().unwrap_or(json!("response")),
+                "schema": fmt.get("schema").cloned().unwrap_or(json!({})),
+                "strict": fmt.get("strict").cloned().unwrap_or(json!(true))}}),
+            "json_object" => json!({"type":"json_object"}),
+            _ => return None,
+        });
+    }
+    // Anthropic: output_config.format / output_format
+    let anthropic_fmt = body
+        .get("output_config")
+        .and_then(|o| o.get("format"))
+        .or_else(|| body.get("output_format"));
+    if let Some(fmt) = anthropic_fmt {
+        if s(fmt.get("type")) == "json_schema" {
+            return Some(json!({"type":"json_schema","json_schema":{
+                "name":"response",
+                "schema": fmt.get("schema").cloned().unwrap_or(json!({})),
+                "strict": true}}));
+        }
+    }
+    // Gemini: generationConfig.responseMimeType / responseSchema
+    if let Some(gen) = body.get("generationConfig") {
+        if let Some(schema) = gen.get("responseSchema").or_else(|| gen.get("responseJsonSchema")) {
+            return Some(json!({"type":"json_schema","json_schema":{
+                "name":"response","schema":schema,"strict":true}}));
+        }
+        if s(gen.get("responseMimeType")) == "application/json" {
+            return Some(json!({"type":"json_object"}));
+        }
+    }
+    // Ollama: format: "json" | {schema}
+    match body.get("format") {
+        Some(Value::String(f)) if f == "json" => return Some(json!({"type":"json_object"})),
+        Some(schema @ Value::Object(_)) => {
+            return Some(json!({"type":"json_schema","json_schema":{
+                "name":"response","schema":schema,"strict":true}}));
+        }
+        _ => {}
+    }
+    None
+}
+
 fn base_request(body: &Value) -> CanonicalRequest {
     CanonicalRequest {
         model: s(body.get("model")),
@@ -219,7 +287,7 @@ fn base_request(body: &Value) -> CanonicalRequest {
         frequency_penalty: body.get("frequency_penalty").and_then(|v| v.as_f64()),
         presence_penalty: body.get("presence_penalty").and_then(|v| v.as_f64()),
         seed: body.get("seed").cloned(),
-        response_format: body.get("response_format").cloned(),
+        response_format: canonical_response_format(body),
         reasoning_effort: body
             .get("reasoning_effort")
             .and_then(|v| v.as_str())
@@ -235,6 +303,9 @@ pub fn parse_client_request(format: ClientFormat, body: &Value) -> CanonicalRequ
         ClientFormat::Chat => parse_chat_request(body),
         ClientFormat::Responses => parse_responses_request(body),
         ClientFormat::Anthropic => parse_anthropic_request(body),
+        ClientFormat::Gemini => parse_gemini_request(body),
+        ClientFormat::OllamaChat => parse_ollama_request(body, false),
+        ClientFormat::OllamaGenerate => parse_ollama_request(body, true),
     }
 }
 
@@ -292,6 +363,11 @@ fn parse_chat_request(body: &Value) -> CanonicalRequest {
                 _ => {}
             }
             if role == "assistant" {
+                let reasoning = s(m.get("reasoning_content"));
+                let reasoning = if reasoning.is_empty() { s(m.get("reasoning")) } else { reasoning };
+                if !reasoning.is_empty() {
+                    parts.insert(0, Part::Reasoning { text: reasoning, opaque: None });
+                }
                 if let Some(Value::Array(calls)) = m.get("tool_calls") {
                     for tc in calls {
                         let f = tc.get("function").unwrap_or(tc);
@@ -388,7 +464,21 @@ fn parse_responses_request(body: &Value) -> CanonicalRequest {
                             continue;
                         }
                         if ty == "reasoning" {
-                            continue; // opaque reasoning items are not forwarded cross-format
+                            // Carry reasoning over: verbatim item for Responses
+                            // upstreams, summary text for other dialects.
+                            let text = item
+                                .get("summary")
+                                .and_then(|v| v.as_array())
+                                .map(|items| items.iter().map(|i| s(i.get("text"))).collect::<String>())
+                                .unwrap_or_default();
+                            req.messages.push(Message {
+                                role: "assistant".into(),
+                                content: vec![Part::Reasoning {
+                                    text,
+                                    opaque: Some(item.clone()),
+                                }],
+                            });
+                            continue;
                         }
                         let mut parts = Vec::new();
                         match item.get("content") {
@@ -487,6 +577,14 @@ fn parse_anthropic_request(body: &Value) -> CanonicalRequest {
                                     input: c.get("input").cloned().unwrap_or_else(|| json!({})),
                                 });
                             }
+                            "thinking" => parts.push(Part::Reasoning {
+                                text: s(c.get("thinking")),
+                                opaque: Some(c.clone()),
+                            }),
+                            "redacted_thinking" => parts.push(Part::Reasoning {
+                                text: String::new(),
+                                opaque: Some(c.clone()),
+                            }),
                             "tool_result" => parts.push(Part::ToolResult {
                                 tool_use_id: s(c.get("tool_use_id")),
                                 content: text_of(c.get("content")),
@@ -525,6 +623,176 @@ fn parse_anthropic_request(body: &Value) -> CanonicalRequest {
         }
     }
     req.max_tokens = body.get("max_tokens").and_then(|v| v.as_i64());
+    if body.get("thinking").and_then(|t| t.get("type")).and_then(|v| v.as_str()) == Some("enabled") {
+        let budget = body.get("thinking").and_then(|t| t.get("budget_tokens")).and_then(|v| v.as_i64()).unwrap_or(4096);
+        req.reasoning_effort = Some(if budget >= 16000 { "high" } else if budget >= 4096 { "medium" } else { "low" }.into());
+    }
+    req
+}
+
+/// Gemini inbound (POST /v1beta/models/{model}:generateContent).
+fn parse_gemini_request(body: &Value) -> CanonicalRequest {
+    let mut req = base_request(body);
+    req.system = body
+        .get("systemInstruction")
+        .or_else(|| body.get("system_instruction"))
+        .map(|si| text_of(si.get("parts")))
+        .unwrap_or_default();
+    if let Some(Value::Array(contents)) = body.get("contents") {
+        for c in contents {
+            let role = if s(c.get("role")) == "model" { "assistant" } else { "user" };
+            let mut parts = Vec::new();
+            let mut tool_parts = Vec::new();
+            if let Some(Value::Array(items)) = c.get("parts") {
+                for part in items {
+                    if part.get("thought").and_then(|v| v.as_bool()) == Some(true) {
+                        parts.push(Part::Reasoning { text: s(part.get("text")), opaque: None });
+                    } else if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
+                        if !t.is_empty() { parts.push(Part::Text(t.to_string())); }
+                    } else if let Some(inline) = part.get("inlineData").or_else(|| part.get("inline_data")) {
+                        parts.push(Part::Image {
+                            url: None,
+                            data: Some(s(inline.get("data"))),
+                            media_type: Some(s(inline.get("mimeType").or_else(|| inline.get("mime_type")))),
+                        });
+                    } else if let Some(fc) = part.get("functionCall") {
+                        parts.push(Part::ToolUse {
+                            id: uid("call"),
+                            name: s(fc.get("name")),
+                            input: fc.get("args").cloned().unwrap_or_else(|| json!({})),
+                        });
+                    } else if let Some(fr) = part.get("functionResponse") {
+                        let content = fr.get("response").map(|r| {
+                            r.get("result").map(|v| if let Some(t) = v.as_str() { t.to_string() } else { v.to_string() })
+                                .unwrap_or_else(|| r.to_string())
+                        }).unwrap_or_default();
+                        tool_parts.push(Part::ToolResult {
+                            tool_use_id: s(fr.get("name")),
+                            content,
+                            is_error: false,
+                        });
+                    }
+                }
+            }
+            if !tool_parts.is_empty() {
+                req.messages.push(Message { role: "tool".into(), content: tool_parts });
+            }
+            if !parts.is_empty() {
+                req.messages.push(Message { role: role.into(), content: parts });
+            }
+        }
+    }
+    if let Some(gen) = body.get("generationConfig") {
+        req.temperature = gen.get("temperature").and_then(|v| v.as_f64()).or(req.temperature);
+        req.top_p = gen.get("topP").and_then(|v| v.as_f64()).or(req.top_p);
+        req.max_tokens = gen.get("maxOutputTokens").and_then(|v| v.as_i64());
+        req.stop = gen.get("stopSequences").cloned().or(req.stop);
+        if let Some(level) = gen.get("thinkingConfig").and_then(|t| t.get("thinkingLevel")).and_then(|v| v.as_str()) {
+            req.reasoning_effort = Some(level.to_lowercase());
+        }
+    }
+    // tools: [{functionDeclarations:[...]}]
+    if let Some(Value::Array(tools)) = body.get("tools") {
+        let mut decls = Vec::new();
+        for t in tools {
+            if let Some(Value::Array(fd)) = t.get("functionDeclarations") {
+                decls.extend(fd.iter().cloned());
+            } else {
+                decls.push(t.clone());
+            }
+        }
+        req.tools = normalize_tools(Some(&Value::Array(decls)));
+    }
+    if let Some(mode) = body.get("toolConfig")
+        .and_then(|t| t.get("functionCallingConfig"))
+        .and_then(|f| f.get("mode"))
+        .and_then(|v| v.as_str())
+    {
+        req.tool_choice = Some(match mode {
+            "NONE" => ToolChoice::None,
+            "ANY" => ToolChoice::Required,
+            _ => ToolChoice::Auto,
+        });
+    }
+    req
+}
+
+/// Ollama inbound (POST /api/chat | /api/generate). Stream defaults to
+/// true in Ollama; the server sets canonical.stream accordingly.
+fn parse_ollama_request(body: &Value, generate: bool) -> CanonicalRequest {
+    let mut req = base_request(body);
+    if generate {
+        if let Some(sys) = body.get("system").and_then(|v| v.as_str()) {
+            req.system = sys.to_string();
+        }
+        let mut parts = Vec::new();
+        let prompt = s(body.get("prompt"));
+        if !prompt.is_empty() { parts.push(Part::Text(prompt)); }
+        if let Some(Value::Array(images)) = body.get("images") {
+            for img in images.iter().filter_map(|i| i.as_str()) {
+                parts.push(Part::Image { url: None, data: Some(img.to_string()), media_type: Some("image/png".into()) });
+            }
+        }
+        req.messages.push(Message { role: "user".into(), content: parts });
+    } else if let Some(Value::Array(messages)) = body.get("messages") {
+        let mut systems = Vec::new();
+        for m in messages {
+            let role = s(m.get("role"));
+            if role == "system" {
+                systems.push(s(m.get("content")));
+                continue;
+            }
+            if role == "tool" {
+                req.messages.push(Message {
+                    role: "tool".into(),
+                    content: vec![Part::ToolResult {
+                        tool_use_id: s(m.get("tool_name")),
+                        content: s(m.get("content")),
+                        is_error: false,
+                    }],
+                });
+                continue;
+            }
+            let mut parts = Vec::new();
+            let thinking = s(m.get("thinking"));
+            if role == "assistant" && !thinking.is_empty() {
+                parts.push(Part::Reasoning { text: thinking, opaque: None });
+            }
+            let content = s(m.get("content"));
+            if !content.is_empty() { parts.push(Part::Text(content)); }
+            if let Some(Value::Array(images)) = m.get("images") {
+                for img in images.iter().filter_map(|i| i.as_str()) {
+                    parts.push(Part::Image { url: None, data: Some(img.to_string()), media_type: Some("image/png".into()) });
+                }
+            }
+            if let Some(Value::Array(calls)) = m.get("tool_calls") {
+                for tc in calls {
+                    let f = tc.get("function").unwrap_or(tc);
+                    parts.push(Part::ToolUse {
+                        id: uid("call"),
+                        name: s(f.get("name")),
+                        input: f.get("arguments").cloned().unwrap_or_else(|| json!({})),
+                    });
+                }
+            }
+            req.messages.push(Message {
+                role: if role == "assistant" { "assistant".into() } else { "user".into() },
+                content: parts,
+            });
+        }
+        req.system = systems.into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join("\n\n");
+    }
+    req.tools = normalize_tools(body.get("tools"));
+    if let Some(opts) = body.get("options") {
+        req.temperature = opts.get("temperature").and_then(|v| v.as_f64()).or(req.temperature);
+        req.top_p = opts.get("top_p").and_then(|v| v.as_f64()).or(req.top_p);
+        req.max_tokens = opts.get("num_predict").and_then(|v| v.as_i64()).filter(|v| *v > 0);
+        req.stop = opts.get("stop").cloned().or(req.stop);
+        req.seed = opts.get("seed").cloned().or(req.seed);
+    }
+    if body.get("think").and_then(|v| v.as_bool()) == Some(true) {
+        req.reasoning_effort = Some("medium".into());
+    }
     req
 }
 
@@ -565,6 +833,7 @@ fn build_chat_payload(req: &CanonicalRequest, model: &str) -> Value {
         let mut texts = Vec::new();
         let mut images = Vec::new();
         let mut tool_uses = Vec::new();
+        let mut reasoning = String::new();
         for p in &m.content {
             match p {
                 Part::Text(t) => texts.push(t.clone()),
@@ -578,9 +847,10 @@ fn build_chat_payload(req: &CanonicalRequest, model: &str) -> Value {
                 Part::ToolResult { tool_use_id, content, .. } => {
                     messages.push(json!({"role":"tool","tool_call_id":tool_use_id,"content":content}));
                 }
+                Part::Reasoning { text, .. } => reasoning.push_str(text),
             }
         }
-        if texts.is_empty() && images.is_empty() && tool_uses.is_empty() {
+        if texts.is_empty() && images.is_empty() && tool_uses.is_empty() && reasoning.is_empty() {
             continue;
         }
         let mut msg = json!({"role": m.role});
@@ -598,6 +868,9 @@ fn build_chat_payload(req: &CanonicalRequest, model: &str) -> Value {
         }
         if !tool_uses.is_empty() {
             msg["tool_calls"] = Value::Array(tool_uses);
+        }
+        if !reasoning.is_empty() {
+            msg["reasoning_content"] = json!(reasoning);
         }
         messages.push(msg);
     }
@@ -653,6 +926,17 @@ fn build_responses_payload(req: &CanonicalRequest, model: &str) -> Value {
                 Part::ToolResult { tool_use_id, content, .. } => input.push(json!({
                     "type":"function_call_output","call_id":tool_use_id,"output":content
                 })),
+                Part::Reasoning { text, opaque } => {
+                    if let Some(item) = opaque {
+                        if s(item.get("type")) == "reasoning" {
+                            input.push(item.clone());
+                        } else if !text.is_empty() {
+                            input.push(json!({"type":"reasoning","summary":[{"type":"summary_text","text":text}]}));
+                        }
+                    } else if !text.is_empty() {
+                        input.push(json!({"type":"reasoning","summary":[{"type":"summary_text","text":text}]}));
+                    }
+                }
             }
         }
         if !parts.is_empty() {
@@ -667,6 +951,19 @@ fn build_responses_payload(req: &CanonicalRequest, model: &str) -> Value {
     if let Some(v) = req.top_p { out["top_p"] = json!(v); }
     if let Some(v) = req.max_tokens { out["max_output_tokens"] = json!(v); }
     if let Some(v) = &req.reasoning_effort { out["reasoning"] = json!({"effort": v}); }
+    if let Some(rf) = &req.response_format {
+        out["text"] = json!({"format": match s(rf.get("type")).as_str() {
+            "json_schema" => {
+                let js = rf.get("json_schema").cloned().unwrap_or(json!({}));
+                json!({"type":"json_schema",
+                    "name": js.get("name").cloned().unwrap_or(json!("response")),
+                    "schema": js.get("schema").cloned().unwrap_or(json!({})),
+                    "strict": js.get("strict").cloned().unwrap_or(json!(true))})
+            }
+            "json_object" => json!({"type":"json_object"}),
+            _ => json!({"type":"text"}),
+        }});
+    }
     if !req.tools.is_empty() {
         out["tools"] = Value::Array(
             req.tools
@@ -714,6 +1011,16 @@ fn build_anthropic_payload(req: &CanonicalRequest, model: &str) -> Value {
                     }
                     blocks.push(b);
                 }
+                Part::Reasoning { text, opaque } => {
+                    // Anthropic requires the original signature to replay
+                    // thinking; without it, drop rather than fabricate one.
+                    if let Some(block) = opaque {
+                        if matches!(s(block.get("type")).as_str(), "thinking" | "redacted_thinking") {
+                            blocks.push(block.clone());
+                        }
+                    }
+                    let _ = text;
+                }
                 _ => {}
             }
         }
@@ -742,6 +1049,19 @@ fn build_anthropic_payload(req: &CanonicalRequest, model: &str) -> Value {
     if let Some(v) = req.top_p { out["top_p"] = json!(v); }
     if let Some(stop) = &req.stop {
         out["stop_sequences"] = if stop.is_array() { stop.clone() } else { json!([stop]) };
+    }
+    if let Some(effort) = &req.reasoning_effort {
+        let budget = match effort.as_str() { "high" => 16000, "low" | "minimal" => 2048, _ => 8192 };
+        out["thinking"] = json!({"type":"enabled","budget_tokens":budget});
+        if out["max_tokens"].as_i64().unwrap_or(0) <= budget {
+            out["max_tokens"] = json!(budget + 4096);
+        }
+    }
+    if let Some(rf) = &req.response_format {
+        if s(rf.get("type")) == "json_schema" {
+            let schema = rf.get("json_schema").and_then(|j| j.get("schema")).cloned().unwrap_or(json!({}));
+            out["output_config"] = json!({"format":{"type":"json_schema","schema":schema}});
+        }
     }
     if !req.tools.is_empty() {
         out["tools"] = Value::Array(
@@ -824,6 +1144,9 @@ fn build_gemini_payload(req: &CanonicalRequest, _model: &str) -> Value {
                         "name": if tool_use_id.is_empty() { "tool" } else { tool_use_id },
                         "response": {"result": content}}
                 })),
+                Part::Reasoning { text, .. } if !text.is_empty() => {
+                    parts.push(json!({"text": text, "thought": true}))
+                }
                 _ => {}
             }
         }
@@ -854,6 +1177,22 @@ fn build_gemini_payload(req: &CanonicalRequest, _model: &str) -> Value {
             "stopSequences".into(),
             if stop.is_array() { stop.clone() } else { json!([stop]) },
         );
+    }
+    if let Some(rf) = &req.response_format {
+        match s(rf.get("type")).as_str() {
+            "json_schema" => {
+                gen.insert("responseMimeType".into(), json!("application/json"));
+                let schema = rf.get("json_schema").and_then(|j| j.get("schema")).cloned().unwrap_or(json!({}));
+                gen.insert("responseSchema".into(), sanitize_gemini_schema(&schema));
+            }
+            "json_object" => {
+                gen.insert("responseMimeType".into(), json!("application/json"));
+            }
+            _ => {}
+        }
+    }
+    if let Some(effort) = &req.reasoning_effort {
+        gen.insert("thinkingConfig".into(), json!({"thinkingLevel": effort.to_uppercase()}));
     }
     if !gen.is_empty() {
         out["generationConfig"] = Value::Object(gen);
@@ -913,6 +1252,7 @@ pub fn parse_upstream_response(adapter: &str, data: &Value, fallback_model: &str
             if v.is_empty() { fallback_model.to_string() } else { v }
         },
         text: String::new(),
+        reasoning: String::new(),
         tool_calls: Vec::new(),
         finish_reason: "stop".into(),
         usage: usage_of(data.get("usage").or_else(|| data.get("usageMetadata"))),
@@ -923,6 +1263,7 @@ pub fn parse_upstream_response(adapter: &str, data: &Value, fallback_model: &str
                 for b in blocks {
                     match s(b.get("type")).as_str() {
                         "text" => res.text.push_str(&s(b.get("text"))),
+                        "thinking" => res.reasoning.push_str(&s(b.get("thinking"))),
                         "tool_use" => {
                             let id = s(b.get("id"));
                             res.tool_calls.push(ToolCall {
@@ -948,6 +1289,13 @@ pub fn parse_upstream_response(adapter: &str, data: &Value, fallback_model: &str
             if let Some(Value::Array(output)) = data.get("output") {
                 for item in output {
                     match s(item.get("type")).as_str() {
+                        "reasoning" => {
+                            if let Some(Value::Array(summary)) = item.get("summary") {
+                                for part in summary {
+                                    res.reasoning.push_str(&s(part.get("text")));
+                                }
+                            }
+                        }
                         "message" => {
                             if let Some(Value::Array(cs)) = item.get("content") {
                                 for c in cs {
@@ -1000,7 +1348,9 @@ pub fn parse_upstream_response(adapter: &str, data: &Value, fallback_model: &str
                 cand.get("content").and_then(|c| c.get("parts"))
             {
                 for part in parts {
-                    if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
+                    if part.get("thought").and_then(|v| v.as_bool()) == Some(true) {
+                        res.reasoning.push_str(&s(part.get("text")));
+                    } else if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
                         res.text.push_str(t);
                     } else if let Some(fc) = part.get("functionCall") {
                         res.tool_calls.push(ToolCall {
@@ -1033,6 +1383,10 @@ pub fn parse_upstream_response(adapter: &str, data: &Value, fallback_model: &str
                 .unwrap_or(Value::Null);
             let msg = choice.get("message").cloned().unwrap_or(Value::Null);
             res.text = text_of(msg.get("content"));
+            res.reasoning = s(msg.get("reasoning_content"));
+            if res.reasoning.is_empty() {
+                res.reasoning = s(msg.get("reasoning"));
+            }
             if let Some(Value::Array(calls)) = msg.get("tool_calls") {
                 for tc in calls {
                     let f = tc.get("function").unwrap_or(tc);
@@ -1071,6 +1425,9 @@ pub fn build_client_response(format: ClientFormat, res: &CanonicalResponse, disp
     match format {
         ClientFormat::Anthropic => {
             let mut content: Vec<Value> = Vec::new();
+            if !res.reasoning.is_empty() {
+                content.push(json!({"type":"thinking","thinking":res.reasoning,"signature":""}));
+            }
             if !res.text.is_empty() {
                 content.push(json!({"type":"text","text":res.text}));
             }
@@ -1098,6 +1455,10 @@ pub fn build_client_response(format: ClientFormat, res: &CanonicalResponse, disp
         }
         ClientFormat::Responses => {
             let mut output: Vec<Value> = Vec::new();
+            if !res.reasoning.is_empty() {
+                output.push(json!({"type":"reasoning","id":uid("rs"),
+                    "summary":[{"type":"summary_text","text":res.reasoning}]}));
+            }
             if !res.text.is_empty() || res.tool_calls.is_empty() {
                 output.push(json!({
                     "type":"message","id":uid("msg"),"status":"completed","role":"assistant",
@@ -1126,6 +1487,9 @@ pub fn build_client_response(format: ClientFormat, res: &CanonicalResponse, disp
                 "role": "assistant",
                 "content": if res.text.is_empty() { Value::Null } else { json!(res.text) }
             });
+            if !res.reasoning.is_empty() {
+                message["reasoning_content"] = json!(res.reasoning);
+            }
             if !res.tool_calls.is_empty() {
                 message["tool_calls"] = Value::Array(
                     res.tool_calls
@@ -1147,17 +1511,94 @@ pub fn build_client_response(format: ClientFormat, res: &CanonicalResponse, disp
                           "total_tokens": usage.total_tokens}
             })
         }
+        ClientFormat::Gemini => {
+            let mut parts: Vec<Value> = Vec::new();
+            if !res.reasoning.is_empty() {
+                parts.push(json!({"text": res.reasoning, "thought": true}));
+            }
+            if !res.text.is_empty() || res.tool_calls.is_empty() {
+                parts.push(json!({"text": res.text}));
+            }
+            for tc in &res.tool_calls {
+                parts.push(json!({"functionCall":{"name":tc.name,
+                    "args": parse_json_or(&tc.arguments, json!({}))}}));
+            }
+            json!({
+                "candidates": [{
+                    "content": {"role":"model","parts":parts},
+                    "finishReason": match res.finish_reason.as_str() {
+                        "length" => "MAX_TOKENS",
+                        "content_filter" => "SAFETY",
+                        _ => "STOP",
+                    },
+                    "index": 0
+                }],
+                "usageMetadata": {"promptTokenCount": usage.prompt_tokens,
+                    "candidatesTokenCount": usage.completion_tokens,
+                    "totalTokenCount": usage.total_tokens},
+                "modelVersion": display_model,
+                "responseId": res.id
+            })
+        }
+        ClientFormat::OllamaChat | ClientFormat::OllamaGenerate => {
+            let done_reason = match res.finish_reason.as_str() {
+                "length" => "length",
+                _ => "stop",
+            };
+            let mut out = json!({
+                "model": display_model,
+                "created_at": crate::util::now_iso(),
+                "done": true,
+                "done_reason": done_reason,
+                "prompt_eval_count": usage.prompt_tokens,
+                "eval_count": usage.completion_tokens
+            });
+            if format == ClientFormat::OllamaGenerate {
+                out["response"] = json!(res.text);
+                if !res.reasoning.is_empty() {
+                    out["thinking"] = json!(res.reasoning);
+                }
+            } else {
+                let mut message = json!({"role":"assistant","content":res.text});
+                if !res.reasoning.is_empty() {
+                    message["thinking"] = json!(res.reasoning);
+                }
+                if !res.tool_calls.is_empty() {
+                    message["tool_calls"] = Value::Array(res.tool_calls.iter().map(|tc| json!({
+                        "function":{"name":tc.name,
+                            "arguments": parse_json_or(&tc.arguments, json!({}))}
+                    })).collect());
+                }
+                out["message"] = message;
+            }
+            out
+        }
     }
 }
 
 pub fn build_client_error(format: ClientFormat, status: u16, message: &str) -> Value {
+    let code = crate::features::error_code(status, message);
+    let ty = crate::features::error_type(status);
     match format {
         ClientFormat::Anthropic => json!({
             "type": "error",
-            "error": {"type": if status == 401 { "authentication_error" } else { "api_error" },
-                      "message": message}
+            "error": {"type": ty, "message": message, "code": code}
         }),
-        _ => json!({"error": {"message": message, "type": "api_error", "code": status, "param": null}}),
+        ClientFormat::Gemini => json!({"error": {
+            "code": status, "message": message,
+            "status": match status {
+                400 => "INVALID_ARGUMENT", 401 => "UNAUTHENTICATED",
+                403 => "PERMISSION_DENIED", 404 => "NOT_FOUND",
+                429 => "RESOURCE_EXHAUSTED", 503 => "UNAVAILABLE",
+                _ => "INTERNAL",
+            },
+            "errorCode": code
+        }}),
+        ClientFormat::OllamaChat | ClientFormat::OllamaGenerate => {
+            json!({"error": message, "errorCode": code})
+        }
+        _ => json!({"error": {"message": message, "type": ty, "code": status,
+                              "errorCode": code, "param": null}}),
     }
 }
 
@@ -1190,6 +1631,7 @@ pub fn parse_stream_event(adapter: &str, event_name: Option<&str>, data: &Value)
                 let delta = data.get("delta").cloned().unwrap_or(Value::Null);
                 match s(delta.get("type")).as_str() {
                     "text_delta" => out.push(Delta::Text(s(delta.get("text")))),
+                    "thinking_delta" => out.push(Delta::Reasoning(s(delta.get("thinking")))),
                     "input_json_delta" => out.push(Delta::Tool {
                         index: data.get("index").and_then(|v| v.as_i64()),
                         id: None,
@@ -1220,6 +1662,10 @@ pub fn parse_stream_event(adapter: &str, event_name: Option<&str>, data: &Value)
         },
         "responses" => match event_name {
             Some("response.output_text.delta") => out.push(Delta::Text(s(data.get("delta")))),
+            Some("response.reasoning_summary_text.delta")
+            | Some("response.reasoning_text.delta") => {
+                out.push(Delta::Reasoning(s(data.get("delta"))))
+            }
             Some("response.output_item.added") => {
                 let item = data.get("item").cloned().unwrap_or(Value::Null);
                 if s(item.get("type")) == "function_call" {
@@ -1281,7 +1727,12 @@ pub fn parse_stream_event(adapter: &str, event_name: Option<&str>, data: &Value)
                 .unwrap_or(Value::Null);
             if let Some(Value::Array(parts)) = cand.get("content").and_then(|c| c.get("parts")) {
                 for part in parts {
-                    if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
+                    if part.get("thought").and_then(|v| v.as_bool()) == Some(true) {
+                        let t = s(part.get("text"));
+                        if !t.is_empty() {
+                            out.push(Delta::Reasoning(t));
+                        }
+                    } else if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
                         if !t.is_empty() {
                             out.push(Delta::Text(t.to_string()));
                         }
@@ -1317,6 +1768,11 @@ pub fn parse_stream_event(adapter: &str, event_name: Option<&str>, data: &Value)
             // openai-chat chunk
             if let Some(choice) = data.get("choices").and_then(|c| c.get(0)) {
                 let delta = choice.get("delta").cloned().unwrap_or(Value::Null);
+                let reasoning = s(delta.get("reasoning_content"));
+                let reasoning = if reasoning.is_empty() { s(delta.get("reasoning")) } else { reasoning };
+                if !reasoning.is_empty() {
+                    out.push(Delta::Reasoning(reasoning));
+                }
                 let content = text_of(delta.get("content"));
                 if !content.is_empty() {
                     out.push(Delta::Text(content));
@@ -1374,6 +1830,7 @@ pub struct ClientStreamWriter {
     id: String,
     created: i64,
     pub text: String,
+    pub reasoning: String,
     tools: BTreeMap<String, ToolState>,
     next_tool_index: i64,
     seq: i64,
@@ -1391,10 +1848,11 @@ impl ClientStreamWriter {
             id: match format {
                 ClientFormat::Anthropic => uid("msg"),
                 ClientFormat::Responses => uid("resp"),
-                ClientFormat::Chat => uid("chatcmpl"),
+                _ => uid("chatcmpl"),
             },
             created: now_unix(),
             text: String::new(),
+            reasoning: String::new(),
             tools: BTreeMap::new(),
             next_tool_index: 0,
             seq: 0,
@@ -1421,6 +1879,44 @@ impl ClientStreamWriter {
                 "choices": [{"index":0,"delta":delta,"finish_reason":finish_reason}]
             }),
         )
+    }
+
+    fn gemini_chunk(&self, parts: Vec<Value>, finish: Option<&str>, usage: Option<&Usage>) -> String {
+        let mut candidate = json!({"content":{"role":"model","parts":parts},"index":0});
+        if let Some(f) = finish {
+            candidate["finishReason"] = json!(f);
+        }
+        let mut obj = json!({"candidates":[candidate],"modelVersion":self.model,"responseId":self.id});
+        if let Some(u) = usage {
+            obj["usageMetadata"] = json!({"promptTokenCount":u.prompt_tokens,
+                "candidatesTokenCount":u.completion_tokens,"totalTokenCount":u.total_tokens});
+        }
+        Self::frame(None, &obj)
+    }
+
+    fn ollama_chunk(&self, text: &str, thinking: &str, done: bool, usage: Option<&Usage>) -> String {
+        let mut obj = json!({"model":self.model,"created_at":crate::util::now_iso(),"done":done});
+        if self.format == ClientFormat::OllamaGenerate {
+            obj["response"] = json!(text);
+            if !thinking.is_empty() { obj["thinking"] = json!(thinking); }
+        } else {
+            let mut message = json!({"role":"assistant","content":text});
+            if !thinking.is_empty() { message["thinking"] = json!(thinking); }
+            if done && !self.tools.is_empty() {
+                message["tool_calls"] = Value::Array(self.tools.values().map(|t| json!({
+                    "function":{"name":t.name,"arguments":parse_json_or(&t.args, json!({}))}
+                })).collect());
+            }
+            obj["message"] = message;
+        }
+        if done {
+            obj["done_reason"] = json!("stop");
+            if let Some(u) = usage {
+                obj["prompt_eval_count"] = json!(u.prompt_tokens);
+                obj["eval_count"] = json!(u.completion_tokens);
+            }
+        }
+        format!("{obj}\n")
     }
 
     fn response_object(&self, status: &str, usage: Option<&Usage>) -> Value {
@@ -1480,6 +1976,9 @@ impl ClientStreamWriter {
             ClientFormat::Chat => {
                 vec![self.chat_chunk(json!({"role":"assistant","content":""}), None)]
             }
+            ClientFormat::Gemini | ClientFormat::OllamaChat | ClientFormat::OllamaGenerate => {
+                Vec::new()
+            }
         }
     }
 
@@ -1529,6 +2028,46 @@ impl ClientStreamWriter {
     pub fn delta(&mut self, d: &Delta) -> Vec<String> {
         let mut frames = Vec::new();
         match d {
+            Delta::Reasoning(text) if !text.is_empty() => {
+                self.reasoning.push_str(text);
+                match self.format {
+                    ClientFormat::Chat => frames.push(
+                        self.chat_chunk(json!({"reasoning_content": text}), None),
+                    ),
+                    ClientFormat::Gemini => frames.push(
+                        self.gemini_chunk(vec![json!({"text":text,"thought":true})], None, None),
+                    ),
+                    ClientFormat::OllamaChat | ClientFormat::OllamaGenerate => {
+                        frames.push(self.ollama_chunk("", text, false, None))
+                    }
+                    ClientFormat::Anthropic => {
+                        if self.anthropic_block_kind != Some("thinking") {
+                            self.close_anthropic_block(&mut frames);
+                            self.anthropic_block += 1;
+                            self.anthropic_block_kind = Some("thinking");
+                            frames.push(Self::frame(
+                                Some("content_block_start"),
+                                &json!({"type":"content_block_start","index":self.anthropic_block,
+                                    "content_block":{"type":"thinking","thinking":""}}),
+                            ));
+                        }
+                        frames.push(Self::frame(
+                            Some("content_block_delta"),
+                            &json!({"type":"content_block_delta","index":self.anthropic_block,
+                                "delta":{"type":"thinking_delta","thinking":text}}),
+                        ));
+                    }
+                    ClientFormat::Responses => {
+                        let seq = self.seq; self.seq += 1;
+                        frames.push(Self::frame(
+                            Some("response.reasoning_summary_text.delta"),
+                            &json!({"type":"response.reasoning_summary_text.delta",
+                                "sequence_number":seq,"item_id":format!("{}_rs", self.id),
+                                "output_index":0,"summary_index":0,"delta":text}),
+                        ));
+                    }
+                }
+            }
             Delta::Text(text) if !text.is_empty() => {
                 self.text.push_str(text);
                 match self.format {
@@ -1572,6 +2111,12 @@ impl ClientStreamWriter {
                             &json!({"type":"response.output_text.delta","sequence_number":seq,
                                 "item_id":format!("{}_msg", self.id),"output_index":0,
                                 "content_index":0,"delta":text})));
+                    }
+                    ClientFormat::Gemini => frames.push(
+                        self.gemini_chunk(vec![json!({"text":text})], None, None),
+                    ),
+                    ClientFormat::OllamaChat | ClientFormat::OllamaGenerate => {
+                        frames.push(self.ollama_chunk(text, "", false, None))
                     }
                 }
             }
@@ -1673,6 +2218,13 @@ impl ClientStreamWriter {
                             ));
                         }
                     }
+                    ClientFormat::Gemini => {
+                        // Gemini streams whole functionCall parts; emit on
+                        // completion in finish() to avoid partial args.
+                    }
+                    ClientFormat::OllamaChat | ClientFormat::OllamaGenerate => {
+                        // Ollama tool_calls ride the final done chunk.
+                    }
                 }
             }
             _ => {}
@@ -1693,6 +2245,25 @@ impl ClientStreamWriter {
             ClientFormat::Chat => {
                 frames.push(self.chat_chunk(json!({}), Some(&reason)));
                 frames.push("data: [DONE]\n\n".to_string());
+            }
+            ClientFormat::Gemini => {
+                let mut parts: Vec<Value> = Vec::new();
+                for t in self.tools.values() {
+                    parts.push(json!({"functionCall":{"name":t.name,
+                        "args":parse_json_or(&t.args, json!({}))}}));
+                }
+                if parts.is_empty() && self.text.is_empty() && self.reasoning.is_empty() {
+                    parts.push(json!({"text":""}));
+                }
+                let finish = match reason.as_str() {
+                    "length" => "MAX_TOKENS",
+                    "content_filter" => "SAFETY",
+                    _ => "STOP",
+                };
+                frames.push(self.gemini_chunk(parts, Some(finish), usage));
+            }
+            ClientFormat::OllamaChat | ClientFormat::OllamaGenerate => {
+                frames.push(self.ollama_chunk("", "", true, usage));
             }
             ClientFormat::Anthropic => {
                 if self.anthropic_block_kind.is_none() && self.text.is_empty() && self.tools.is_empty() {
@@ -1801,6 +2372,13 @@ impl ClientStreamWriter {
                 Self::frame(None, &json!({"error":{"message":message,"type":"api_error"}})),
                 "data: [DONE]\n\n".to_string(),
             ],
+            ClientFormat::Gemini => vec![Self::frame(
+                None,
+                &json!({"error":{"code":502,"message":message,"status":"INTERNAL"}}),
+            )],
+            ClientFormat::OllamaChat | ClientFormat::OllamaGenerate => {
+                vec![format!("{}\n", json!({"error":message}))]
+            }
         }
     }
 }
@@ -1927,6 +2505,117 @@ mod tests {
         assert!(all.contains("exec_command"), "{all}");
         assert!(all.contains("response.completed"), "{all}");
         assert!(all.contains("call_1"), "{all}");
+    }
+
+    #[test]
+    fn gemini_inbound_parse_and_response() {
+        let req = parse_client_request(
+            ClientFormat::Gemini,
+            &json!({"systemInstruction":{"parts":[{"text":"be terse"}]},
+                    "contents":[
+                        {"role":"user","parts":[{"text":"hi"}]},
+                        {"role":"model","parts":[{"text":"thinking","thought":true},
+                                                 {"functionCall":{"name":"exec","args":{"cmd":"ls"}}}]},
+                        {"role":"user","parts":[{"functionResponse":{"name":"exec",
+                            "response":{"result":"file.txt"}}}]}
+                    ],
+                    "generationConfig":{"temperature":0.5,"maxOutputTokens":99,
+                        "responseMimeType":"application/json",
+                        "responseSchema":{"type":"object","properties":{"a":{"type":"integer"}}}},
+                    "tools":[{"functionDeclarations":[{"name":"exec","description":"run",
+                        "parameters":{"type":"object","properties":{}}}]}]}),
+        );
+        assert_eq!(req.system, "be terse");
+        assert_eq!(req.max_tokens, Some(99));
+        assert_eq!(req.tools.len(), 1);
+        assert_eq!(req.response_format.as_ref().unwrap()["type"], "json_schema");
+        let chat = build_upstream_payload("openai-chat", &req, "m");
+        let messages = chat["messages"].as_array().unwrap();
+        assert!(messages.iter().any(|m| m["reasoning_content"] == "thinking"));
+        assert!(messages.iter().any(|m| m["role"] == "tool" && m["content"] == "file.txt"));
+    }
+
+    #[test]
+    fn ollama_inbound_parse_and_response() {
+        let req = parse_client_request(
+            ClientFormat::OllamaChat,
+            &json!({"model":"mock/mock-model","messages":[
+                        {"role":"system","content":"sys"},
+                        {"role":"assistant","content":"","thinking":"hmm",
+                         "tool_calls":[{"function":{"name":"exec","arguments":{"cmd":"ls"}}}]},
+                        {"role":"tool","content":"out","tool_name":"exec"},
+                        {"role":"user","content":"next"}],
+                    "options":{"temperature":0.1,"num_predict":50},
+                    "format":{"type":"object","properties":{}}}),
+        );
+        assert_eq!(req.system, "sys");
+        assert_eq!(req.max_tokens, Some(50));
+        assert_eq!(req.response_format.as_ref().unwrap()["type"], "json_schema");
+        let gen = parse_client_request(
+            ClientFormat::OllamaGenerate,
+            &json!({"model":"m","system":"s","prompt":"hello","format":"json"}),
+        );
+        assert_eq!(gen.response_format.as_ref().unwrap()["type"], "json_object");
+        let mut writer = ClientStreamWriter::new(ClientFormat::OllamaGenerate, "mock/mock-model");
+        let mut frames = writer.delta(&Delta::Text("hi".into()));
+        frames.extend(writer.finish(Some("stop"), None));
+        let all = frames.join("");
+        assert!(all.contains("\"response\":\"hi\""), "{all}");
+        assert!(all.contains("\"done\":true"), "{all}");
+    }
+
+    #[test]
+    fn reasoning_carry_over_all_dialects() {
+        // Responses reasoning item survives verbatim to a Responses upstream
+        // and as reasoning_content to a Chat upstream.
+        let body = json!({"model":"m","input":[
+            {"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"plan"}],
+             "encrypted_content":"opaque"},
+            {"type":"message","role":"user","content":[{"type":"input_text","text":"go"}]}]});
+        let req = parse_client_request(ClientFormat::Responses, &body);
+        let responses = build_upstream_payload("responses", &req, "m");
+        assert_eq!(responses["input"][0]["type"], "reasoning");
+        assert_eq!(responses["input"][0]["encrypted_content"], "opaque");
+        let chat = build_upstream_payload("openai-chat", &req, "m");
+        assert!(chat["messages"].as_array().unwrap()
+            .iter().any(|m| m["reasoning_content"] == "plan"));
+        // Anthropic thinking needs its signature to replay.
+        let req = parse_client_request(
+            ClientFormat::Anthropic,
+            &json!({"model":"m","max_tokens":10,"messages":[
+                {"role":"assistant","content":[
+                    {"type":"thinking","thinking":"deep","signature":"sig123"},
+                    {"type":"text","text":"answer"}]},
+                {"role":"user","content":"next"}]}),
+        );
+        let anthropic = build_upstream_payload("anthropic", &req, "m");
+        assert_eq!(anthropic["messages"][0]["content"][0]["signature"], "sig123");
+    }
+
+    #[test]
+    fn structured_output_conversions() {
+        let rf = json!({"type":"json_schema","json_schema":{"name":"x","strict":true,
+            "schema":{"type":"object","properties":{"a":{"type":"integer"}}}}});
+        let req = parse_client_request(
+            ClientFormat::Chat,
+            &json!({"model":"m","messages":[{"role":"user","content":"hi"}],
+                    "response_format": rf}),
+        );
+        let responses = build_upstream_payload("responses", &req, "m");
+        assert_eq!(responses["text"]["format"]["type"], "json_schema");
+        assert_eq!(responses["text"]["format"]["name"], "x");
+        let anthropic = build_upstream_payload("anthropic", &req, "m");
+        assert_eq!(anthropic["output_config"]["format"]["type"], "json_schema");
+        let gemini = build_upstream_payload("gemini", &req, "m");
+        assert_eq!(gemini["generationConfig"]["responseMimeType"], "application/json");
+        assert!(gemini["generationConfig"]["responseSchema"].is_object());
+        // Responses text.format parses back to canonical.
+        let req2 = parse_client_request(
+            ClientFormat::Responses,
+            &json!({"model":"m","input":"hi","text":{"format":
+                {"type":"json_schema","name":"y","schema":{"type":"object"}}}}),
+        );
+        assert_eq!(req2.response_format.unwrap()["json_schema"]["name"], "y");
     }
 
     #[test]

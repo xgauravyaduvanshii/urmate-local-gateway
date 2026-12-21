@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Client matrix — Urmate Local Gateway</title>
+<link rel="stylesheet" href="style.css"></head>
+<body><header class="top"><a href="index.html">Urmate Local Gateway</a>
+<nav><a href="guides.html">Guides</a><a href="api.html">API</a><a href="clients.html">Clients</a></nav></header>
+<main><h1>Client matrix</h1>
+<p>Generated from <code>bridges/clients.json</code>. Gateway:
+<code>http://127.0.0.1:20200</code>, OpenAI base <code>http://127.0.0.1:20200/v1</code>.</p>
+<div class="card"><table><thead><tr><th>Client</th><th>Status</th><th>Protocol</th>
+<th>Config</th><th>Snapshot/restore</th></tr></thead><tbody>
+<tr><td>Codex</td><td>supported</td><td>OpenAI Responses + Chat</td><td><code>~/.codex/config.toml</code></td><td>snapshot + restore (see bridges/codex/README.md)</td></tr>
+<tr><td>Claude Code</td><td>supported</td><td>Anthropic Messages</td><td><code>~/.claude/settings.json (env)</code></td><td>snapshot + restore (see bridges/claude-code/README.md)</td></tr>
+<tr><td>Claude Desktop</td><td>supported</td><td>Anthropic Messages (gateway profile)</td><td><code>app config library (profile)</code></td><td>snapshot + restore (see bridges/claude-desktop/README.md)</td></tr>
+<tr><td>Cursor</td><td>supported</td><td>OpenAI Chat</td><td><code>Settings &gt; Models &gt; OpenAI API Key + Base URL override</code></td><td>snapshot + restore (see bridges/cursor/README.md)</td></tr>
+<tr><td>Cline</td><td>supported</td><td>OpenAI Chat (OpenAI Compatible provider)</td><td><code>VS Code extension settings</code></td><td>snapshot + restore (see bridges/cline/README.md)</td></tr>
+<tr><td>Continue</td><td>supported</td><td>OpenAI Chat</td><td><code>~/.continue/config.yaml</code></td><td>snapshot + restore (see bridges/continue/README.md)</td></tr>
+<tr><td>Aider</td><td>supported</td><td>OpenAI Chat</td><td><code>~/.aider.conf.yml or env</code></td><td>snapshot + restore (see bridges/aider/README.md)</td></tr>
+<tr><td>OpenCode</td><td>supported</td><td>OpenAI Chat</td><td><code>~/.config/opencode/opencode.json</code></td><td>snapshot + restore (see bridges/opencode/README.md)</td></tr>
+<tr><td>GitHub Copilot (CLI / VS Code BYOK)</td><td>supported</td><td>OpenAI Chat</td><td><code>VS Code language-model provider settings</code></td><td>snapshot + restore (see bridges/copilot/README.md)</td></tr>
+<tr><td>Grok Build</td><td>supported</td><td>OpenAI Chat</td><td><code>~/.grok/config.toml (model registration)</code></td><td>snapshot + restore (see bridges/grok/README.md)</td></tr>
+<tr><td>Antigravity</td><td>supported</td><td>OpenAI Chat</td><td><code>app settings &gt; custom model endpoint</code></td><td>snapshot + restore (see bridges/antigravity/README.md)</td></tr>
+<tr><td>ChatGPT Desktop</td><td>experimental</td><td>OpenAI Chat (experimental shim)</td><td><code>app profile (experimental)</code></td><td>snapshot + restore (see bridges/chatgpt-desktop/README.md)</td></tr>
+</tbody></table></div>
+<p>Templates live in <code>bridges/&lt;id&gt;/</code> in the repository.</p></main>
+<footer>MIT © Gaurav Kumar Yadav · <a href="https://urmate.tech">urmate.tech</a></footer>
+</body></html>
