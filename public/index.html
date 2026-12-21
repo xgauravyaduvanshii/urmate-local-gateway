@@ -1,0 +1,110 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Urmate Local Gateway</title>
+<meta name="description" content="Urmate Local Gateway — a local AI gateway dashboard by Gaurav Kumar Yadav, FlyingDarkDev.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%236366f1'/%3E%3Cstop offset='1' stop-color='%23a855f7'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='64' height='64' rx='14' fill='url(%23g)'/%3E%3Cpath d='M20 16v18a12 12 0 0 0 24 0V16h-8v18a4 4 0 0 1-8 0V16z' fill='white'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div class="app">
+  <!-- ── Sidebar ─────────────────────────────────────────────── -->
+  <aside class="sidebar" id="sidebar">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 64 64" width="22" height="22"><path d="M20 14v20a12 12 0 0 0 24 0V14h-9v20a3 3 0 0 1-6 0V14z" fill="#fff"/></svg>
+      </div>
+      <div class="brand-text">
+        <div class="brand-name">Urmate</div>
+        <div class="brand-sub">Local Gateway</div>
+      </div>
+      <span class="version-pill" id="versionPill">v1.0</span>
+    </div>
+
+    <div class="workspace-card">
+      <span class="ws-dot" aria-hidden="true"></span>
+      <div class="ws-text">
+        <div class="ws-name">local-workspace</div>
+        <div class="ws-host" id="wsHost">localhost</div>
+      </div>
+      <span class="ws-chevron" aria-hidden="true">⌄</span>
+    </div>
+
+    <nav class="nav" id="mainNav" aria-label="Primary">
+      <a href="#overview"   data-page="overview"   class="nav-item"><span class="nav-icon" data-icon="grid"></span>Overview</a>
+      <a href="#providers"  data-page="providers"  class="nav-item"><span class="nav-icon" data-icon="layers"></span>Providers<span class="nav-badge" id="navProviderCount" hidden></span></a>
+      <a href="#models"     data-page="models"     class="nav-item"><span class="nav-icon" data-icon="cube"></span>Models<span class="nav-badge muted" id="navModelCount" hidden></span></a>
+      <a href="#playground" data-page="playground" class="nav-item"><span class="nav-icon" data-icon="flask"></span>Playground</a>
+      <a href="#keys"       data-page="keys"       class="nav-item"><span class="nav-icon" data-icon="key"></span>API Keys</a>
+      <a href="#logs"       data-page="logs"       class="nav-item"><span class="nav-icon" data-icon="list"></span>Logs</a>
+      <a href="#settings"   data-page="settings"   class="nav-item"><span class="nav-icon" data-icon="gear"></span>Settings</a>
+    </nav>
+
+    <div class="sidebar-spacer"></div>
+
+    <div class="gateway-card" id="gatewayCard">
+      <div class="gateway-title">Gateway Status</div>
+      <div class="gateway-status"><span class="status-dot pending" id="statusDot"></span><span id="statusText">Checking…</span></div>
+      <div class="gateway-meta" id="statusMeta">Connecting to the local API</div>
+      <div class="gateway-bar"><span id="statusBar"></span></div>
+      <div class="gateway-foot"><span id="statusLatency">—</span><span id="statusMode"></span></div>
+    </div>
+
+    <footer class="sidebar-footer">
+      <div class="footer-by">by <strong>Gaurav Kumar Yadav</strong><br><span>FlyingDarkDev</span></div>
+      <div class="footer-links">
+        <a href="https://urmate.tech" target="_blank" rel="noopener">urmate.tech</a>
+        <a href="https://github.com/xgauravyaduvanshii" target="_blank" rel="noopener">GitHub</a>
+      </div>
+    </footer>
+  </aside>
+
+  <!-- ── Main ────────────────────────────────────────────────── -->
+  <main class="main">
+    <header class="topbar">
+      <button class="icon-btn menu-btn" id="menuBtn" aria-label="Toggle navigation">☰</button>
+      <div class="topbar-titles">
+        <h1 id="pageTitle">Overview</h1>
+        <p id="pageSubtitle">Local gateway status and API activity at a glance</p>
+      </div>
+      <div class="topbar-actions">
+        <label class="search-box">
+          <span data-icon="search" class="search-icon"></span>
+          <input id="globalSearch" type="search" placeholder="Search models, providers, logs…" autocomplete="off">
+          <kbd>⌘K</kbd>
+        </label>
+        <button class="btn btn-ghost" id="refreshBtn" title="Refresh data"><span data-icon="refresh"></span><span class="btn-label">Refresh</span></button>
+        <button class="btn btn-primary" id="topActionBtn">+ Add Provider</button>
+      </div>
+    </header>
+
+    <div class="demo-banner" id="demoBanner" hidden>
+      <span class="demo-banner-icon" aria-hidden="true">◐</span>
+      <div>
+        <strong>Gateway API offline — showing demo data.</strong>
+        <span>Start the Urmate Local Gateway server, then refresh. Changes you make here are simulated locally and are not saved.</span>
+      </div>
+      <button class="btn btn-small btn-ghost" id="demoRetryBtn">Retry connection</button>
+    </div>
+
+    <section id="page" class="page" aria-live="polite">
+      <div class="loading-state"><span class="spinner"></span>Loading gateway data…</div>
+    </section>
+
+    <footer class="page-footer">
+      Urmate Local Gateway · by Gaurav Kumar Yadav · FlyingDarkDev ·
+      <a href="https://urmate.tech" target="_blank" rel="noopener">urmate.tech</a> ·
+      <a href="https://github.com/xgauravyaduvanshii" target="_blank" rel="noopener">github.com/xgauravyaduvanshii</a>
+    </footer>
+  </main>
+</div>
+
+<div id="drawerRoot"></div>
+<div id="modalRoot"></div>
+<div id="toastRoot" class="toast-root" aria-live="polite"></div>
+
+<script src="app.js"></script>
+</body>
+</html>

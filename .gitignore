@@ -1,0 +1,8 @@
+node_modules/
+.urmate-gateway/
+config.json
+usage.json
+*.log
+.env
+.DS_Store
+generated/
