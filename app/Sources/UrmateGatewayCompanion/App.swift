@@ -8,7 +8,9 @@
 import AppKit
 import ServiceManagement
 import SwiftUI
+#if canImport(UrmateGatewayCore)
 import UrmateGatewayCore
+#endif
 import UserNotifications
 #if canImport(WidgetKit)
 import WidgetKit
