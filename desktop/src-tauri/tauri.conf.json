@@ -4,40 +4,82 @@
   "version": "0.3.0",
   "identifier": "tech.urmate.gateway",
   "build": {
-    "frontendDist": "../../dashboard/dist",
-    "beforeBuildCommand": "npm --prefix ../../dashboard run build"
+    "beforeBuildCommand": "npm --prefix ../../dashboard run build",
+    "frontendDist": "../../dashboard/dist"
   },
   "app": {
     "windows": [
       {
-        "label": "main",
-        "title": "Urmate Local Gateway",
-        "url": "http://127.0.0.1:20200",
-        "width": 1280,
         "height": 860,
+        "label": "main",
+        "minHeight": 600,
         "minWidth": 900,
-        "minHeight": 600
+        "title": "Urmate Local Gateway",
+        "url": "about:blank",
+        "width": 1280
       }
     ],
-    "security": { "csp": "default-src 'self' http://127.0.0.1:20200; connect-src 'self' http://127.0.0.1:20200 ws://127.0.0.1:20200; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'" }
+    "security": {
+      "csp": "default-src 'self' http://127.0.0.1:20200; connect-src 'self' http://127.0.0.1:20200 ws://127.0.0.1:20200; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'"
+    }
   },
   "bundle": {
     "active": true,
     "targets": "all",
+    "createUpdaterArtifacts": false,
     "publisher": "Gaurav Kumar Yadav",
+    "copyright": "Copyright \u00a9 Gaurav Kumar Yadav. MIT License.",
     "homepage": "https://urmate.tech",
-    "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.icns", "icons/icon.ico"],
-    "externalBin": ["binaries/ulg"],
-    "macOS": { "minimumSystemVersion": "11.0" },
-    "windows": { "certificateThumbprint": null, "digestAlgorithm": "sha256" },
-    "linux": { "deb": { "depends": ["libwebkit2gtk-4.1-0", "libgtk-3-0"] } }
-  },
-  "plugins": {
-    "updater": {
-      "active": true,
-      "endpoints": ["https://github.com/xgauravyaduvanshii/urmate-local-gateway/releases/latest/download/latest.json"],
-      "pubkey": "REPLACE_WITH_TAURI_UPDATER_PUBLIC_KEY",
-      "dialog": false
+    "category": "DeveloperTool",
+    "shortDescription": "Local AI provider gateway with dashboard, tray and CLI",
+    "longDescription": "Urmate Local Gateway by Gaurav Kumar Yadav (urmate.tech): one local endpoint on 127.0.0.1:20200 for your AI providers, with a Svelte dashboard, system tray, supervised gateway sidecar and the ulg CLI. MIT licensed.",
+    "icon": [
+      "icons/32x32.png",
+      "icons/64x64.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "externalBin": [
+      "binaries/ulg",
+      "binaries/ulg-helper"
+    ],
+    "macOS": {
+      "hardenedRuntime": true,
+      "minimumSystemVersion": "11.0",
+      "signingIdentity": null
+    },
+    "windows": {
+      "certificateThumbprint": null,
+      "digestAlgorithm": "sha256",
+      "nsis": {
+        "installMode": "currentUser"
+      },
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper"
+      }
+    },
+    "linux": {
+      "appimage": {
+        "bundleMediaFramework": false
+      },
+      "deb": {
+        "depends": [
+          "libwebkit2gtk-4.1-0",
+          "libgtk-3-0",
+          "libayatana-appindicator3-1"
+        ]
+      },
+      "rpm": {
+        "depends": [
+          "webkit2gtk4.1",
+          "gtk3",
+          "libayatana-appindicator-gtk3"
+        ]
+      }
     }
-  }
+  },
+  "plugins": {}
 }

@@ -1,0 +1,5 @@
+target/
+src-tauri/gen/
+src-tauri/binaries/ulg-*
+src-tauri/binaries/ulg-helper-*
+src-tauri/tauri.updater.conf.json

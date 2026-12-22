@@ -1,5 +1,8 @@
 # Icons
 
-Generated, not hand-drawn: `cargo tauri icon assets/logo.svg --output desktop/src-tauri/icons`
-produces 32x32.png, 128x128.png, 128x128@2x.png, icon.icns and icon.ico
-referenced by tauri.conf.json. Regenerate after any logo change.
+Generated from the logo design (`assets/logo.svg`) by
+`python3 desktop/scripts/generate-icons.py` (Pillow): 32/64/128/256/512/
+1024px PNGs, multi-size `icon.ico`, and `icon.icns`, referenced by
+`tauri.conf.json`. The same set is mirrored to `assets/icons/`, and the
+macOS companion's `AppIcon.appiconset` is generated alongside.
+Regenerate after any logo change; do not hand-edit.

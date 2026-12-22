@@ -1,0 +1,278 @@
+name: Desktop Release
+# Urmate Local Gateway desktop installers + macOS companion.
+# MIT (c) Gaurav Kumar Yadav, urmate.tech
+#
+# Tag v* (or manual dispatch) -> Tauri bundles per platform:
+#   macOS   .dmg (+ .app)          aarch64 + x86_64
+#   Windows .msi + NSIS .exe       x86_64
+#   Linux   .AppImage + .deb + .rpm x86_64
+# plus the Swift menu-bar companion + WidgetKit widget (.app zip),
+# native-helper tests, and (on tags) a GitHub release with latest.json
+# for the Tauri updater.
+#
+# Signing is OPTIONAL and secret-driven; without secrets every artifact
+# is an unsigned developer build and the release notes say so:
+#   vars.TAURI_UPDATER_PUBKEY + secrets.TAURI_SIGNING_PRIVATE_KEY[_PASSWORD]
+#       -> signed updater artifacts + populated latest.json
+#   secrets.APPLE_CERTIFICATE[_PASSWORD], APPLE_SIGNING_IDENTITY,
+#   APPLE_ID, APPLE_PASSWORD, APPLE_TEAM_ID
+#       -> Developer ID signing + notarization for the .dmg
+#   Windows Authenticode: set bundle.windows.certificateThumbprint in
+#       tauri.conf.json on a self-hosted runner with the cert installed,
+#       or sign the .msi/.exe after download.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version label for artifacts (e.g. v0.3.0)"
+        required: false
+        default: "dev"
+      publish:
+        description: "Publish a GitHub release (tags only; dispatch builds artifacts)"
+        type: boolean
+        required: false
+        default: false
+permissions:
+  contents: write
+concurrency:
+  group: desktop-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  native:
+    name: Native helper tests
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native
+      - run: cargo test --manifest-path native/Cargo.toml
+
+  desktop:
+    name: Desktop ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            target: aarch64-apple-darwin
+            bundles: app,dmg
+            ext: ""
+          - os: macos-14
+            target: x86_64-apple-darwin
+            bundles: app,dmg
+            ext: ""
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bundles: msi,nsis
+            ext: ".exe"
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            bundles: appimage,deb,rpm
+            ext: ""
+    steps:
+      - uses: actions/checkout@v4
+      - name: Privacy & branding scan
+        shell: bash
+        run: bash scripts/privacy-scan.sh
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: dashboard/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            crates
+            native
+            desktop/src-tauri
+          key: ${{ matrix.target }}
+      - name: Install Linux bundling dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
+            librsvg2-dev patchelf rpm file
+      - name: Build dashboard
+        shell: bash
+        run: |
+          cd dashboard
+          npm ci --no-audit --no-fund || npm install --no-audit --no-fund
+          npm run build
+      - name: Build gateway + native helper sidecars (${{ matrix.target }})
+        shell: bash
+        run: |
+          cargo build --release --manifest-path crates/gateway/Cargo.toml --target ${{ matrix.target }}
+          cargo build --release --manifest-path native/Cargo.toml --target ${{ matrix.target }}
+          mkdir -p desktop/src-tauri/binaries
+          cp "crates/gateway/target/${{ matrix.target }}/release/ulg${{ matrix.ext }}" \
+             "desktop/src-tauri/binaries/ulg-${{ matrix.target }}${{ matrix.ext }}"
+          cp "native/target/${{ matrix.target }}/release/ulg-helper${{ matrix.ext }}" \
+             "desktop/src-tauri/binaries/ulg-helper-${{ matrix.target }}${{ matrix.ext }}"
+          ls -la desktop/src-tauri/binaries
+      - name: Desktop unit tests (Linux)
+        if: runner.os == 'Linux'
+        run: cargo test --manifest-path desktop/src-tauri/Cargo.toml
+      - name: Inject updater config (signed builds only)
+        id: updater
+        shell: bash
+        env:
+          TAURI_UPDATER_PUBKEY: ${{ vars.TAURI_UPDATER_PUBKEY }}
+        run: |
+          ARGS="$(python3 desktop/scripts/inject-updater-config.py)"
+          echo "args=$ARGS" >> "$GITHUB_OUTPUT"
+          if [ -n "$ARGS" ]; then
+            echo "Updater signing configured; signed updater artifacts will be produced."
+          else
+            echo "No TAURI_UPDATER_PUBKEY variable set; building unsigned without updater artifacts."
+          fi
+      - name: Export signing env (only when secrets are present)
+        shell: bash
+        env:
+          IN_TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          IN_TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          IN_APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          IN_APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          IN_APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          IN_APPLE_ID: ${{ secrets.APPLE_ID }}
+          IN_APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          IN_APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          # Empty signing env vars make the Tauri bundler attempt signing
+          # and fail; only export the ones the owner actually configured.
+          for name in TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD \
+                      APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD \
+                      APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+            value="$(printenv "IN_$name" || true)"
+            if [ -n "$value" ]; then
+              echo "::add-mask::$value"
+              {
+                echo "$name<<EOF_SIGNING"
+                echo "$value"
+                echo "EOF_SIGNING"
+              } >> "$GITHUB_ENV"
+              echo "signing env present: $name"
+            fi
+          done
+      - name: Build Tauri bundles (${{ matrix.bundles }})
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: desktop
+          tauriScript: npx -y @tauri-apps/cli@^2
+          args: --target ${{ matrix.target }} --bundles ${{ matrix.bundles }} ${{ steps.updater.outputs.args }}
+      - name: Collect bundles
+        shell: bash
+        run: |
+          mkdir -p dist
+          BUNDLE_DIR="desktop/src-tauri/target/${{ matrix.target }}/release/bundle"
+          find "$BUNDLE_DIR" -type f \( \
+            -name '*.dmg' -o -name '*.msi' -o -name '*-setup.exe' -o \
+            -name '*.AppImage' -o -name '*.deb' -o -name '*.rpm' -o \
+            -name '*.app.tar.gz' -o -name '*.sig' \) \
+            -exec cp -v {} dist/ \;
+          # Updater .app.tar.gz names are identical across macOS arches;
+          # suffix with the target triple so artifacts/release assets and
+          # latest.json platform mapping stay unambiguous.
+          for f in dist/*.app.tar.gz dist/*.app.tar.gz.sig; do
+            [ -e "$f" ] || continue
+            mv -v "$f" "dist/Urmate-Local-Gateway-${{ matrix.target }}.app.tar.gz${f##*.app.tar.gz}"
+          done
+          ls -la dist
+          test -n "$(ls -A dist)" || { echo "no bundles produced"; exit 1; }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  macos-companion:
+    name: macOS companion + widget
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: SwiftPM build + tests
+        working-directory: app
+        run: |
+          swift build
+          swift test
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Generate Xcode project
+        working-directory: app
+        run: xcodegen generate
+      - name: Build companion app + widget extension (unsigned)
+        working-directory: app
+        run: |
+          xcodebuild \
+            -project UrmateGatewayCompanion.xcodeproj \
+            -scheme UrmateGatewayCompanion \
+            -configuration Release \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            build
+      - name: Package companion .app
+        working-directory: app
+        run: |
+          APP_PATH="build/DerivedData/Build/Products/Release/UrmateGatewayCompanion.app"
+          test -d "$APP_PATH"
+          test -d "$APP_PATH/Contents/PlugIns/UrmateGatewayWidget.appex" || \
+            find "$APP_PATH" -name '*.appex' -print
+          ditto -c -k --keepParent "$APP_PATH" UrmateGatewayCompanion-macos.zip
+          ls -la UrmateGatewayCompanion-macos.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-companion
+          path: app/UrmateGatewayCompanion-macos.zip
+          if-no-files-found: error
+
+  publish:
+    name: Publish release + latest.json
+    needs: [native, desktop, macos-companion]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Generate updater manifest (latest.json)
+        env:
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          python3 desktop/scripts/make-latest-json.py \
+            artifacts "${{ github.ref_name }}" artifacts/latest.json
+          cat artifacts/latest.json
+          (cd artifacts && sha256sum * > SHA256SUMS.txt) || true
+          ls -la artifacts
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
+          generate_release_notes: true
+          body: |
+            Urmate Local Gateway ${{ github.ref_name }} — desktop installers
+            by Gaurav Kumar Yadav (https://urmate.tech), MIT licensed.
+
+            - macOS: `.dmg` (Apple Silicon + Intel), menu-bar companion zip
+            - Windows: `.msi` / NSIS `-setup.exe`
+            - Linux: `.AppImage`, `.deb`, `.rpm`
+            - `latest.json` feeds the in-app updater (populated only for
+              signed builds; empty `platforms` means no auto-update)
+
+            The gateway runs on http://127.0.0.1:20200; the desktop app
+            supervises it from the tray and can install the `ulg` CLI on PATH.
+            Verify downloads against `SHA256SUMS.txt`.
+            Note: installers are unsigned unless the release notes state
+            otherwise (macOS Gatekeeper / Windows SmartScreen may warn).

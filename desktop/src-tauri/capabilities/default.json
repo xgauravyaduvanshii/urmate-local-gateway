@@ -1,15 +1,1 @@
-{
-  "$schema": "../gen/schemas/desktop-schema.json",
-  "identifier": "default",
-  "description": "Main window: gateway status commands + sidecar supervision only",
-  "windows": ["main"],
-  "permissions": [
-    "core:default",
-    "core:tray:default",
-    "autostart:allow-enable",
-    "autostart:allow-disable",
-    "autostart:allow-is-enabled",
-    "updater:default",
-    "shell:allow-execute"
-  ]
-}
+{"$schema":"../gen/schemas/desktop-schema.json","description":"Main window (loopback dashboard origin only): gateway status/controls, autostart, CLI install, updater. No shell/fs access from JS; sidecar spawn is Rust-side only.","identifier":"default","permissions":["core:default","autostart:allow-enable","autostart:allow-disable","autostart:allow-is-enabled","updater:default"],"remote":{"urls":["http://127.0.0.1:20200/*"]},"windows":["main"]}
