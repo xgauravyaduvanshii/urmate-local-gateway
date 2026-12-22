@@ -1,0 +1,14 @@
+{
+  "name": "@urmatetech/ulg-cli",
+  "version": "0.3.10",
+  "description": "CLI for Urmate Local Gateway — local AI gateway & universal LLM proxy (127.0.0.1:20200)",
+  "author": "Gaurav Kumar Yadav <gaurav@urmate.tech>",
+  "homepage": "https://urmate.tech",
+  "repository": { "type": "git", "url": "https://github.com/xgauravyaduvanshii/urmate-local-gateway.git", "directory": "cli-npm" },
+  "license": "MIT",
+  "bin": { "ulg": "bin/ulg.js" },
+  "files": ["bin", "scripts", "README.md"],
+  "engines": { "node": ">=18" },
+  "scripts": { "postinstall": "node scripts/postinstall.js" },
+  "keywords": ["llm", "gateway", "cli", "openai-compatible", "urmate"]
+}

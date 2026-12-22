@@ -16,6 +16,7 @@ use urmate_gateway::config::{
     Combo, ComboTarget, Profile,
 };
 use urmate_gateway::batch2;
+use urmate_gateway::codex::{self, CodexOptions};
 use urmate_gateway::features::{proxy_from_env_cfg, validate_base_url};
 use urmate_gateway::mgmt::capabilities_payload;
 use urmate_gateway::presets::{get_preset, merged_oauth_providers, PRESETS};
@@ -152,6 +153,11 @@ enum Command {
         client: String,
         #[arg(long)]
         home: Option<String>,
+    },
+    /// Codex integration: status | connect | disconnect | reload-models | shim
+    Codex {
+        #[command(subcommand)]
+        action: CodexAction,
     },
     /// Manage combos (virtual models with failover / weighted routing)
     Combo {
@@ -398,6 +404,91 @@ enum ShimAction {
 }
 
 #[derive(Subcommand)]
+enum CodexAction {
+    /// Show Codex connection, catalog and shim status
+    Status {
+        #[arg(long)]
+        home: Option<String>,
+        #[arg(long)]
+        codex_home: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Write ~/.codex config + urmate profile + model catalog (backed up)
+    Connect {
+        #[arg(long)]
+        home: Option<String>,
+        #[arg(long)]
+        codex_home: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Restore previous Codex settings, remove profile + catalog
+    Disconnect {
+        #[arg(long)]
+        home: Option<String>,
+        #[arg(long)]
+        codex_home: Option<String>,
+        /// Restore the pre-connect backup byte-for-byte
+        #[arg(long)]
+        restore_backup: bool,
+        /// Also remove the Codex launcher shim
+        #[arg(long)]
+        remove_shim: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Regenerate the model catalog from enabled models (+ refresh shim)
+    ReloadModels {
+        #[arg(long)]
+        home: Option<String>,
+        #[arg(long)]
+        codex_home: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Codex launcher shim: install | uninstall | status
+    Shim {
+        #[command(subcommand)]
+        action: CodexShimAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum CodexShimAction {
+    Install {
+        #[arg(long)]
+        home: Option<String>,
+        #[arg(long)]
+        shim_dir: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    Uninstall {
+        #[arg(long)]
+        home: Option<String>,
+        #[arg(long)]
+        shim_dir: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    Status {
+        #[arg(long)]
+        home: Option<String>,
+        #[arg(long)]
+        shim_dir: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum TelemetryAction {
     On,
     Off,
@@ -419,6 +510,134 @@ enum LabAction {
     Disable {
         flag: String,
     },
+}
+
+fn codex_opts(
+    home: &Option<String>,
+    codex_home: &Option<String>,
+    shim_dir: &Option<String>,
+    model: &Option<String>,
+    dry_run: bool,
+) -> CodexOptions {
+    let mut opts = CodexOptions {
+        user_home: home.as_ref().map(PathBuf::from).unwrap_or_else(home_dir),
+        dry_run,
+        ..CodexOptions::default()
+    };
+    opts.codex_home = codex_home.as_ref().map(PathBuf::from);
+    opts.shim_dir = shim_dir.as_ref().map(PathBuf::from);
+    opts.model = model.clone().filter(|m| !m.trim().is_empty());
+    opts
+}
+
+fn print_codex_result(result: &Value, as_json: bool) {
+    if as_json {
+        print_json(result);
+        return;
+    }
+    let state = result["state"].as_str().unwrap_or("unknown");
+    println!("Codex: {state}");
+    if let Some(action) = result["action"].as_str() {
+        println!("Action: {action}");
+    }
+    println!("Config:  {}", result["configPath"].as_str().unwrap_or(""));
+    println!("Profile: {} (codex --profile urmate)", result["profilePath"].as_str().unwrap_or(""));
+    println!(
+        "Catalog: {} ({} models)",
+        result["catalogPath"].as_str().unwrap_or(""),
+        result["catalogModelCount"].as_u64()
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "0".into())
+    );
+    println!("Default model: {}", result["defaultModel"].as_str().unwrap_or(""));
+    println!(
+        "Shim: {} ({})",
+        if result["shim"]["installed"].as_bool() == Some(true) { "installed" } else { "not installed" },
+        result["shim"]["path"].as_str().unwrap_or("")
+    );
+    if let Some(backup) = result["backupDir"].as_str() {
+        println!("Backup: {backup}");
+    }
+    if let Some(drift) = result["drift"].as_array() {
+        for reason in drift {
+            if let Some(reason) = reason.as_str() {
+                println!("Drift: {reason}");
+            }
+        }
+    }
+    if let Some(warnings) = result["warnings"].as_array() {
+        for warning in warnings {
+            if let Some(warning) = warning.as_str() {
+                println!("Note: {warning}");
+            }
+        }
+    }
+    if let Some(warning) = result["warning"].as_str() {
+        println!("Warning: {warning}");
+    }
+    println!("Launch: codex   (restart Codex after connect/reload to load the catalog)");
+}
+
+fn codex_action(action: &CodexAction) -> Result<(), String> {
+    let cfg = load_config()?;
+    let home = gateway_home();
+    let map_err = |e: codex::CodexError| e.message;
+    match action {
+        CodexAction::Status { home: user_home, codex_home, json: as_json } => {
+            let opts = codex_opts(user_home, codex_home, &None, &None, false);
+            print_codex_result(&codex::status(&cfg, &home, &opts), *as_json);
+            Ok(())
+        }
+        CodexAction::Connect { home: user_home, codex_home, model, dry_run, json: as_json } => {
+            let opts = codex_opts(user_home, codex_home, &None, model, *dry_run);
+            let result = codex::connect(&cfg, &home, &opts).map_err(map_err)?;
+            if *dry_run && !as_json {
+                println!("Dry run — would write:");
+                if let Some(files) = result["wouldWrite"].as_array() {
+                    for file in files {
+                        println!("  {}", file.as_str().unwrap_or(""));
+                    }
+                }
+                println!("\n{}", result["configPreview"].as_str().unwrap_or(""));
+            } else {
+                print_codex_result(&result, *as_json);
+            }
+            Ok(())
+        }
+        CodexAction::Disconnect { home: user_home, codex_home, restore_backup, remove_shim, json: as_json } => {
+            let mut opts = codex_opts(user_home, codex_home, &None, &None, false);
+            opts.restore_backup = *restore_backup;
+            opts.remove_shim = *remove_shim;
+            let result = codex::disconnect(&cfg, &home, &opts).map_err(map_err)?;
+            print_codex_result(&result, *as_json);
+            Ok(())
+        }
+        CodexAction::ReloadModels { home: user_home, codex_home, model, json: as_json } => {
+            let opts = codex_opts(user_home, codex_home, &None, model, false);
+            let result = codex::reload_models(&cfg, &home, &opts).map_err(map_err)?;
+            print_codex_result(&result, *as_json);
+            Ok(())
+        }
+        CodexAction::Shim { action } => match action {
+            CodexShimAction::Install { home: user_home, shim_dir, json: as_json } => {
+                let opts = codex_opts(user_home, &None, shim_dir, &None, false);
+                let result = codex::install_shim(&cfg, &home, &opts).map_err(map_err)?;
+                print_codex_result(&result, *as_json);
+                Ok(())
+            }
+            CodexShimAction::Uninstall { home: user_home, shim_dir, json: as_json } => {
+                let opts = codex_opts(user_home, &None, shim_dir, &None, false);
+                let result = codex::uninstall_shim(&cfg, &home, &opts).map_err(map_err)?;
+                print_codex_result(&result, *as_json);
+                Ok(())
+            }
+            CodexShimAction::Status { home: user_home, shim_dir, json: as_json } => {
+                let opts = codex_opts(user_home, &None, shim_dir, &None, false);
+                print_codex_result(&codex::status(&cfg, &home, &opts), *as_json);
+                Ok(())
+            }
+        },
+    }
 }
 
 fn listen_addr(cli: &Cli) -> (String, u16, String) {
@@ -881,6 +1100,21 @@ async fn run(cli: &Cli) -> Result<(), String> {
                 println!("Wrote {} snippet: {}", client, path.display());
                 return Ok(());
             }
+            // Codex has a dedicated integration (config + profile +
+            // generated model catalog + backup/journal); see codex.rs.
+            if client == "codex" {
+                let opts = codex_opts(home, &None, &None, &Some(model.clone()), *dry_run);
+                let result = codex::connect(&cfg, &gateway_home(), &opts)
+                    .map_err(|e| e.message)?;
+                if *dry_run {
+                    println!("Dry run — would write ~/.codex config/profile/catalog:\n{}",
+                             result["configPreview"].as_str().unwrap_or(""));
+                } else {
+                    print_codex_result(&result, false);
+                    println!("Disconnect (restores previous settings): ulg codex disconnect");
+                }
+                return Ok(());
+            }
             // Actual config writer with snapshot/restore + ownership marker.
             let user_home = home.as_ref().map(PathBuf::from).unwrap_or_else(home_dir);
             let outcome = batch2::connect_bridge(client, &ctx, &user_home, &gateway_home(), *dry_run)?;
@@ -896,6 +1130,14 @@ async fn run(cli: &Cli) -> Result<(), String> {
             Ok(())
         }
         Some(Command::Disconnect { client, home }) => {
+            if client == "codex" {
+                let cfg = load_config()?;
+                let opts = codex_opts(home, &None, &None, &None, false);
+                let result = codex::disconnect(&cfg, &gateway_home(), &opts)
+                    .map_err(|e| e.message)?;
+                print_codex_result(&result, false);
+                return Ok(());
+            }
             let user_home = home.as_ref().map(PathBuf::from).unwrap_or_else(home_dir);
             let result = batch2::disconnect_bridge(client, &user_home, &gateway_home())?;
             println!("Disconnected {}: {} ({})", client,
@@ -903,6 +1145,7 @@ async fn run(cli: &Cli) -> Result<(), String> {
                      result["action"].as_str().unwrap_or(""));
             Ok(())
         }
+        Some(Command::Codex { action }) => codex_action(action),
         Some(Command::Combo { action }) => combo_action(action),
         Some(Command::Account { action }) => account_action(action),
         Some(Command::Alias { action }) => alias_action(action),

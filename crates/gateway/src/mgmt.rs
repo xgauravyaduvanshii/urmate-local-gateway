@@ -851,6 +851,9 @@ pub fn capabilities_payload() -> Value {
             "GET /api/catalog", "GET /api/protocols", "GET /api/free-models",
             "POST /api/models/diagnose", "GET /api/accounts",
             "POST /api/bridges/{id}/connect", "POST /api/bridges/{id}/disconnect",
+            "GET /api/codex/status", "POST /api/codex/connect",
+            "POST /api/codex/disconnect", "POST /api/codex/reload-models",
+            "POST /api/codex/shim",
             "POST /api/advisor/consult", "POST /api/delegate",
             "GET /api/messages", "GET /api/feature-flags", "GET /api/debug",
         ],
@@ -1684,6 +1687,49 @@ async fn oauth_token_exchange(
     oauth_token_exchange_as(state, provider_id, form, None).await
 }
 
+/// Exchange a GitHub access token for a Copilot API token
+/// (GET api.github.com/copilot_internal/v2/token). The returned
+/// `endpoints.api` is only trusted for https *.githubcopilot.com.
+/// A loopback token_url (tests/dev mocks) exchanges on that origin.
+async fn exchange_copilot_token(
+    state: &AppState,
+    provider: &crate::config::OAuthProvider,
+    github_access: &str,
+) -> Result<Value, (u16, String)> {
+    let url = if provider.token_url.contains("://127.0.0.1")
+        || provider.token_url.contains("://localhost") {
+        let origin = provider.token_url.split('/').take(3).collect::<Vec<_>>().join("/");
+        format!("{origin}/copilot_internal/v2/token")
+    } else {
+        "https://api.github.com/copilot_internal/v2/token".to_string()
+    };
+    let resp = state.client.get(&url)
+        .header("authorization", format!("token {github_access}"))
+        .header("editor-version", "urmate-local-gateway/0.1.0")
+        .header("editor-plugin-version", "urmate-local-gateway/0.1.0")
+        .header("copilot-integration-id", "vscode-chat")
+        .header("user-agent", "urmate-local-gateway")
+        .header("accept", "application/json")
+        .send().await
+        .map_err(|e| (502, format!("Copilot token exchange failed: {e}")))?;
+    let status = resp.status().as_u16();
+    let text = resp.text().await.unwrap_or_default();
+    let mut data: Value = serde_json::from_str(&text).unwrap_or(json!({}));
+    if !(200..300).contains(&status)
+        || data.get("token").and_then(|v| v.as_str()).map_or(true, |v| v.is_empty()) {
+        return Err((if (200..300).contains(&status) { 502 } else { status },
+                    "Copilot token exchange rejected (active Copilot subscription required)".into()));
+    }
+    let api = data.get("endpoints").and_then(|e| e.get("api"))
+        .and_then(|v| v.as_str()).unwrap_or("");
+    let trusted = api.starts_with("https://")
+        && api.trim_start_matches("https://").split('/').next()
+            .map(|h| h == "api.githubcopilot.com" || h.ends_with(".githubcopilot.com"))
+            .unwrap_or(false);
+    data["apiBaseUrl"] = json!(if trusted { api } else { "https://api.githubcopilot.com" });
+    Ok(data)
+}
+
 /// Token exchange / device poll / refresh. `client_id_override` is the
 /// issued ChatGPT client id from the registration callback; otherwise
 /// the stored issued id (refresh) or the configured public client id
@@ -1798,22 +1844,36 @@ async fn oauth_token_exchange_as(
     {
         form.push(("resource".into(), "https://api.openai.com/v1".into()));
     }
-    if !provider.client_secret_env.is_empty() {
+    // Anthropic's public-client exchange is JSON (grant_type,
+    // client_id, code, state, redirect_uri, code_verifier) and never
+    // carries a secret, even if an override names a secret env var.
+    let anthropic_json = matches!(provider.id.as_str(), "anthropic" | "anthropic2");
+    if !anthropic_json && !provider.client_secret_env.is_empty() {
         if let Ok(secret) = std::env::var(&provider.client_secret_env) {
             if !secret.is_empty() {
                 form.push(("client_secret".into(), secret));
             }
         }
     }
-    let body = form
-        .iter()
-        .map(|(k, v)| format!("{}={}", crate::util::percent_encode(k), crate::util::percent_encode(v)))
-        .collect::<Vec<_>>()
-        .join("&");
+    let (body, content_type) = if anthropic_json {
+        let mut obj = serde_json::Map::new();
+        for (k, v) in &form {
+            if matches!(k.as_str(), "grant_type" | "client_id" | "code" | "state"
+                        | "redirect_uri" | "code_verifier" | "refresh_token") {
+                obj.insert(k.clone(), json!(v));
+            }
+        }
+        (Value::Object(obj).to_string(), "application/json")
+    } else {
+        (form.iter()
+            .map(|(k, v)| format!("{}={}", crate::util::percent_encode(k), crate::util::percent_encode(v)))
+            .collect::<Vec<_>>().join("&"),
+         "application/x-www-form-urlencoded")
+    };
     let mut request = state
         .client
         .post(&provider.token_url)
-        .header("content-type", "application/x-www-form-urlencoded")
+        .header("content-type", content_type)
         .header("accept", "application/json");
     for (name, value) in &headers {
         request = request.header(name.as_str(), value.as_str());
@@ -1848,6 +1908,25 @@ async fn oauth_token_exchange_as(
     }
     if data.get("access_token").and_then(|v| v.as_str()).map_or(true, |v| v.is_empty()) {
         return Err((502, "OAuth token response contained no access_token".into()));
+    }
+    if provider.id == "github-copilot" {
+        // The GitHub grant is not the inference credential: exchange
+        // it for the short-lived Copilot API token and keep the
+        // durable GitHub grant (refresh token, else the GitHub access
+        // token itself) as refresh_token for re-exchange.
+        let github_access = data["access_token"].as_str().unwrap_or_default().to_string();
+        let durable = data.get("refresh_token").and_then(|v| v.as_str())
+            .filter(|v| !v.is_empty()).unwrap_or(&github_access).to_string();
+        let copilot = exchange_copilot_token(state, &provider, &github_access).await?;
+        data = json!({
+            "access_token": copilot["token"],
+            "refresh_token": durable,
+            "token_type": "Bearer",
+            "expires_in": copilot.get("refresh_in").cloned().unwrap_or(Value::Null),
+            "expires_at": copilot.get("expires_at").cloned().unwrap_or(Value::Null),
+            "apiBaseUrl": copilot["apiBaseUrl"],
+            "scope": data.get("scope").cloned().unwrap_or(json!("read:user")),
+        });
     }
     if flow == "chatgpt-dynamic" {
         data["client_id"] = json!(client_id);
@@ -1915,15 +1994,19 @@ pub async fn oauth_callback(
             client_id_override = Some(returned.clone());
         }
     }
+    let mut exchange_form = vec![
+        ("grant_type".into(), "authorization_code".into()),
+        ("code".into(), code),
+        ("redirect_uri".into(), pending.redirect_uri.clone()),
+        ("code_verifier".into(), pending.code_verifier.clone()),
+    ];
+    if matches!(pending.provider_id.as_str(), "anthropic" | "anthropic2") {
+        exchange_form.push(("state".into(), state_token.clone()));
+    }
     match oauth_token_exchange_as(
         &state,
         &pending.provider_id,
-        vec![
-            ("grant_type".into(), "authorization_code".into()),
-            ("code".into(), code),
-            ("redirect_uri".into(), pending.redirect_uri.clone()),
-            ("code_verifier".into(), pending.code_verifier.clone()),
-        ],
+        exchange_form,
         client_id_override,
     )
     .await
@@ -2222,6 +2305,32 @@ pub async fn oauth_refresh(State(state): State<Arc<AppState>>, bytes: Bytes) -> 
         return error_response(400, &format!(
             "No stored refresh_token for \"{provider_id}\" (slot {slot}); connect first"));
     }
+    // Copilot with a classic GitHub grant: the stored refresh_token
+    // IS the durable GitHub access token, so re-exchange it directly
+    // instead of sending it as an OAuth refresh grant. Expiring-token
+    // grants (ghr_) go through the normal refresh exchange below,
+    // which re-exchanges for a Copilot token on success.
+    if provider_id == "github-copilot" && !refresh_token.starts_with("ghr_") {
+        return match exchange_copilot_token(&state, &provider, &refresh_token).await {
+            Ok(copilot) => {
+                let data = json!({
+                    "access_token": copilot["token"],
+                    "refresh_token": refresh_token,
+                    "token_type": "Bearer",
+                    "expires_in": copilot.get("refresh_in").cloned().unwrap_or(Value::Null),
+                    "expires_at": copilot.get("expires_at").cloned().unwrap_or(Value::Null),
+                    "apiBaseUrl": copilot["apiBaseUrl"],
+                });
+                match save_oauth_token(&state, &provider_id, &data) {
+                    Ok(()) => json_response(200, json!({
+                        "ok": true, "provider": provider_id, "connected": true,
+                        "refreshed": true, "tokenSlot": slot })),
+                    Err(e) => error_response(500, &e),
+                }
+            }
+            Err((status, message)) => error_response(status, &message),
+        };
+    }
     match oauth_token_exchange(&state, &provider_id, vec![
         ("grant_type".into(), "refresh_token".into()),
         ("refresh_token".into(), refresh_token),
@@ -2325,12 +2434,17 @@ fn spawn_oauth_callback_listener(
                 let _ = stream.write_all(format!("HTTP/1.1 400 Bad Request\r\n{cors}Content-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html_err}", html_err.len()).as_bytes()).await;
                 continue;
             }
-            let result = oauth_token_exchange_as(&state, &pending.provider_id, vec![
+            let mut exchange_form = vec![
                 ("grant_type".into(), "authorization_code".into()),
                 ("code".into(), code),
                 ("redirect_uri".into(), pending.redirect_uri.clone()),
                 ("code_verifier".into(), pending.code_verifier.clone()),
-            ], None).await;
+            ];
+            if matches!(pending.provider_id.as_str(), "anthropic" | "anthropic2") {
+                exchange_form.push(("state".into(), st.clone()));
+            }
+            let result = oauth_token_exchange_as(&state, &pending.provider_id,
+                exchange_form, None).await;
             let (status, html) = if result.is_ok() { ("200 OK", html_ok) } else { ("400 Bad Request", html_err) };
             let _ = stream.write_all(format!("HTTP/1.1 {status}\r\n{cors}Content-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}", html.len()).as_bytes()).await;
             return;
@@ -2355,8 +2469,8 @@ pub async fn oauth_manual(State(state): State<Arc<AppState>>, bytes: Bytes) -> R
         return error_response(404, &format!("OAuth provider \"{provider_id}\" is not configured"));
     };
     let flow = merged.preset.map(|p| p.flow).unwrap_or("");
-    if flow == "manual-pkce" {
-        // Extract code (+state) from pasted URL or bare code.
+    if matches!(flow, "manual-pkce" | "pkce" | "own-app-pkce") {
+        // Extract code (+state) from pasted URL, code#state, or bare code.
         let mut code = value.clone();
         let mut st = String::new();
         if let Some((_, q)) = value.split_once('?') {
@@ -2370,6 +2484,10 @@ pub async fn oauth_manual(State(state): State<Arc<AppState>>, bytes: Bytes) -> R
                 }
             }
         }
+        if let Some((c, frag)) = code.clone().split_once('#') {
+            if !c.is_empty() { code = c.to_string(); }
+            if st.is_empty() && !frag.is_empty() { st = frag.to_string(); }
+        }
         let pending = state.oauth_pending.lock().ok().and_then(|mut m| {
             if !st.is_empty() { m.remove(&st) } else {
                 let key = m.iter().find(|(_, p)| p.provider_id == provider_id)
@@ -2380,12 +2498,16 @@ pub async fn oauth_manual(State(state): State<Arc<AppState>>, bytes: Bytes) -> R
         let Some(pending) = pending else {
             return error_response(400, "No pending sign-in for this provider; click Connect first, then paste");
         };
-        return match oauth_token_exchange_as(&state, &provider_id, vec![
+        let mut exchange_form = vec![
             ("grant_type".into(), "authorization_code".into()),
             ("code".into(), code),
             ("redirect_uri".into(), pending.redirect_uri.clone()),
             ("code_verifier".into(), pending.code_verifier.clone()),
-        ], None).await {
+        ];
+        if matches!(provider_id.as_str(), "anthropic" | "anthropic2") && !st.is_empty() {
+            exchange_form.push(("state".into(), st));
+        }
+        return match oauth_token_exchange_as(&state, &provider_id, exchange_form, None).await {
             Ok(v) => json_response(200, v),
             Err((status, message)) => error_response(status, &message),
         };

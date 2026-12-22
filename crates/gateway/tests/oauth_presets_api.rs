@@ -63,7 +63,11 @@ async fn spawn_mock_oauth() -> (String, Seen) {
                                "expires_in": 900, "interval": 5})
                         .to_string(),
                     )
-                } else if path.ends_with("/oauth/token") {
+                } else if path.ends_with("/copilot_internal/v2/token") {
+                    (200, json!({"token": "copilot-at-1", "refresh_in": 1500,
+                                 "endpoints": {"api": "https://api.githubcopilot.com"}})
+                        .to_string())
+                } else if path.ends_with("/oauth/token") || path.ends_with("/access_token") {
                     if body.contains("device_code=pending") {
                         (400, json!({"error": "authorization_pending"}).to_string())
                     } else {
@@ -154,24 +158,46 @@ async fn oauth_presets_listed_and_own_app_gated() {
         assert_eq!(find(&list, id)["builtIn"], true, "{id}");
     }
 
-    for id in ["github", "huggingface", "google-gemini", "anthropic"] {
+    // One-click: public-client PKCE/device, exact public client ids.
+    for (id, client_id, flow) in [
+        ("github", "Iv1.b507a08c87ecfe98", "device"),
+        ("github-copilot", "Iv1.b507a08c87ecfe98", "device"),
+        ("anthropic", "9d1c250a-e61b-44d9-88ed-5944d1962f5e", "pkce"),
+        ("anthropic2", "9d1c250a-e61b-44d9-88ed-5944d1962f5e", "pkce"),
+    ] {
+        let p = find(&list, id);
+        assert_eq!(p["oneClick"], true, "{id}");
+        assert_eq!(p["requiresOwnApp"], false, "{id}");
+        assert_eq!(p["connectable"], true, "{id}");
+        assert_eq!(p["clientId"], client_id, "{id}");
+        assert_eq!(p["flow"], flow, "{id}");
+    }
+    assert_eq!(find(&list, "anthropic")["authUrl"], "https://claude.ai/oauth/authorize");
+    assert_eq!(find(&list, "anthropic")["tokenUrl"], "https://api.anthropic.com/v1/oauth/token");
+    assert_eq!(find(&list, "anthropic2")["callbackPort"], 54545);
+    assert_eq!(find(&list, "github-copilot")["deviceUrl"], "https://github.com/login/device/code");
+
+    // Own-app: secret required (Antigravity/Google) or no public
+    // client exists (Hugging Face). No client id seeded.
+    for id in ["huggingface", "google-gemini", "google-antigravity"] {
         let p = find(&list, id);
         assert_eq!(p["requiresOwnApp"], true, "{id}");
+        assert_eq!(p["oneClick"], false, "{id}");
         assert_eq!(p["connectable"], false, "{id}");
         assert_eq!(p["clientId"], "", "{id}");
         assert!(!p["setupUrl"].as_str().unwrap().is_empty(), "{id}");
     }
 
-    // No prohibited/secret-bearing client is ever seeded.
+    // No client secret / Google client material is ever seeded.
     let raw = list.to_string();
-    for banned in ["9d1c250a", "apps.googleusercontent.com", "GOCSPX", "Iv1."] {
-        assert!(!raw.contains(banned), "seeded banned client material: {banned}");
+    for banned in ["apps.googleusercontent.com", "GOCSPX", "client_secret"] {
+        assert!(!raw.contains(banned), "seeded secret material: {banned}");
     }
 
     // Own-app template cannot connect until the user supplies a client id.
     let denied = client
         .post(format!("{gw}/api/oauth/device"))
-        .json(&json!({"provider": "github"}))
+        .json(&json!({"provider": "huggingface"}))
         .send().await.unwrap();
     assert_eq!(denied.status().as_u16(), 400);
     let denied_body: Value = denied.json().await.unwrap();
@@ -381,4 +407,92 @@ async fn device_pkce_and_preset_override_reset() {
         .get(format!("{gw}/api/oauth"))
         .send().await.unwrap().json().await.unwrap();
     assert_eq!(find(&list, "qwen-code")["connected"], false);
+}
+
+#[tokio::test]
+async fn anthropic_json_pkce_and_copilot_device_exchange() {
+    let (mock, seen) = spawn_mock_oauth().await;
+    let gw = spawn_gateway().await;
+    let client = reqwest::Client::new();
+
+    // Anthropic: PKCE start carries code=true + exact public client;
+    // token exchange is JSON with state, never a secret.
+    let put = client
+        .put(format!("{gw}/api/oauth/providers/anthropic"))
+        .json(&json!({
+            "name": "Anthropic Claude",
+            "authUrl": format!("{mock}/oauth/authorize"),
+            "tokenUrl": format!("{mock}/v1/oauth/token"),
+            "clientId": "9d1c250a-e61b-44d9-88ed-5944d1962f5e",
+            "scopes": ["org:create_api_key", "user:profile", "user:inference"]
+        }))
+        .send().await.unwrap();
+    assert_eq!(put.status().as_u16(), 200);
+    let start: Value = client
+        .post(format!("{gw}/api/oauth/start"))
+        .json(&json!({"provider": "anthropic"}))
+        .send().await.unwrap().json().await.unwrap();
+    let auth_url = start["authUrl"].as_str().unwrap().to_string();
+    assert!(auth_url.contains("client_id=9d1c250a-e61b-44d9-88ed-5944d1962f5e"), "{auth_url}");
+    assert!(auth_url.contains("code=true"), "{auth_url}");
+    assert!(auth_url.contains("code_challenge_method=S256"), "{auth_url}");
+    assert_eq!(start["redirectUri"], "http://127.0.0.1:54545/callback");
+    let state = start["state"].as_str().unwrap().to_string();
+    let callback: Value = client
+        .get(format!("{gw}/api/oauth/callback?code=ant-code&state={state}"))
+        .send().await.unwrap().json().await.unwrap();
+    assert_eq!(callback["connected"], true, "{callback}");
+    let (headers, body) = seen.lock().unwrap().iter()
+        .find(|(path, _, _)| path.ends_with("/v1/oauth/token"))
+        .map(|(_, h, b)| (h.clone(), b.clone())).unwrap();
+    assert!(headers.contains("content-type: application/json"), "{headers}");
+    let sent: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(sent["grant_type"], "authorization_code");
+    assert_eq!(sent["client_id"], "9d1c250a-e61b-44d9-88ed-5944d1962f5e");
+    assert_eq!(sent["code"], "ant-code");
+    assert_eq!(sent["state"], state);
+    assert_eq!(sent["redirect_uri"], "http://127.0.0.1:54545/callback");
+    assert!(!sent["code_verifier"].as_str().unwrap().is_empty());
+    assert!(sent.get("client_secret").is_none(), "{sent}");
+
+    // Copilot: device poll, then copilot_internal exchange with the
+    // GitHub token; refresh re-exchanges the durable grant.
+    let put = client
+        .put(format!("{gw}/api/oauth/providers/github-copilot"))
+        .json(&json!({
+            "name": "Muse",
+            "authUrl": format!("{mock}/login/oauth/authorize"),
+            "tokenUrl": format!("{mock}/login/oauth/access_token"),
+            "deviceUrl": format!("{mock}/oauth/device"),
+            "clientId": "Iv1.b507a08c87ecfe98",
+            "scopes": ["read:user"]
+        }))
+        .send().await.unwrap();
+    assert_eq!(put.status().as_u16(), 200);
+    let device: Value = client
+        .post(format!("{gw}/api/oauth/device"))
+        .json(&json!({"provider": "github-copilot"}))
+        .send().await.unwrap().json().await.unwrap();
+    assert_eq!(device["user_code"], "ABCD-1234", "{device}");
+    let poll: Value = client
+        .post(format!("{gw}/api/oauth/device/poll"))
+        .json(&json!({"provider": "github-copilot", "deviceCode": "dev-1"}))
+        .send().await.unwrap().json().await.unwrap();
+    assert_eq!(poll["connected"], true, "{poll}");
+    assert!(!poll.to_string().contains("copilot-at-1"), "token leaked: {poll}");
+    let copilot_calls: Vec<String> = seen.lock().unwrap().iter()
+        .filter(|(path, _, _)| path.ends_with("/copilot_internal/v2/token"))
+        .map(|(_, h, _)| h.clone()).collect();
+    assert_eq!(copilot_calls.len(), 1, "{copilot_calls:?}");
+    assert!(copilot_calls[0].contains("authorization: token at-1"), "{}", copilot_calls[0]);
+    assert!(copilot_calls[0].contains("copilot-integration-id: vscode-chat"), "{}", copilot_calls[0]);
+
+    let refreshed: Value = client
+        .post(format!("{gw}/api/oauth/refresh"))
+        .json(&json!({"provider": "github-copilot"}))
+        .send().await.unwrap().json().await.unwrap();
+    assert_eq!(refreshed["refreshed"], true, "{refreshed}");
+    let copilot_calls = seen.lock().unwrap().iter()
+        .filter(|(path, _, _)| path.ends_with("/copilot_internal/v2/token")).count();
+    assert_eq!(copilot_calls, 2);
 }

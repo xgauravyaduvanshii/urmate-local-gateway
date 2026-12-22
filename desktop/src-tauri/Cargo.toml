@@ -1,6 +1,6 @@
 [package]
 name = "urmate-local-gateway-desktop"
-version = "0.3.10"
+version = "0.3.11"
 edition = "2021"
 description = "Urmate Local Gateway desktop shell (Tauri) — Gaurav Kumar Yadav, urmate.tech"
 license = "MIT"

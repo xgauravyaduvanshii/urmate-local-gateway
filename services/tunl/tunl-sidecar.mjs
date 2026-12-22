@@ -81,7 +81,7 @@ function fail(message, code = 1) {
 if (!Number.isInteger(port) || port < 1 || port > 65535) {
   fail(`Invalid TUNL_PORT: ${process.env.TUNL_PORT}`, 2);
 }
-if (!token) {
+if (!token && process.env.TUNL_ALLOW_CLI_LOGIN !== "1") {
   // Refuse rather than fall into the SDK's interactive device-code login:
   // this process has no terminal and the gateway cannot show the code.
   fail(

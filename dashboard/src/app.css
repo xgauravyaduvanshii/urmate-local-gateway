@@ -57,7 +57,7 @@ img,svg,video,canvas{max-width:100%}
 .skip-link:focus{top:14px;text-decoration:none}
 
 /* ---------- shell: floating sidebar + main ---------- */
-.shell{position:relative;z-index:1;display:grid;grid-template-columns:248px minmax(0,1fr);
+.shell{position:relative;z-index:1;display:grid;grid-template-columns:232px minmax(0,1fr);
   gap:6px;min-height:100vh;padding:8px}
 .shell.collapsed{grid-template-columns:64px minmax(0,1fr)}
 
@@ -116,6 +116,40 @@ img,svg,video,canvas{max-width:100%}
 .nav .badge{margin-left:auto;flex:none;font-size:11px;font-weight:600;background:#262626;
   color:var(--muted);border-radius:999px;padding:1px 7px}
 .nav .badge.new{background:var(--accent);color:#fff}
+
+/* Compact grouped nav: short Everyday list, nested web providers,
+   collapsible Fine-tuning / More tools sections. */
+.nav{gap:1px}
+.nav-sec{margin:8px 9px 3px;font-size:11px;letter-spacing:.02em}
+.nav button{padding:5px 8px;font-size:13px;border-radius:8px}
+.nav .ico{width:16px;height:16px}
+.nav-row{display:flex;align-items:center;gap:2px;width:100%}
+.nav-row:has(.nav-chev){display:grid;grid-template-columns:minmax(0,1fr) 24px}
+.nav-row .nav-item{flex:1 1 0;width:100%;min-width:0}
+.nav-label{flex:1 1 auto;min-width:0;text-align:left}
+.nav button.active-parent{color:#fff;background:#141414}
+.nav button.active-parent .ico{color:var(--rose)}
+.nav-chev{flex:none;width:24px;height:26px;padding:0!important;display:grid;place-items:center;color:var(--faint)}
+.nav-chev:hover{color:var(--text)}
+.chev{display:grid;place-items:center;transition:transform .15s}
+.chev svg{width:13px;height:13px;fill:none;stroke:currentColor;stroke-width:2.2;stroke-linecap:round;stroke-linejoin:round}
+.chev.open{transform:rotate(90deg)}
+.nav-children{display:flex;flex-direction:column;gap:1px;margin:1px 0 3px 15px;
+  padding-left:8px;border-left:1px solid var(--border-soft)}
+.nav-child{font-size:12.5px!important;color:#bdbdbd!important;padding:4px 8px!important}
+.nav-child.active{color:#fff!important}
+.new-dot{margin-left:auto;flex:none;width:6px;height:6px;border-radius:50%;background:var(--accent)}
+.nav-sec-btn{margin-top:10px;color:var(--muted)!important;font-weight:600!important;font-size:12px!important}
+.nav-sec-btn .chev{margin-left:auto}
+.workspace{margin-top:8px;padding:7px}
+.recent{margin-top:10px}
+.side-foot{padding-top:10px;gap:7px}
+@media(min-width:861px){
+  .shell.collapsed .nav-children,.shell.collapsed .nav-chev{display:none}
+  .shell.collapsed .nav-row .nav-item{justify-content:center}
+  .shell.collapsed .nav-sec-btn{justify-content:center}
+  .shell.collapsed .nav-sec-btn .chev{display:none}
+}
 
 /* Recent chats */
 .recent{margin-top:14px}

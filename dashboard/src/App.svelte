@@ -1,5 +1,5 @@
 <script>
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import { loadAll } from './lib/api.js';
   import { t, locale, LOCALES } from './lib/i18n.js';
   import MuseAI from './pages/MuseAI.svelte';
@@ -40,61 +40,68 @@
   import Lab from './pages/Lab.svelte';
   import RemoteWorkspace from './pages/RemoteWorkspace.svelte';
 
-  // [id, i18n key, subtitle]
+  // Compact grouped navigation (reference-style): a short Everyday list,
+  // web providers nested under Providers, and everything else behind two
+  // collapsible sections — every page stays reachable, few top-level rows.
+  // Item: { id, key (i18n), sub, children? } — children render indented
+  // behind a chevron on the parent row; the parent row itself navigates.
+  const item = (id, key, sub, children) => ({ id, key, sub, children });
   const SECTIONS = [
-    ['main', [
-      ['museai', 'MuseAI', 'Built-in muse.ai — chat, image, video and 1,298 voices'],
-      ['geminiweb', 'Gemini Web', 'Built-in gemini.google.com — your session as an OpenAI provider'],
-      ['chatgptweb', 'ChatGPT Web', 'Built-in chatgpt.com — your session as an OpenAI provider'],
-      ['claudeweb', 'Claude Web', 'Built-in claude.ai — your session as an OpenAI provider'],
-      ['grokweb', 'Grok Web', 'Built-in grok.com — your session as an OpenAI provider'],
-      ['overview', 'overview', 'Local gateway status and API activity at a glance'],
-      ['providers', 'providers', 'Manage upstream AI providers and local endpoints'],
-      ['models', 'models', 'Every model your gateway can route to'],
-      ['combos', 'combos', 'One model name backed by several providers'],
-      ['usage', 'usage', 'Requests, tokens, cost, quota and pricing'],
-      ['clients', 'clients', 'Who is calling your gateway, per client'],
-      ['playground', 'playground', 'Chat with any model through your gateway'],
-      ['testing', 'testing', 'Provider & model connectivity, latency and ping tests']
-    ]],
-    ['connect', [
-      ['connections', 'connections', 'Connected clients and integrations'],
-      ['bridges', 'bridges', 'Connect any client or coding tool'],
-      ['remote', 'remote', 'Reach this gateway from anywhere, privately'],
-      ['keys', 'keys', 'Keys clients use to call this gateway']
-    ]],
-    ['operate', [
-      ['sessions', 'sessions', 'Live and past conversations through the gateway'],
-      ['subagents', 'subagents', 'Agent tree, tasks and token spend'],
-      ['logs', 'logs', 'Recent gateway activity'],
-      ['debug', 'debug', 'Memory, API explorer, telemetry and lab'],
-      ['advisor', 'advisor', 'Cost, quota and reliability recommendations']
-    ]],
-    ['system', [
-      ['storage', 'storage', 'Disk usage, retention, backup and import'],
-      ['startup', 'startup', 'Launch at login and the background service'],
-      ['profiles', 'profiles', 'Rules that decide where requests go'],
-      ['compatibility', 'compatibility', 'Client × format support matrix'],
-      ['tray', 'tray', 'Menu bar / system tray icon and notifications'],
-      ['advanced', 'advanced', 'Timeouts, flags, plugins and raw config'],
-      ['settings', 'settings', 'Default model, host, port and more'],
-      ['catalog', 'catalog', 'Model catalog, context windows, effort ladders and free models'],
-      ['accounts', 'accounts', 'OAuth accounts, key pools, placement and auto-pause'],
-      ['importers', 'importers', 'Read-only import of other tool configs'],
-      ['protocols', 'protocols', 'Ingress x upstream protocol contract matrix'],
-      ['messaging', 'messaging', 'Agent session messaging queue and receipts'],
-      ['delegation', 'delegation', 'External-agent delegation tasks'],
-      ['lab', 'lab', 'Compatibility lab evidence runs'],
-      ['workspace', 'workspace', 'Remote workspace identity and executor grants']
-    ]]
+    { id: 'everyday', collapsible: false, items: [
+      item('overview', 'home', 'Local gateway status and API activity at a glance'),
+      item('playground', 'playground', 'Chat with any model through your gateway'),
+      item('profiles', 'route', 'Rules that decide where requests go', [
+        item('combos', 'combos', 'One model name backed by several providers')
+      ]),
+      item('providers', 'providers', 'Manage upstream AI providers and local endpoints', [
+        item('museai', 'MuseAI', 'Built-in muse.ai — chat, image, video and 1,298 voices'),
+        item('geminiweb', 'Gemini Web', 'Built-in gemini.google.com — your session as an OpenAI provider'),
+        item('chatgptweb', 'ChatGPT Web', 'Built-in chatgpt.com — your session as an OpenAI provider'),
+        item('claudeweb', 'Claude Web', 'Built-in claude.ai — your session as an OpenAI provider'),
+        item('grokweb', 'Grok Web', 'Built-in grok.com — your session as an OpenAI provider')
+      ]),
+      item('models', 'models', 'Every model your gateway can route to'),
+      item('accounts', 'accountsLimits', 'OAuth accounts, key pools, placement and auto-pause'),
+      item('subagents', 'subagents', 'Agent tree, tasks and token spend'),
+      item('usage', 'usageLogs', 'Requests, tokens, cost, quota and pricing', [
+        item('logs', 'logs', 'Recent gateway activity'),
+        item('sessions', 'sessions', 'Live and past conversations through the gateway')
+      ]),
+      item('remote', 'remote', 'Reach this gateway from anywhere, privately')
+    ]},
+    { id: 'fineTuning', collapsible: true, items: [
+      item('debug', 'proxyDetails', 'Memory, API explorer, telemetry and lab'),
+      item('advisor', 'advisor', 'Cost, quota and reliability recommendations'),
+      item('settings', 'allSettings', 'Default model, host, port and more'),
+      item('advanced', 'advanced', 'Timeouts, flags, plugins and raw config'),
+      item('catalog', 'catalog', 'Model catalog, context windows, effort ladders and free models'),
+      item('protocols', 'protocols', 'Ingress x upstream protocol contract matrix'),
+      item('compatibility', 'compatibility', 'Client × format support matrix'),
+      item('lab', 'lab', 'Compatibility lab evidence runs')
+    ]},
+    { id: 'moreTools', collapsible: true, items: [
+      item('connections', 'connections', 'Connected clients and integrations'),
+      item('bridges', 'bridges', 'Connect any client or coding tool'),
+      item('clients', 'clients', 'Who is calling your gateway, per client'),
+      item('keys', 'keys', 'Keys clients use to call this gateway'),
+      item('testing', 'testing', 'Provider & model connectivity, latency and ping tests'),
+      item('messaging', 'messaging', 'Agent session messaging queue and receipts'),
+      item('delegation', 'delegation', 'External-agent delegation tasks'),
+      item('workspace', 'workspace', 'Remote workspace identity and executor grants'),
+      item('storage', 'storage', 'Disk usage, retention, backup and import'),
+      item('startup', 'startup', 'Launch at login and the background service'),
+      item('tray', 'tray', 'Menu bar / system tray icon and notifications'),
+      item('importers', 'importers', 'Read-only import of other tool configs')
+    ]}
   ];
-  const PAGES = SECTIONS.flatMap(([, items]) => items);
+  const flattenItems = (items) => items.flatMap((i) => [i, ...flattenItems(i.children || [])]);
+  const PAGES = SECTIONS.flatMap((s) => flattenItems(s.items));
   const parseHash = () => location.hash.replace('#/', '').split('/')[0];
-  let page = $state(PAGES.some((p) => p[0] === parseHash()) ? parseHash() : 'overview');
+  let page = $state(PAGES.some((p) => p.id === parseHash()) ? parseHash() : 'overview');
   let data = $state(null), toastMsg = $state(''), toastErr = $state(false), toastTimer;
   let search = $state(''), pgModel = $state(''), navOpen = $state(false);
   let theme = $state(typeof localStorage !== 'undefined' && localStorage.getItem('ulg-theme') === 'classic' ? 'classic' : 'glass');
-  const meta = $derived(PAGES.find((p) => p[0] === page) || PAGES[0]);
+  const meta = $derived(PAGES.find((p) => p.id === page) || PAGES[0]);
   const origin = location.origin.startsWith('http') ? location.origin : 'http://127.0.0.1:20200';
 
   $effect(() => {
@@ -115,7 +122,7 @@
   async function refresh() { data = await loadAll(); }
   onMount(() => {
     refresh();
-    const onHash = () => { const p = parseHash(); if (PAGES.some((x) => x[0] === p)) page = p; };
+    const onHash = () => { const p = parseHash(); if (PAGES.some((x) => x.id === p)) page = p; };
     addEventListener('hashchange', onHash);
     const onKey = (e) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
@@ -141,10 +148,10 @@
     if (e.key !== 'Enter' || !data) return;
     const q = search.toLowerCase().trim();
     if (!q) return;
-    const pageHit = PAGES.find((p) => p[0].includes(q) || $t(p[1]).toLowerCase().includes(q));
+    const pageHit = PAGES.find((p) => p.id.includes(q) || $t(p.key).toLowerCase().includes(q));
     if (data.models.some((m) => m.id.toLowerCase().includes(q))) go('models');
     else if (data.providers.some((p) => p.name.toLowerCase().includes(q))) go('providers');
-    else if (pageHit) go(pageHit[0]);
+    else if (pageHit) go(pageHit.id);
     else go('logs');
   }
   const badge = (id) => !data ? null
@@ -291,6 +298,12 @@
     messaging: '<rect x="3" y="5.5" width="18" height="13" rx="2"/><path d="M4 7l8 6 8-6"/>',
     delegation: '<path d="M20.5 3.5L11 13M20.5 3.5L14 20.5l-3-7.5-7.5-3z"/>',
     lab: '<path d="M10 3.5h4M10.5 3.5v5L5 18a2 2 0 0 0 1.8 3h10.4A2 2 0 0 0 19 18l-5.5-9.5v-5"/><path d="M7.5 14.5h9"/>',
+    fineTuning: '<path d="M5 7h9M18 7h1M5 12h3M12 12h7M5 17h11M20 17h-1"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="17" r="2"/>',
+    moreTools: '<circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/>',
+    geminiweb: '<path d="M12 3l1.9 5.4L19.5 10l-5.6 1.9L12 17.5l-1.9-5.6L4.5 10l5.6-1.6z"/>',
+    chatgptweb: '<circle cx="12" cy="12" r="8.5"/><path d="M8.5 10.5c1-1.8 6-1.8 7 0M8.5 14.5c1 1.8 6 1.8 7 0"/>',
+    claudeweb: '<path d="M12 3v18M4.2 7.5l15.6 9M19.8 7.5l-15.6 9"/>',
+    grokweb: '<path d="M5 4l14 16M19 4L5 20"/>',
     workspace: '<path d="M3.5 7A1.5 1.5 0 0 1 5 5.5h4l2 2.5h8A1.5 1.5 0 0 1 20.5 9.5v8A1.5 1.5 0 0 1 19 19H5a1.5 1.5 0 0 1-1.5-1.5z"/>'
   };
   const icon = (id) => `<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">${ICONS[id] || ICONS.overview}</svg>`;
@@ -310,6 +323,42 @@
     else go('overview');
   }
 
+  // Collapsible nav sections/groups, persisted. The group/section holding
+  // the active page auto-opens on navigation; the user can still close it.
+  let openNav = $state((() => {
+    try { return JSON.parse(localStorage.getItem('ulg-nav-open') || '{}') || {}; }
+    catch { return {}; }
+  })());
+  function toggleNav(id) {
+    openNav = { ...openNav, [id]: !openNav[id] };
+    try { localStorage.setItem('ulg-nav-open', JSON.stringify(openNav)); } catch { /* noop */ }
+  }
+  const sectionOpen = (sec) => !sec.collapsible || !!openNav[sec.id];
+  const groupOpen = (it) => !!openNav['grp:' + it.id];
+  const holdsPage = (items, id) => items.some((i) => i.id === id || holdsPage(i.children || [], id));
+  $effect(() => {
+    const next = { ...untrack(() => openNav) }; let changed = false;
+    for (const sec of SECTIONS) {
+      if (sec.collapsible && holdsPage(sec.items, page) && !next[sec.id]) { next[sec.id] = true; changed = true; }
+      for (const it of flattenItems(sec.items)) {
+        if (it.children?.length && holdsPage(it.children, page) && !next['grp:' + it.id]) {
+          next['grp:' + it.id] = true; changed = true;
+        }
+      }
+    }
+    if (changed) {
+      openNav = next;
+      try { localStorage.setItem('ulg-nav-open', JSON.stringify(next)); } catch { /* noop */ }
+    }
+  });
+  // In the collapsed rail a section header expands the sidebar + section.
+  function sectionHeaderClick(sec) {
+    if (collapsed && window.innerWidth > 860) {
+      toggleSidebar();
+      if (!openNav[sec.id]) toggleNav(sec.id);
+    } else toggleNav(sec.id);
+  }
+
   // Recent chats: titles from the Chat page's localStorage history.
   let recentChats = $state([]);
   function loadRecentChats() {
@@ -318,7 +367,7 @@
       recentChats = (Array.isArray(raw) ? raw : [])
         .filter((c) => c && typeof c === 'object')
         .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
-        .slice(0, 5)
+        .slice(0, 3)
         .map((c) => ({ id: c.id || '', title: (c.title || '').trim() || 'New chat' }));
     } catch { recentChats = []; }
   }
@@ -365,7 +414,7 @@
       <span class="ws-text"><b>Local workspace</b>
         <span class="ws-sub">{origin.replace(/^https?:\/\//, '')}</span></span>
     </button>
-    <section class="recent" aria-label="Recent chats">
+    {#if recentChats.length}<section class="recent" aria-label="Recent chats">
       <div class="recent-head">
         <h2>Recent chats</h2>
         {#if recentChats.length}<span class="recent-count">{recentChats.length}</span>{/if}
@@ -382,23 +431,58 @@
             </button></li>
           {/each}
         </ul>
-      {:else}
-        <p class="recent-empty">No recent chats yet</p>
       {/if}
-    </section>
+    </section>{/if}
     <!-- svelte-ignore a11y_no_noninteractive_element_interactions (arrow-key roving focus for nav buttons) -->
     <nav class="nav" aria-label="Primary" onkeydown={navKeys}>
-      {#each SECTIONS as [section, items]}
-        <div class="nav-sec" aria-hidden="true">{$t(section)}</div>
-        {#each items as [id, key]}
-          <button data-nav class={page === id ? 'active' : ''} title={$t(key)}
-            aria-current={page === id ? 'page' : undefined}
-            onclick={() => go(id)}>
-            <span class="ico" aria-hidden="true">{@html icon(id)}</span>
-            <span class="nav-label">{$t(key)}</span>
-            {#if id === 'museai' || id === 'geminiweb' || id === 'chatgptweb' || id === 'claudeweb' || id === 'grokweb'}<span class="badge new">NEW</span>{:else if badge(id) != null}<span class="badge">{badge(id)}</span>{/if}
+      {#each SECTIONS as sec (sec.id)}
+        {#if sec.collapsible}
+          <button class="nav-sec-btn" onclick={() => sectionHeaderClick(sec)}
+            aria-expanded={sectionOpen(sec)} title={$t(sec.id)}>
+            <span class="ico" aria-hidden="true">{@html icon(sec.id)}</span>
+            <span class="nav-label">{$t(sec.id)}</span>
+            <span class="chev {sectionOpen(sec) ? 'open' : ''}" aria-hidden="true">
+              <svg viewBox="0 0 24 24"><path d="M9 5l7 7-7 7"/></svg></span>
           </button>
-        {/each}
+        {:else}
+          <div class="nav-sec" aria-hidden="true">{$t(sec.id)}</div>
+        {/if}
+        {#if sectionOpen(sec)}
+          {#each sec.items as it (it.id)}
+            <div class="nav-row">
+              <button data-nav class="nav-item {page === it.id ? 'active' : ''} {it.children && holdsPage(it.children, page) ? 'active-parent' : ''}"
+                title={$t(it.key)} aria-current={page === it.id ? 'page' : undefined}
+                onclick={() => go(it.id)}>
+                <span class="ico" aria-hidden="true">{@html icon(it.id)}</span>
+                <span class="nav-label">{$t(it.key)}</span>
+                {#if badge(it.id) != null}<span class="badge">{badge(it.id)}</span>{/if}
+              </button>
+              {#if it.children?.length}
+                <button class="nav-chev" onclick={() => toggleNav('grp:' + it.id)}
+                  aria-expanded={groupOpen(it)}
+                  aria-label="{groupOpen(it) ? 'Collapse' : 'Expand'} {$t(it.key)}"
+                  title="{groupOpen(it) ? 'Collapse' : 'Expand'} {$t(it.key)}">
+                  <span class="chev {groupOpen(it) ? 'open' : ''}" aria-hidden="true">
+                    <svg viewBox="0 0 24 24"><path d="M9 5l7 7-7 7"/></svg></span>
+                </button>
+              {/if}
+            </div>
+            {#if it.children?.length && groupOpen(it)}
+              <div class="nav-children">
+                {#each it.children as child (child.id)}
+                  <button data-nav class="nav-item nav-child {page === child.id ? 'active' : ''}"
+                    title={$t(child.key)} aria-current={page === child.id ? 'page' : undefined}
+                    onclick={() => go(child.id)}>
+                    <span class="ico" aria-hidden="true">{@html icon(child.id)}</span>
+                    <span class="nav-label">{$t(child.key)}</span>
+                    {#if ['museai','geminiweb','chatgptweb','claudeweb','grokweb'].includes(child.id)}
+                      <span class="new-dot" title="New" aria-label="New"></span>{/if}
+                  </button>
+                {/each}
+              </div>
+            {/if}
+          {/each}
+        {/if}
       {/each}
     </nav>
     <div class="side-foot">
@@ -479,7 +563,7 @@
         onclick={() => (navOpen = !navOpen)}>
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
       </button>
-      <div><h1>{$t(meta[1])}</h1><p>{meta[2]}</p></div>
+      <div><h1>{$t(meta.key)}</h1><p>{meta.sub}</p></div>
       <div class="top-actions">
         <div class="search">
           <input id="global-search" placeholder="{$t('search')}  ⌘K" bind:value={search} onkeydown={doSearch}

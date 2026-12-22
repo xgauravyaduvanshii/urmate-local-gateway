@@ -3310,6 +3310,16 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .route("/api/models", get(api_models))
         .route("/api/presets", get(api_presets))
         .route("/api/bridges", get(api_bridges).post(api_bridges_post))
+        // Codex integration: connect/disconnect ~/.codex, generated model
+        // catalog + reload, launcher shim (see codex.rs). Admin-guarded
+        // like the rest of the management API.
+        .route("/api/codex", get(crate::codex::api_status))
+        .route("/api/codex/status", get(crate::codex::api_status))
+        .route("/api/codex/connect", post(crate::codex::api_connect))
+        .route("/api/codex/disconnect", post(crate::codex::api_disconnect))
+        .route("/api/codex/reload-models", post(crate::codex::api_reload_models))
+        .route("/api/codex/shim", post(crate::codex::api_shim))
+        .route("/api/codex/shim/uninstall", post(crate::codex::api_shim_uninstall))
         .route("/api/providers", get(list_providers).post(create_provider))
         .route("/api/providers/test", post(test_unsaved_provider))
         .route(
@@ -3529,6 +3539,7 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .route("/api/tunl/start", post(crate::tunl::api_start))
         .route("/api/tunl/stop", post(crate::tunl::api_stop))
         .route("/api/tunl/config", post(crate::tunl::api_config))
+        .route("/api/tunl/verify", post(crate::tunl::api_verify))
         // Sidecar + Ollama (gateway auth, admin-exempt)
         .route("/api/sidecar/search", post(sidecar_search))
         .route("/api/sidecar/vision", post(sidecar_vision))

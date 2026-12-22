@@ -969,6 +969,7 @@ pub fn accounts_payload(state: &AppState, cfg: &Config, entries: &[Value]) -> Va
                 "flow": m.preset.map(|p| p.flow).unwrap_or("pkce"),
                 "requiresOwnApp": m.preset.map(|p| p.requires_own_app).unwrap_or(false)
                     && m.provider.client_id.is_empty(),
+                "oneClick": m.preset.map(|p| p.one_click()).unwrap_or(false) && !m.overridden,
                 "connected": info.is_some(),
                 "maskedLabel": info.and_then(|i| i.get("maskedLabel")).cloned().unwrap_or(json!("")),
                 "storedAt": info.and_then(|i| i.get("storedAt")).cloned().unwrap_or(Value::Null),

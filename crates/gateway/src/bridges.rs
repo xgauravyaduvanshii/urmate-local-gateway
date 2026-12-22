@@ -105,6 +105,7 @@ pub fn bridges(ctx: &BridgeContext) -> Vec<Value> {
             "mkdir -p ~/.codex\ncat >> ~/.codex/config.toml <<'EOF'\n{codex_responses}EOF\nexport ULG_API_KEY=\"{key}\"\ncodex --model \"{model}\""
         ),
         &[
+            "Preferred: dashboard Overview/Clients -> Codex -> Connect Codex (or `ulg codex connect`) writes ~/.codex/config.toml + the urmate profile + a generated model catalog of every enabled model, with backup/restore; `ulg codex reload-models` refreshes the picker and `ulg codex shim install` installs a launcher wrapper. This snippet is the manual fallback (single model, no catalog).",
             "Model routing: use \"provider/model\" (e.g. anthropic/claude-sonnet-4-20250514) — the gateway routes to that provider and translates Responses <-> its dialect, tool calls included.",
             "wire_api = \"responses\" needs POST /v1/responses (current Codex). Older Codex builds use wire_api = \"chat\" (POST /v1/chat/completions); that config is in variants.chat.",
             auth_note,

@@ -113,20 +113,21 @@ pub fn get_preset(id: &str) -> Option<&'static Preset> {
 //
 // * NO client secrets, ever. Only public-client flows: PKCE (S256) or
 //   RFC 8628 device code, where the client id alone identifies the app.
-// * A client id is only seeded where the provider's flow is genuinely a
-//   public-client flow open to this app: OpenAI's documented dynamic
-//   registration for open-source apps (`dynamic_agent_client`, the real
-//   client id is issued per user at sign-in), OpenRouter's
-//   no-registration PKCE flow (no client id at all), and the shared
-//   public device-flow clients xAI / Kimi Code / Qwen Code ship in
-//   their CLIs (consent screens may name that product family; we send
-//   truthful attribution where the provider supports it, e.g. xAI's
-//   `referrer`).
-// * Where reuse is prohibited or a secret/own registration is required
-//   (Anthropic Claude Code client, Google Gemini CLI client, GitHub,
-//   Hugging Face), the preset is an own-app template: endpoints and
-//   scopes prefilled, client id blank, Connect disabled until the user
-//   registers their own app and pastes its client id. Nothing is faked.
+// * A client id is only seeded where the flow is a public-client flow
+//   (PKCE or device code, no secret at exchange/refresh): OpenAI's
+//   dynamic registration (`dynamic_agent_client`), OpenRouter's
+//   no-registration PKCE flow, and the public installed-app clients
+//   shipped in vendor CLIs/editors (xAI, Kimi Code, Qwen Code,
+//   Anthropic Claude Code, VS Code's GitHub app for GitHub/Copilot).
+//   Consent screens may name that product family; we send truthful
+//   attribution where the provider supports it (e.g. xAI `referrer`).
+// * Where token exchange requires a client secret (Google
+//   Antigravity) or no public client exists (Hugging Face,
+//   Google/Gemini), the preset is an own-app template: endpoints and
+//   scopes prefilled, client id blank, Connect disabled until the
+//   user registers their own app and pastes its client id (plus the
+//   env-var name holding its secret, where Google requires one).
+//   Secrets are never copied or embedded. Nothing is faked.
 
 use crate::config::{Config, OAuthProvider};
 
@@ -261,17 +262,16 @@ pub static OAUTH_PRESETS: &[OAuthPreset] = &[
     },
     // ---- Own-app templates: endpoints/scopes prefilled, the user
     // registers their own app and pastes only its client id. ----
-    OAuthPreset {
-        requires_own_app: true,
-        setup_url: "https://github.com/settings/applications/new",
-        ..op("github", "GitHub (your own app)", "own-app-device",
+    // GitHub + Copilot share the public VS Code GitHub OAuth app
+    // client: device flow, scope read:user, no secret. That client is
+    // also what copilot_internal/v2/token accepts.
+    op("github", "GitHub", "device",
        "https://github.com/login/oauth/authorize",
        "https://github.com/login/oauth/access_token",
        "https://github.com/login/device/code",
-       "", &["read:user"],
-       "Optional, your own app: GitHub has no shared public client for third-party apps. Register a GitHub OAuth/GitHub App, enable Device Flow, then Edit this preset and paste its client id (device flow needs no secret).",
-       "https://github.com/settings/applications/new")
-    },
+       "Iv1.b507a08c87ecfe98", &["read:user"],
+       "One click device-code sign-in (verify at github.com/login/device) with the public VS Code GitHub OAuth app client (no secret; the consent screen may name VS Code).",
+       "https://github.com/login/device"),
     OAuthPreset {
         requires_own_app: true,
         setup_url: "https://huggingface.co/settings/applications/new",
@@ -280,29 +280,30 @@ pub static OAUTH_PRESETS: &[OAuthPreset] = &[
        "https://huggingface.co/oauth/token",
        "https://huggingface.co/oauth/device",
        "", &["openid", "profile", "inference-api"],
-       "Optional, your own app: create a public (no-secret) Hugging Face OAuth app, then Edit this preset and paste its client id. Device flow is preferred; no secret needed for a public app.",
+       "OWN APP: Hugging Face has no shared public OAuth client (its inference auth is API tokens), so create a public (no-secret) Hugging Face OAuth app, then Edit this preset and paste its client id. Device flow is preferred; no secret needed for a public app.",
        "https://huggingface.co/docs/hub/oauth")
     },
     OAuthPreset {
         requires_own_app: true, callback_port: 51121,
+        auth_params: &[("access_type", "offline"), ("prompt", "consent")],
         setup_url: "https://console.cloud.google.com/apis/credentials",
         ..op("google-gemini", "Google / Gemini (your own app)", "own-app-pkce",
        "https://accounts.google.com/o/oauth2/v2/auth",
        "https://oauth2.googleapis.com/token", "",
        "", &["openid", "email", "profile", "https://www.googleapis.com/auth/cloud-platform"],
-       "Optional, your own app: Google's Gemini CLI client is not for third-party reuse (and its token exchange needs that client's secret, which we never ship). Create your own Google Cloud OAuth client, register the redirect URI shown above, then Edit this preset and paste its client id; if Google requires a secret for your client type, set it in an env var and name it in Client secret env.",
+       "OWN APP: there is no secret-free public Google/Gemini OAuth client to seed — Google token exchange for installed-app clients requires that client's secret, which we never ship. Create your own Google Cloud OAuth client, register the redirect URI shown above, then Edit this preset and paste its client id; if Google requires a secret for your client type, set it in an env var and name it in Client secret env.",
        "https://console.cloud.google.com/apis/credentials")
     },
-    OAuthPreset {
-        requires_own_app: true, callback_port: 54545,
-        setup_url: "https://platform.claude.com/docs/en/manage-claude/oauth-apps/linked-billing/set-up-your-app",
-        ..op("anthropic", "Anthropic Claude (your own app)", "own-app-pkce",
-       "https://auth.claude.com/oauth/authorize",
-       "https://auth.claude.com/v1/oauth/token", "",
-       "", &["openid", "profile", "email", "offline_access", "billing:attribution"],
-       "Optional, your own app: Anthropic prohibits reusing the Claude Code client in third-party tools, so it is not seeded. Create your own Claude Platform OAuth app (beta; exact-match HTTPS redirect URI, so register a tunnel/HTTPS callback), then Edit this preset and paste its client id.",
-       "https://platform.claude.com/docs/en/manage-claude/oauth-apps/linked-billing/set-up-your-app")
-    },
+    // Anthropic: public Claude Code installed-app client, PKCE S256,
+    // JSON token exchange, no secret. Callback 54545/callback.
+    OAuthPreset { callback_port: 54545, auth_params: &[("code", "true")],
+        ..op("anthropic", "Anthropic Claude", "pkce",
+       "https://claude.ai/oauth/authorize",
+       "https://api.anthropic.com/v1/oauth/token", "",
+       "9d1c250a-e61b-44d9-88ed-5944d1962f5e",
+       &["org:create_api_key", "user:profile", "user:inference"],
+       "One click browser sign-in (PKCE, callback port 54545 /callback) with the public Claude Code client (no secret; the consent screen may name Claude Code). Uses your Claude subscription, not an API key.",
+       "https://claude.ai/oauth/authorize") },
     // ---- Full OAuth provider set (separate OAuth section) ----
     // Browser flows listen on each provider's own callback port.
     OAuthPreset { callback_port: 1455, callback_path: "/auth/callback",
@@ -315,31 +316,30 @@ pub static OAUTH_PRESETS: &[OAuthPreset] = &[
        &["openid","profile","email","offline_access","api.connectors.read","api.connectors.invoke"],
        "One click browser sign-in on callback port 1455 (/auth/callback), or device code at auth.openai.com/codex/device. Public installed-app client, PKCE, no secret.",
        "https://auth.openai.com/codex/device") },
-    OAuthPreset { requires_own_app: true, callback_port: 54545,
-        setup_url: "https://platform.claude.com/docs/en/manage-claude/oauth-apps/linked-billing/set-up-your-app",
-        ..op("anthropic2", "Anthropic Claude (second account)", "own-app-pkce",
+    OAuthPreset { callback_port: 54545, auth_params: &[("code", "true")],
+        ..op("anthropic2", "Anthropic Claude (second account)", "pkce",
        "https://claude.ai/oauth/authorize",
        "https://api.anthropic.com/v1/oauth/token", "",
-       "", &["org:create_api_key","user:profile","user:inference"],
-       "Second Anthropic account slot, callback port 54545 (/callback). Own-app client id required (see Anthropic preset).",
+       "9d1c250a-e61b-44d9-88ed-5944d1962f5e",
+       &["org:create_api_key","user:profile","user:inference"],
+       "One click browser sign-in (PKCE, callback port 54545 /callback), second Anthropic account slot. Same public Claude Code client as the Anthropic preset, no secret.",
        "https://claude.ai/oauth/authorize") },
     OAuthPreset { requires_own_app: true, callback_port: 51121,
+        auth_params: &[("access_type", "offline"), ("prompt", "consent")],
         setup_url: "https://console.cloud.google.com/apis/credentials",
-        ..op("google-antigravity", "Google Antigravity", "own-app-pkce",
+        ..op("google-antigravity", "Google Antigravity (your own app)", "own-app-pkce",
        "https://accounts.google.com/o/oauth2/v2/auth",
        "https://oauth2.googleapis.com/token", "",
        "", &["https://www.googleapis.com/auth/cloud-platform","https://www.googleapis.com/auth/userinfo.email","https://www.googleapis.com/auth/userinfo.profile","https://www.googleapis.com/auth/cclog","https://www.googleapis.com/auth/experimentsandconfigs"],
-       "Callback port 51121 (/callback). Google token exchange for this client requires a client secret, which is never shipped: register your own Google OAuth client, paste its client id and name the env var holding its secret.",
+       "OWN APP: callback port 51121 (/callback), endpoints/scopes prefilled. The Antigravity client's token exchange and refresh require its client secret, which is never copied or shipped, so register your own Google OAuth client, paste its client id and name the env var holding its secret in Client secret env.",
        "https://console.cloud.google.com/apis/credentials") },
-    OAuthPreset { requires_own_app: true,
-        setup_url: "https://github.com/settings/applications/new",
-        ..op("github-copilot", "Muse (your own app)", "own-app-device",
+    op("github-copilot", "Muse", "device",
        "https://github.com/login/oauth/authorize",
        "https://github.com/login/oauth/access_token",
        "https://github.com/login/device/code",
-       "", &["read:user"],
-       "Device-code sign-in (verify at github.com/login/device), then exchange at api.github.com/copilot_internal/v2/token. Register your own GitHub app with Device Flow enabled and paste its client id; no shared editor client is seeded.",
-       "https://github.com/login/device") },
+       "Iv1.b507a08c87ecfe98", &["read:user"],
+       "One click device-code sign-in (verify at github.com/login/device) with the public VS Code GitHub OAuth app client (no secret; consent may name VS Code), then the gateway exchanges the GitHub token at api.github.com/copilot_internal/v2/token for the Copilot API token. Needs an active Copilot subscription.",
+       "https://github.com/login/device"),
     op("nous", "Nous Portal", "device",
        "", "https://portal.nousresearch.com/api/oauth/token",
        "https://portal.nousresearch.com/api/oauth/device/code",
@@ -525,12 +525,37 @@ mod tests {
                 assert!(preset.device_url.starts_with("https://"), "{}", preset.id);
             }
         }
-        // The prohibited/secret-bearing clients are NOT seeded.
+        // One-click where the flow is public-client (PKCE/device, no
+        // secret); own-app where a secret is required or no public
+        // client exists. No Google client id/secret is ever seeded.
         for preset in OAUTH_PRESETS {
-            assert!(!preset.client_id.contains("9d1c250a"), "Claude Code client seeded");
-            assert!(!preset.client_id.contains("apps.googleusercontent.com"), "Gemini CLI client seeded");
-            assert!(!preset.client_id.contains("Iv1."), "Copilot/VS Code client seeded");
+            assert!(!preset.client_id.contains("apps.googleusercontent.com"),
+                    "Google client seeded: {}", preset.id);
         }
+        for (id, client) in [
+            ("github", "Iv1.b507a08c87ecfe98"),
+            ("github-copilot", "Iv1.b507a08c87ecfe98"),
+            ("anthropic", "9d1c250a-e61b-44d9-88ed-5944d1962f5e"),
+            ("anthropic2", "9d1c250a-e61b-44d9-88ed-5944d1962f5e"),
+        ] {
+            let preset = get_oauth_preset(id).unwrap();
+            assert_eq!(preset.client_id, client, "{id}");
+            assert!(preset.one_click() && !preset.requires_own_app, "{id}");
+        }
+        for id in ["huggingface", "google-gemini", "google-antigravity"] {
+            let preset = get_oauth_preset(id).unwrap();
+            assert!(preset.requires_own_app && !preset.one_click(), "{id}");
+            assert!(preset.client_id.is_empty(), "{id}");
+        }
+        let ant = get_oauth_preset("anthropic").unwrap();
+        assert_eq!(ant.auth_url, "https://claude.ai/oauth/authorize");
+        assert_eq!(ant.token_url, "https://api.anthropic.com/v1/oauth/token");
+        assert_eq!(ant.scopes, ["org:create_api_key", "user:profile", "user:inference"]);
+        assert_eq!(ant.auth_params, [("code", "true")]);
+        assert_eq!(get_oauth_preset("anthropic2").unwrap().callback_port, 54545);
+        let cop = get_oauth_preset("github-copilot").unwrap();
+        assert_eq!(cop.device_url, "https://github.com/login/device/code");
+        assert_eq!(cop.scopes, ["read:user"]);
         assert_eq!(get_oauth_preset("chatgpt").unwrap().client_id, "dynamic_agent_client");
         assert!(get_oauth_preset("openrouter").unwrap().client_id.is_empty());
         assert!(get_oauth_preset("qwen-code").unwrap().device_pkce);

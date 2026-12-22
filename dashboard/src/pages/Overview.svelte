@@ -1,5 +1,6 @@
 <script>
   import { fmt, compact, ago } from '../lib/api.js';
+  import CodexPanel from '../components/CodexPanel.svelte';
   let { data, go, toast } = $props();
   const o = $derived(data.overview);
   // Getting-started checklist + recent failures
@@ -145,6 +146,8 @@
     <div class="val">{fmt(o.avgLatencyMs)}<small>ms</small></div>
     <span class="muted small">{compact(o.totalTokens)} tokens · uptime {uptime}</span></div>
 </div>
+
+<CodexPanel {toast} compact />
 
 {#if !gsDismissed && gsDone < steps.length}
   <div class="card" style="margin-bottom:12px">

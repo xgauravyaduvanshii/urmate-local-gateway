@@ -32,7 +32,9 @@ accepted, or stored inline):
 | xAI Grok | Device code | Shared public Grok CLI client; `referrer=urmate-local-gateway` attribution sent to xAI. |
 | Kimi Code | Device code | Public Kimi Code client; `X-Msh-*` device headers with a stable per-install device ID. |
 | Qwen Code | Device code + PKCE | Public `qwen-code-cli` client at `auth.qwen.ai`; Plus/Pro subscription. |
-| GitHub, Hugging Face, Google/Gemini, Anthropic Claude | Own app | No shared public client exists (or reuse is prohibited / a secret is required), so endpoints and scopes are prefilled and you paste your own registered app's client ID via Edit. Connect stays disabled until then. |
+| GitHub, Muse | Device code | Public VS Code GitHub OAuth app client, scope `read:user`, verify at `github.com/login/device`; Copilot then exchanges at `api.github.com/copilot_internal/v2/token`. Consent may name VS Code. |
+| Anthropic Claude (+ second account) | PKCE | Public Claude Code client, callback `127.0.0.1:54545/callback`, JSON token exchange. Uses your Claude subscription, not an API key; consent may name Claude Code. |
+| Hugging Face, Google/Gemini, Google Antigravity | Own app | No secret-free public client exists (Google exchange/refresh requires a client secret, which is never shipped), so endpoints and scopes are prefilled and you paste your own registered app's client ID via Edit (plus the env-var name holding its secret for Google). Connect stays disabled until then. |
 
 A user `oauthProviders` entry in `config.json` with a preset's `id`
 overrides that preset; deleting the override (Reset to preset) reverts

@@ -222,6 +222,17 @@ fn resolve_token(cfg: &TunlConfig) -> (String, &'static str) {
     }
 }
 
+/// Saved tunl CLI login (`tunl login`) on this machine: config file
+/// exists with a token entry. We only check presence/key names — the
+/// value is never read into logs/responses; the SDK itself resolves
+/// it from the CLI config when no TUNNEL_TOKEN is supplied.
+fn cli_login_available() -> bool {
+    let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) else { return false };
+    let path = PathBuf::from(home).join(".urmate-tunnel").join("config.json");
+    let Ok(raw) = std::fs::read_to_string(path) else { return false };
+    serde_json::from_str::<Value>(&raw).map(|v| v.get("token").and_then(|t| t.as_str()).map(|t| !t.is_empty()).unwrap_or(false)).unwrap_or(false)
+}
+
 fn effective_subdomain(cfg: &TunlConfig) -> String {
     if !cfg.subdomain.is_empty() {
         return cfg.subdomain.clone();
@@ -296,6 +307,9 @@ struct TunlState {
     /// a crashed sidecar (same subdomain) while this holds.
     want_running: bool,
     port: u16,
+    verified: bool,
+    verified_at: Option<String>,
+    verify_error: Option<String>,
 }
 
 fn state() -> &'static Mutex<TunlState> {
@@ -321,6 +335,7 @@ fn child_status() -> (bool, Option<u32>) {
                 st.child = None;
                 st.stdin = None;
                 st.url = None;
+                st.verified = false;
                 st.tunnel_id = None;
                 st.started_at = None;
                 // Record the status only — do NOT stamp a generic
@@ -653,12 +668,16 @@ fn spawn_reader(home: PathBuf, stdout: std::process::ChildStdout, token: String)
                         .and_then(|t| t.as_str())
                         .map(|t| t.to_string());
                     st.phase = "running".to_string();
+                    st.verified = false;
+                    st.verified_at = None;
+                    st.verify_error = None;
                     st.last_error = None;
                     st.attempts = 0;
                     st.exit_status = None;
                     let shown = st.url.clone().unwrap_or_default();
                     drop(st);
                     append_log(&home, &format!("Tunnel ready: {shown}"));
+                    spawn_verify(home.clone(), shown);
                 }
                 "error" => {
                     let msg = v
@@ -689,6 +708,52 @@ fn spawn_reader(home: PathBuf, stdout: std::process::ChildStdout, token: String)
         // the process-exit check.
         lock().reader_done = true;
     });
+}
+
+/// Verify the exact public URL actually serves this gateway:
+/// GET <url>/healthz with retries (edge/DNS can lag the ready event).
+/// Sets verified/verifiedAt or verifyError in state — the dashboard
+/// shows "live" only with this proof, never on the SDK word alone.
+fn spawn_verify(home: PathBuf, url: String) {
+    if url.is_empty() { return; }
+    std::thread::spawn(move || {
+        let client = reqwest::blocking::Client::builder().timeout(Duration::from_secs(10)).build();
+        let Ok(client) = client else { return };
+        let mut last = String::new();
+        for attempt in 0..12 {
+            if lock().url.as_deref() != Some(url.as_str()) { return; }
+            match client.get(format!("{url}/healthz")).send() {
+                Ok(r) if r.status().is_success() => {
+                    let mut st = lock();
+                    if st.url.as_deref() == Some(url.as_str()) {
+                        st.verified = true;
+                        st.verified_at = Some(now_iso());
+                        st.verify_error = None;
+                    }
+                    append_log(&home, &format!("Tunnel verified: {url}/healthz OK"));
+                    return;
+                }
+                Ok(r) => last = format!("HTTP {}", r.status().as_u16()),
+                Err(e) => last = e.to_string(),
+            }
+            if attempt < 11 { std::thread::sleep(Duration::from_secs(5)); }
+        }
+        let mut st = lock();
+        if st.url.as_deref() == Some(url.as_str()) {
+            st.verified = false;
+            st.verify_error = Some(format!("Public URL did not answer /healthz yet ({last}). It may still be propagating — use Verify again."));
+        }
+        append_log(&home, &format!("Tunnel verify failed for {url}: {last}"));
+    });
+}
+
+/// POST /api/tunl/verify — re-probe the exact public URL now.
+pub async fn api_verify(State(state): State<Arc<AppState>>) -> Response {
+    let url = lock().url.clone();
+    match url {
+        Some(u) if !u.is_empty() => { spawn_verify(state.home.clone(), u); json_response(200, status_payload(&state)) }
+        _ => error_response(409, "Tunnel is not running — start it first."),
+    }
 }
 
 /// Reader thread for the sidecar's stderr: every line is redacted,
@@ -757,7 +822,8 @@ fn start_inner(home: &Path, port: u16) -> Result<(), String> {
     }
     let mut cfg = load_config(home);
     let (token, _source) = resolve_token(&cfg);
-    if token.is_empty() {
+    let use_cli_login = token.is_empty() && cli_login_available();
+    if token.is_empty() && !use_cli_login {
         let msg = "No tunl token yet. Paste a token below (create one at \
                    urmate.tech → Dashboard → Tunnel → Settings → API Tokens) \
                    or set TUNNEL_TOKEN in the gateway environment, then start again."
@@ -802,8 +868,7 @@ fn start_inner(home: &Path, port: u16) -> Result<(), String> {
         }
         ensure_private_dir(&tunl_dir(home))?;
         let mut cmd = Command::new(node_bin());
-        let mut child = no_window(&mut cmd)
-            .arg(dir.join("tunl-sidecar.mjs"))
+        cmd.arg(dir.join("tunl-sidecar.mjs"))
             .current_dir(&dir)
             .env("TUNL_PORT", port.to_string())
             .env("TUNL_SUBDOMAIN", &subdomain)
@@ -812,7 +877,11 @@ fn start_inner(home: &Path, port: u16) -> Result<(), String> {
             // point somewhere else entirely in the child.
             .env("TUNL_CWD", tunl_dir(home))
             // Token via child environment only — never argv or logs.
-            .env("TUNNEL_TOKEN", &token)
+            // With a saved CLI login and no stored token, omit it so
+            // the SDK resolves the CLI config itself.
+            .env("TUNL_ALLOW_CLI_LOGIN", if use_cli_login { "1" } else { "0" });
+        if !token.is_empty() { cmd.env("TUNNEL_TOKEN", &token); } else { cmd.env_remove("TUNNEL_TOKEN"); }
+        let mut child = no_window(&mut cmd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1181,6 +1250,7 @@ fn build_status(
 fn status_payload(state: &AppState) -> Value {
     let cfg = load_config(&state.home);
     let (_token, source) = resolve_token(&cfg);
+    let source = if source == "none" && cli_login_available() { "cli-login" } else { source };
     let (running, pid) = child_status();
     let (phase, url, subdomain, started_at, restarts, last_error, port) = {
         let st = lock();
@@ -1227,6 +1297,10 @@ fn status_payload(state: &AppState) -> Value {
     payload["nodeBundled"] = json!(node_bundled());
     payload["sdkBundled"] = json!(sdk_bundled());
     payload["retryAttempt"] = json!(attempts);
+    { let st = lock(); payload["verified"] = json!(st.verified && running);
+      payload["verifiedAt"] = json!(st.verified_at);
+      payload["verifyError"] = json!(st.verify_error);
+      payload["apiUrl"] = json!(st.url.as_ref().filter(|_| running).map(|u| format!("{u}/v1"))); }
     payload["maxRetries"] = json!(MAX_RETRIES);
     payload
 }

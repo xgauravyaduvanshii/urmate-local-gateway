@@ -8,6 +8,7 @@
 
 pub mod batch2;
 pub mod bridges;
+pub mod codex;
 pub mod config;
 pub mod features;
 pub mod mgmt;

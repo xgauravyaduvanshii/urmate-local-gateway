@@ -5,6 +5,7 @@
   import { t, fmtNum, fmtCompact, fmtMoney, fmtPct, fmtRelative, fmtDate } from '../lib/i18n.js';
   import Breakdown from '../components/Breakdown.svelte';
   import DemoPill from '../components/DemoPill.svelte';
+  import CodexPanel from '../components/CodexPanel.svelte';
   let { data, toast, go } = $props();
   let clients = $state([]), demo = $state(true), loading = $state(true);
   let selected = $state(null), query = $state(''), sort = $state('requests');
@@ -99,6 +100,7 @@
     {:else}<div class="empty">No recent requests recorded for this client.</div>{/if}
   </div>
 {:else}
+  <CodexPanel {toast} />
   <div class="row" style="margin-bottom:12px">
     <span class="pill pink">{list.length} clients</span>
     <DemoPill {demo} endpoint="/api/connections"/>

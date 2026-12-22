@@ -4,7 +4,7 @@ Zero-dependency client for the gateway at `http://127.0.0.1:20200`
 (Node 18+, browsers, Deno, Bun). MIT © Gaurav Kumar Yadav · https://urmate.tech
 
 ```js
-import { GatewayClient, GatewayError } from "@urmate/local-gateway-sdk";
+import { GatewayClient, GatewayError } from "@urmatetech/local-gateway-sdk";
 
 const gw = new GatewayClient({ apiKey: process.env.ULG_API_KEY }); // baseUrl defaults to 127.0.0.1:20200
 
