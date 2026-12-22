@@ -267,7 +267,13 @@ jobs:
   publish:
     name: Publish release + latest.json
     needs: [native, desktop, macos-companion]
-    if: startsWith(github.ref, 'refs/tags/')
+    # Companion runner capacity must not block publishing installers:
+    # publish when native + all desktop targets succeeded, even if the
+    # optional companion job was cancelled/failed.
+    if: >-
+      always() && startsWith(github.ref, 'refs/tags/') &&
+      needs.native.result == 'success' &&
+      needs.desktop.result == 'success'
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
