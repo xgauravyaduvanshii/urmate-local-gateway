@@ -7,7 +7,9 @@
 // SwiftPM library target builds cleanly for `swift build`/`swift test`.
 
 import SwiftUI
+#if canImport(UrmateGatewayCore)
 import UrmateGatewayCore
+#endif
 import WidgetKit
 
 public struct GatewayEntry: TimelineEntry {

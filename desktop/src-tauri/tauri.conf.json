@@ -4,7 +4,7 @@
   "version": "0.3.0",
   "identifier": "tech.urmate.gateway",
   "build": {
-    "beforeBuildCommand": "npm --prefix ../../dashboard run build",
+    "beforeBuildCommand": "npm --prefix ../dashboard run build",
     "frontendDist": "../../dashboard/dist"
   },
   "app": {
