@@ -59,11 +59,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-14
+          - os: macos-latest
             target: aarch64-apple-darwin
             bundles: app,dmg
             ext: ""
-          - os: macos-14
+          - os: macos-latest
             target: x86_64-apple-darwin
             bundles: app,dmg
             ext: ""
@@ -114,8 +114,9 @@ jobs:
           cargo build --release --manifest-path crates/gateway/Cargo.toml --target ${{ matrix.target }}
           cargo build --release --manifest-path native/Cargo.toml --target ${{ matrix.target }}
           mkdir -p desktop/src-tauri/binaries
-          cp "crates/gateway/target/${{ matrix.target }}/release/ulg${{ matrix.ext }}" \
-             "desktop/src-tauri/binaries/ulg-${{ matrix.target }}${{ matrix.ext }}"
+          ULG_BIN="$(find crates -path "*${{ matrix.target }}/release/ulg${{ matrix.ext }}" -type f | head -1)"
+          test -n "$ULG_BIN" || { echo "ulg sidecar not found"; find crates -name 'ulg*' -type f | head; exit 1; }
+          cp "$ULG_BIN" "desktop/src-tauri/binaries/ulg-${{ matrix.target }}${{ matrix.ext }}"
           cp "native/target/${{ matrix.target }}/release/ulg-helper${{ matrix.ext }}" \
              "desktop/src-tauri/binaries/ulg-helper-${{ matrix.target }}${{ matrix.ext }}"
           ls -la desktop/src-tauri/binaries
@@ -198,7 +199,7 @@ jobs:
 
   macos-companion:
     name: macOS companion + widget
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - name: SwiftPM build + tests
