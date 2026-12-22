@@ -323,6 +323,24 @@ pub async fn diagnose_model(State(state): State<Arc<AppState>>, bytes: Bytes) ->
 }
 
 // ------------------------------------------------- accounts / pools
+//
+// Multi-account pool API. Three account sources are merged into one list:
+//   * stored accounts   — `cfg.accounts` entries the user added/imported
+//     (several may link the same providerId; that is the pool),
+//   * provider accounts — one derived card per configured provider, shown
+//     only while no stored account links that provider,
+//   * OAuth accounts    — one derived card per *connected* OAuth login
+//     (masked label only), unless a provider/stored account already
+//     represents that id.
+// Editing/pausing a derived card materialises a stored "overlay" entry
+// with the same id (source "provider"/"oauth"); deleting the overlay
+// returns to the derived card. Deleting a provider/OAuth login itself
+// stays with /api/providers/:id and /api/oauth/disconnect.
+// Selection + the global credits toggle live in `cfg.advanced`
+// (selectedAccountId / selectedProviderId / accountsCreditsEnabled) so
+// they persist in config.json without a schema change. Tokens/secrets
+// are never stored on accounts and never returned: input is whitelisted
+// field-by-field and secret-shaped keys are counted + dropped.
 
 pub fn provider_paused(state: &AppState, provider: &Provider) -> bool {
     if provider.paused {
@@ -339,37 +357,1058 @@ pub fn provider_paused(state: &AppState, provider: &Provider) -> bool {
         .unwrap_or(false)
 }
 
-pub fn accounts_payload(state: &AppState, cfg: &Config) -> Value {
-    let failures = state.batch2.account_failures.lock().map(|m| m.clone()).unwrap_or_default();
-    let paused_map = state.batch2.account_paused.lock().map(|m| m.clone()).unwrap_or_default();
+fn acct_str(raw: &Value, keys: &[&str]) -> Option<String> {
+    keys.iter()
+        .find_map(|k| raw.get(*k).and_then(|v| v.as_str()))
+        .map(|s| s.trim().chars().take(160).collect::<String>())
+        .filter(|s| !s.is_empty())
+}
+
+fn acct_num(raw: &Value, keys: &[&str]) -> Option<f64> {
+    keys.iter()
+        .find_map(|k| raw.get(*k))
+        .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())))
+        .filter(|n| n.is_finite())
+}
+
+/// Secret-shaped key names (token/secret/password/apiKey/cookie/...).
+/// Values under such keys are dropped on input and never echoed back.
+pub fn is_secret_key(key: &str) -> bool {
+    let k = key.to_lowercase().replace(['-', ' '], "_");
+    [
+        "token", "secret", "password", "passwd", "api_key", "apikey",
+        "authorization", "cookie", "credential", "private_key", "access_key",
+        "refresh", "session_key", "bearer",
+    ]
+    .iter()
+    .any(|needle| k.contains(needle))
+}
+
+/// Count secret-shaped keys anywhere in a payload (for import reports).
+pub fn count_secret_fields(raw: &Value) -> usize {
+    match raw {
+        Value::Object(map) => map
+            .iter()
+            .map(|(k, v)| (is_secret_key(k) as usize) + count_secret_fields(v))
+            .sum(),
+        Value::Array(items) => items.iter().map(count_secret_fields).sum(),
+        _ => 0,
+    }
+}
+
+/// Mask an identity label for display: "gaurav@x.com" -> "g•••@x.com",
+/// "Gaurav Yadav" -> "G•••v". Never returns the raw value.
+pub fn mask_label(raw: &str) -> String {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return String::new();
+    }
+    if let Some((local, domain)) = raw.split_once('@') {
+        let first = local.chars().next().unwrap_or('•');
+        return format!("{first}•••@{domain}");
+    }
+    let chars: Vec<char> = raw.chars().collect();
+    if chars.len() <= 2 {
+        return "•••".to_string();
+    }
+    format!("{}•••{}", chars[0], chars[chars.len() - 1])
+}
+
+/// Whitelist-sanitize one account input into a stored `cfg.accounts`
+/// entry. Only known, non-secret fields survive; anything else in the
+/// payload (tokens, keys, cookies, nested blobs) is dropped.
+pub fn sanitize_account_input(raw: &Value, source: &str) -> Result<Value, String> {
+    if !raw.is_object() {
+        return Err("account must be a JSON object".to_string());
+    }
+    let provider_id = acct_str(raw, &["providerId", "provider_id", "provider"])
+        .map(|s| slugify(&s));
+    let label = acct_str(raw, &["label", "name", "title"]);
+    if provider_id.is_none() && label.is_none() {
+        return Err("account needs providerId (or at least a label)".to_string());
+    }
+    let provider_id = provider_id.unwrap_or_else(|| slugify(label.as_deref().unwrap_or("account")));
+    let label = label.unwrap_or_else(|| provider_id.clone());
+    let alias = acct_str(raw, &["alias"]).unwrap_or_else(|| label.clone());
+    let quota_percent = match acct_num(raw, &["quotaPercent", "quota_percent", "quota"]) {
+        Some(n) if (0.0..=100.0).contains(&n) => Some(n),
+        Some(_) => return Err("quotaPercent must be between 0 and 100".to_string()),
+        None => None,
+    };
+    let credits = match acct_num(raw, &["credits", "creditBalance", "balance"]) {
+        Some(n) if n >= 0.0 => Some(n),
+        Some(_) => return Err("credits must be >= 0".to_string()),
+        None => None,
+    };
+    let masked_label = acct_str(raw, &["maskedLabel"])
+        .or_else(|| acct_str(raw, &["email", "accountEmail"]).map(|e| mask_label(&e)))
+        .unwrap_or_default();
+    let mut entry = json!({
+        "providerId": provider_id,
+        "label": label,
+        "alias": alias,
+        "plan": acct_str(raw, &["plan", "tier"]).unwrap_or_default(),
+        "source": source,
+        "paused": raw.get("paused").and_then(|v| v.as_bool()).unwrap_or(false),
+        "pausedUntilUnix": raw.get("pausedUntilUnix").and_then(|v| v.as_i64()).unwrap_or(0),
+        "pauseReason": acct_str(raw, &["pauseReason"]).unwrap_or_default(),
+        "maskedLabel": masked_label,
+        "createdAt": acct_str(raw, &["createdAt"]).unwrap_or_else(now_iso),
+        "updatedAt": now_iso(),
+    });
+    if let Some(id) = acct_str(raw, &["id"]) {
+        entry["id"] = json!(slugify(&id));
+    }
+    if let Some(q) = quota_percent {
+        entry["quotaPercent"] = json!(q);
+    }
+    if let Some(c) = credits {
+        entry["credits"] = json!(c);
+    }
+    if let Some(enabled) = raw
+        .get("creditsEnabled")
+        .or_else(|| raw.get("showCredits"))
+        .and_then(|v| v.as_bool())
+    {
+        entry["creditsEnabled"] = json!(enabled);
+    }
+    Ok(entry)
+}
+
+fn stored_accounts(cfg: &Config) -> Vec<Value> {
+    cfg.accounts
+        .iter()
+        .filter(|a| a.is_object() && a.get("id").and_then(|v| v.as_str()).is_some())
+        .cloned()
+        .collect()
+}
+
+fn unique_account_id(cfg: &Config, base: &str) -> String {
+    let taken = |id: &str| {
+        cfg.accounts.iter().any(|a| a.get("id").and_then(|v| v.as_str()) == Some(id))
+            || cfg.providers.iter().any(|p| p.id == id)
+    };
+    if !taken(base) {
+        return base.to_string();
+    }
+    for n in 2..1000 {
+        let candidate = format!("{base}-{n}");
+        if !taken(&candidate) {
+            return candidate;
+        }
+    }
+    format!("{base}-{}", random_hex(3))
+}
+
+pub fn credits_enabled_global(cfg: &Config) -> bool {
+    cfg.advanced
+        .get("accountsCreditsEnabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true)
+}
+
+fn selected_account_id(cfg: &Config) -> String {
+    cfg.advanced
+        .get("selectedAccountId")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string()
+}
+
+/// Provider the selected account prefers in routing, unless that account
+/// is paused or quota-exhausted (then rotation falls back to normal order).
+pub fn selected_provider_preference(cfg: &Config) -> Option<String> {
+    let provider_id = cfg
+        .advanced
+        .get("selectedProviderId")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let account_id = selected_account_id(cfg);
+    if let Some(account) = cfg
+        .accounts
+        .iter()
+        .find(|a| a.get("id").and_then(|v| v.as_str()) == Some(account_id.as_str()))
+    {
+        let paused = account.get("paused").and_then(|v| v.as_bool()).unwrap_or(false)
+            || account.get("pausedUntilUnix").and_then(|v| v.as_i64()).unwrap_or(0) > now_unix();
+        let exhausted = account
+            .get("quotaPercent")
+            .and_then(|v| v.as_f64())
+            .map(|q| q >= 100.0)
+            .unwrap_or(false);
+        if paused || exhausted {
+            return None;
+        }
+    }
+    Some(provider_id)
+}
+
+/// Stable-partition attempts so the selected account's provider is tried
+/// first. Only reorders attempts that already resolved — it never invents
+/// a route to a provider the request did not resolve to.
+pub fn prefer_selected_attempts(
+    cfg: &Config,
+    attempts: &mut Vec<(Provider, String, String)>,
+) {
+    let Some(provider_id) = selected_provider_preference(cfg) else { return };
+    if attempts.len() < 2 || attempts.first().map(|(p, _, _)| p.id.as_str()) == Some(provider_id.as_str()) {
+        return;
+    }
+    attempts.sort_by_key(|(p, _, _)| if p.id == provider_id { 0 } else { 1 });
+}
+
+// ---- usage / quota aggregation from usage entries ----
+
+fn usage_stats(entries: &[Value], matches: impl Fn(&Value) -> bool) -> Value {
+    let now = now_unix();
+    let windows = [("fiveHour", 5 * 3600), ("weekly", 7 * 86_400), ("monthly30d", 30 * 86_400)];
+    let (mut requests, mut errors, mut prompt, mut completion, mut total, mut cost) =
+        (0i64, 0i64, 0i64, 0i64, 0i64, 0f64);
+    let mut last_used = String::new();
+    let mut window_totals: HashMap<&str, (i64, i64, f64)> = HashMap::new();
+    for e in entries.iter().filter(|e| matches(e)) {
+        requests += 1;
+        if e.get("status").and_then(|v| v.as_i64()).unwrap_or(0) >= 400 {
+            errors += 1;
+        }
+        prompt += e.get("promptTokens").and_then(|v| v.as_i64()).unwrap_or(0);
+        completion += e.get("completionTokens").and_then(|v| v.as_i64()).unwrap_or(0);
+        let tokens = e.get("totalTokens").and_then(|v| v.as_i64()).unwrap_or(0);
+        total += tokens;
+        let c = e.get("costUsd").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        cost += c;
+        if let Some(ts) = e.get("ts").and_then(|v| v.as_str()) {
+            if ts > last_used.as_str() {
+                last_used = ts.to_string();
+            }
+            if let Some(unix) = crate::features::parse_iso_unix(ts) {
+                for (name, span) in windows {
+                    if unix >= now - span {
+                        let slot = window_totals.entry(name).or_insert((0, 0, 0.0));
+                        slot.0 += 1;
+                        slot.1 += tokens;
+                        slot.2 += c;
+                    }
+                }
+            }
+        }
+    }
+    let mut window_json = serde_json::Map::new();
+    for (name, span) in windows {
+        let (req, tok, c) = window_totals.get(name).copied().unwrap_or((0, 0, 0.0));
+        window_json.insert(
+            name.to_string(),
+            json!({"requests": req, "totalTokens": tok, "costUsd": c, "windowSeconds": span}),
+        );
+    }
     json!({
-        "accounts": cfg.providers.iter().map(|p| json!({
-            "id": p.id, "provider": p.id, "name": p.name, "adapter": p.adapter,
-            "kind": p.kind, "enabled": p.enabled, "models": p.models,
-            "keyCount": p.resolved_keys().len(),
-            "siblingGroup": p.sibling_group, "accountPool": p.account_pool,
-            "weight": p.weight, "paused": provider_paused(state, p),
-            "pausedUntilUnix": paused_map.get(&p.id).copied().unwrap_or(p.paused_until_unix),
-            "pauseReason": p.pause_reason,
-            "consecutiveFailures": failures.get(&p.id).copied().unwrap_or(0),
-        })).collect::<Vec<_>>(),
-        "pools": cfg.account_pools,
-        "oauth": crate::presets::merged_oauth_providers(cfg).iter().map(|m| json!({
-            "id": m.provider.id, "name": m.provider.name,
-            "siblingGroup": m.provider.sibling_group,
-            "sharedLogin": m.provider.shared_login, "refreshOwner": m.provider.refresh_owner,
-            "builtIn": m.preset.is_some(), "overridden": m.overridden,
-            "flow": m.preset.map(|p| p.flow).unwrap_or("pkce"),
-            "requiresOwnApp": m.preset.map(|p| p.requires_own_app).unwrap_or(false)
-                && m.provider.client_id.is_empty(),
-        })).collect::<Vec<_>>(),
-        "placementPolicies": ["round_robin", "weighted", "least_used", "fill_first"],
+        "requests": requests, "errors": errors, "promptTokens": prompt,
+        "completionTokens": completion, "totalTokens": total, "costUsd": cost,
+        "lastUsedAt": if last_used.is_empty() { Value::Null } else { json!(last_used) },
+        "windows": Value::Object(window_json),
     })
 }
 
+/// Quota view for one account: manually reported percent merged with the
+/// percent computed from usage entries against `quotaLimits`
+/// (fiveHour/weekly/monthly Tokens|Requests|CostUsd). Effective percent
+/// is the max of the two; without either it is unknown (null), not 0.
+fn quota_view(cfg: &Config, reported: Option<f64>, usage: &Value) -> Value {
+    let limit_keys = [
+        ("fiveHour", "fiveHour"),
+        ("weekly", "weekly"),
+        ("monthly30d", "monthly"),
+    ];
+    let mut windows = serde_json::Map::new();
+    let mut computed: Option<f64> = None;
+    for (window, prefix) in limit_keys {
+        let stats = &usage["windows"][window];
+        let mut percent: Option<f64> = None;
+        for (field, suffix) in
+            [("totalTokens", "Tokens"), ("requests", "Requests"), ("costUsd", "CostUsd")]
+        {
+            if let Some(limit) = cfg
+                .quota_limits
+                .get(&format!("{prefix}{suffix}"))
+                .and_then(|v| v.as_f64())
+                .filter(|l| *l > 0.0)
+            {
+                let used = stats[field].as_f64().unwrap_or(0.0);
+                let p = used / limit * 100.0;
+                percent = Some(percent.map_or(p, |cur: f64| cur.max(p)));
+            }
+        }
+        if let Some(p) = percent {
+            computed = Some(computed.map_or(p, |cur: f64| cur.max(p)));
+        }
+        windows.insert(
+            window.to_string(),
+            json!({
+                "requests": stats["requests"], "totalTokens": stats["totalTokens"],
+                "costUsd": stats["costUsd"],
+                "percentUsed": percent.map(|p| json!(p)).unwrap_or(Value::Null),
+            }),
+        );
+    }
+    let effective = match (reported, computed) {
+        (Some(r), Some(c)) => Some(r.max(c)),
+        (Some(r), None) => Some(r),
+        (None, Some(c)) => Some(c),
+        (None, None) => None,
+    };
+    json!({
+        "percentUsed": effective.map(|p| json!(p)).unwrap_or(Value::Null),
+        "reportedPercent": reported.map(|p| json!(p)).unwrap_or(Value::Null),
+        "computedPercent": computed.map(|p| json!(p)).unwrap_or(Value::Null),
+        "remainingPercent": effective.map(|p| json!((100.0 - p).max(0.0))).unwrap_or(Value::Null),
+        "exhausted": effective.map(|p| p >= 100.0).unwrap_or(false),
+        "source": match (reported, computed) {
+            (Some(_), Some(_)) => "reported+usage",
+            (Some(_), None) => "reported",
+            (None, Some(_)) => "usage",
+            (None, None) => "unknown",
+        },
+        "windows": Value::Object(windows),
+        "limitsConfigured": !cfg.quota_limits.is_empty(),
+    })
+}
+
+// ---- OAuth connected slots (masked labels only, never token values) ----
+
+/// slot -> {maskedLabel, storedAt, expiresAt, hasRefreshToken, ownerProvider}
+fn oauth_slot_info(state: &AppState) -> HashMap<String, Value> {
+    let raw = std::fs::read_to_string(state.home.join("oauth_tokens.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    raw.into_iter()
+        .map(|(slot, token)| {
+            let label = ["email", "account_email", "user_email", "accountEmail", "name",
+                         "account_name", "label"]
+                .iter()
+                .find_map(|k| token.get(*k).and_then(|v| v.as_str()))
+                .filter(|s| !s.trim().is_empty())
+                .map(mask_label)
+                .unwrap_or_default();
+            let info = json!({
+                "maskedLabel": label,
+                "storedAt": token.get("storedAt").cloned().unwrap_or(Value::Null),
+                "expiresAt": token.get("expires_at")
+                    .or_else(|| token.get("expiresAt"))
+                    .or_else(|| token.get("exp"))
+                    .cloned().unwrap_or(Value::Null),
+                "hasRefreshToken": token.get("refresh_token")
+                    .and_then(|v| v.as_str()).map(|s| !s.is_empty()).unwrap_or(false),
+                "ownerProvider": token.get("ownerProvider").cloned().unwrap_or(Value::Null),
+            });
+            (slot, info)
+        })
+        .collect()
+}
+
+fn oauth_slot_for(provider: &crate::config::OAuthProvider) -> String {
+    if provider.shared_login && !provider.sibling_group.is_empty() {
+        format!("group:{}", provider.sibling_group)
+    } else {
+        provider.id.clone()
+    }
+}
+
+// ---- enriched account list ----
+
+#[allow(clippy::too_many_arguments)]
+fn enriched_account(
+    cfg: &Config,
+    id: &str,
+    provider_id: &str,
+    source: &str,
+    stored: Option<&Value>,
+    provider: Option<&Provider>,
+    oauth: Option<(&crate::presets::MergedOAuthProvider, Option<&Value>)>,
+    usage: Value,
+    usage_shared: bool,
+    failures: &HashMap<String, u32>,
+    paused_map: &HashMap<String, i64>,
+    state: &AppState,
+) -> Value {
+    let now = now_unix();
+    let stored_str = |key: &str| {
+        stored.and_then(|s| s.get(key)).and_then(|v| v.as_str()).unwrap_or("").to_string()
+    };
+    let default_label = provider
+        .map(|p| p.name.clone())
+        .or_else(|| oauth.map(|(m, _)| m.provider.name.clone()))
+        .unwrap_or_else(|| provider_id.to_string());
+    let label = {
+        let l = stored_str("label");
+        if l.is_empty() { default_label.clone() } else { l }
+    };
+    let alias = {
+        let a = stored_str("alias");
+        if a.is_empty() { label.clone() } else { a }
+    };
+    let reported = stored.and_then(|s| s.get("quotaPercent")).and_then(|v| v.as_f64());
+    let quota = quota_view(cfg, reported, &usage);
+    let quota_percent = quota["percentUsed"].as_f64();
+    let credits = stored.and_then(|s| s.get("credits")).and_then(|v| v.as_f64());
+    let credits_enabled = credits_enabled_global(cfg)
+        && stored
+            .and_then(|s| s.get("creditsEnabled"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+    let stored_paused = stored
+        .and_then(|s| s.get("paused"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let stored_until = stored
+        .and_then(|s| s.get("pausedUntilUnix"))
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let provider_is_paused = provider.map(|p| provider_paused(state, p)).unwrap_or(false);
+    let map_until = paused_map.get(id).copied().unwrap_or(0);
+    let paused_direct = stored_paused || stored_until > now || map_until > now;
+    let paused = paused_direct || provider_is_paused;
+    let paused_until = [stored_until, map_until, provider.map(|p| p.paused_until_unix).unwrap_or(0)]
+        .into_iter()
+        .max()
+        .unwrap_or(0);
+    let pause_reason = {
+        let r = stored_str("pauseReason");
+        if !r.is_empty() {
+            r
+        } else {
+            provider.map(|p| p.pause_reason.clone()).unwrap_or_default()
+        }
+    };
+    let (oauth_connected, oauth_masked) = match oauth {
+        Some((_, Some(info))) => (
+            true,
+            info.get("maskedLabel").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        ),
+        _ => (false, String::new()),
+    };
+    let masked_keys: Vec<String> = provider
+        .map(|p| p.resolved_keys().iter().map(|k| crate::util::mask_key(k)).collect())
+        .unwrap_or_default();
+    let masked_label = {
+        let stored_masked = stored_str("maskedLabel");
+        if !stored_masked.is_empty() {
+            stored_masked
+        } else if !oauth_masked.is_empty() {
+            oauth_masked
+        } else if let Some(first) = masked_keys.first() {
+            first.clone()
+        } else if oauth_connected {
+            format!("{} ••••", default_label)
+        } else {
+            String::new()
+        }
+    };
+    let exhausted = quota["exhausted"].as_bool().unwrap_or(false)
+        || (credits_enabled && credits.map(|c| c <= 0.0).unwrap_or(false)
+            && stored.and_then(|s| s.get("credits")).is_some());
+    let enabled = provider.map(|p| p.enabled).unwrap_or(true);
+    let linked = provider.is_some() || oauth.is_some();
+    let status = if paused {
+        "paused"
+    } else if exhausted {
+        "exhausted"
+    } else if !enabled {
+        "disabled"
+    } else if oauth_connected {
+        "connected"
+    } else if linked {
+        "ready"
+    } else {
+        "unlinked"
+    };
+    let selected = selected_account_id(cfg) == id;
+    // Built via inserts: one giant json! literal hits the macro
+    // recursion limit at this field count.
+    let mut out = json!({
+        "id": id, "providerId": provider_id, "provider": provider_id,
+        "source": source, "label": label, "name": label, "alias": alias,
+        "plan": stored_str("plan"), "maskedLabel": masked_label,
+        "enabled": enabled, "linked": linked, "connected": oauth_connected || !masked_keys.is_empty(),
+        "oauthConnected": oauth_connected, "status": status,
+        "paused": paused, "exhausted": exhausted, "selected": selected,
+        "isSelected": selected, "creditsEnabled": credits_enabled,
+    });
+    out["kind"] = json!(provider.map(|p| p.kind.clone()).unwrap_or_else(|| {
+        if source == "oauth" { "oauth".to_string() } else { "account".to_string() }
+    }));
+    out["adapter"] = json!(provider.map(|p| p.adapter.clone()).unwrap_or_default());
+    out["providerName"] = json!(default_label);
+    out["providerLinked"] = json!(provider.is_some());
+    out["oauthLinked"] = json!(oauth.is_some());
+    out["models"] = json!(provider.map(|p| p.models.clone()).unwrap_or_default());
+    out["keyCount"] = json!(masked_keys.len());
+    out["maskedKeys"] = json!(masked_keys);
+    out["siblingGroup"] = json!(provider.map(|p| p.sibling_group.clone())
+        .unwrap_or_else(|| oauth.map(|(m, _)| m.provider.sibling_group.clone()).unwrap_or_default()));
+    out["accountPool"] = json!(provider.map(|p| p.account_pool.clone()).unwrap_or_default());
+    out["weight"] = json!(provider.map(|p| p.weight).unwrap_or(1));
+    out["quotaPercent"] = quota_percent.map(|p| json!(p)).unwrap_or(Value::Null);
+    out["quota"] = quota;
+    out["credits"] = credits.map(|c| json!(c)).unwrap_or(Value::Null);
+    out["usage"] = usage;
+    out["usageShared"] = json!(usage_shared);
+    out["pausedDirect"] = json!(paused_direct);
+    out["pausedUntilUnix"] = json!(paused_until);
+    out["pauseReason"] = json!(pause_reason);
+    out["consecutiveFailures"] = json!(failures.get(provider_id).copied()
+        .unwrap_or_else(|| failures.get(id).copied().unwrap_or(0)));
+    out["lastTest"] = stored.and_then(|s| s.get("lastTest")).cloned().unwrap_or(Value::Null);
+    out["quotaRefreshedAt"] = stored.and_then(|s| s.get("quotaRefreshedAt")).cloned().unwrap_or(Value::Null);
+    out["createdAt"] = stored.and_then(|s| s.get("createdAt")).cloned().unwrap_or(Value::Null);
+    out["updatedAt"] = stored.and_then(|s| s.get("updatedAt")).cloned().unwrap_or(Value::Null);
+    out
+}
+
+pub fn enriched_accounts(state: &AppState, cfg: &Config, entries: &[Value]) -> Vec<Value> {
+    let failures = state.batch2.account_failures.lock().map(|m| m.clone()).unwrap_or_default();
+    let paused_map = state.batch2.account_paused.lock().map(|m| m.clone()).unwrap_or_default();
+    let slots = oauth_slot_info(state);
+    let oauth_providers = crate::presets::merged_oauth_providers(cfg);
+    let oauth_for = |provider_id: &str| {
+        oauth_providers.iter().find(|m| m.provider.id == provider_id).map(|m| {
+            let info = slots.get(&oauth_slot_for(&m.provider));
+            (m, info)
+        })
+    };
+    let provider_usage = |provider_id: &str| {
+        usage_stats(entries, |e| {
+            e.get("provider").and_then(|v| v.as_str()) == Some(provider_id)
+        })
+    };
+    let stored = stored_accounts(cfg);
+    let mut out: Vec<Value> = Vec::new();
+    // Stored accounts first (the pool the user manages).
+    for account in &stored {
+        let id = account["id"].as_str().unwrap_or_default();
+        let provider_id = account
+            .get("providerId")
+            .and_then(|v| v.as_str())
+            .unwrap_or(id)
+            .to_string();
+        let provider = cfg.providers.iter().find(|p| p.id == provider_id);
+        let own_usage = usage_stats(entries, |e| {
+            e.get("accountId").and_then(|v| v.as_str()) == Some(id)
+        });
+        let (usage, shared) = if own_usage["requests"].as_i64().unwrap_or(0) > 0 {
+            (own_usage, false)
+        } else {
+            (provider_usage(&provider_id), true)
+        };
+        let source = account.get("source").and_then(|v| v.as_str()).unwrap_or("manual");
+        out.push(enriched_account(
+            cfg, id, &provider_id, source, Some(account), provider,
+            oauth_for(&provider_id), usage, shared, &failures, &paused_map, state,
+        ));
+    }
+    // Provider-derived cards for providers no stored account links.
+    for p in &cfg.providers {
+        if stored.iter().any(|a| {
+            a.get("providerId").and_then(|v| v.as_str()) == Some(p.id.as_str())
+                || a.get("id").and_then(|v| v.as_str()) == Some(p.id.as_str())
+        }) {
+            continue;
+        }
+        out.push(enriched_account(
+            cfg, &p.id, &p.id, "provider", None, Some(p), oauth_for(&p.id),
+            provider_usage(&p.id), false, &failures, &paused_map, state,
+        ));
+    }
+    // Connected OAuth logins not already represented above.
+    for merged in &oauth_providers {
+        let pid = &merged.provider.id;
+        let Some(info) = slots.get(&oauth_slot_for(&merged.provider)) else { continue };
+        if out.iter().any(|a| {
+            a.get("id").and_then(|v| v.as_str()) == Some(pid.as_str())
+                || a.get("providerId").and_then(|v| v.as_str()) == Some(pid.as_str())
+        }) || cfg.providers.iter().any(|p| &p.id == pid)
+        {
+            continue;
+        }
+        out.push(enriched_account(
+            cfg, pid, pid, "oauth", None, None, Some((merged, Some(info))),
+            provider_usage(pid), false, &failures, &paused_map, state,
+        ));
+    }
+    out
+}
+
+pub fn accounts_payload(state: &AppState, cfg: &Config, entries: &[Value]) -> Value {
+    let accounts = enriched_accounts(state, cfg, entries);
+    let slots = oauth_slot_info(state);
+    let stored = stored_accounts(cfg);
+    let total_credits: f64 = stored
+        .iter()
+        .filter_map(|a| a.get("credits").and_then(|v| v.as_f64()))
+        .sum();
+    let usage_total = usage_stats(entries, |_| true);
+    json!({
+        "accounts": accounts,
+        "providers": cfg.providers.iter().map(|p| json!({
+            "id": p.id, "name": p.name, "adapter": p.adapter, "kind": p.kind,
+            "enabled": p.enabled, "models": p.models,
+            "keyCount": p.resolved_keys().len(),
+        })).collect::<Vec<_>>(),
+        "pools": cfg.account_pools,
+        "oauth": crate::presets::merged_oauth_providers(cfg).iter().map(|m| {
+            let slot = oauth_slot_for(&m.provider);
+            let info = slots.get(&slot);
+            json!({
+                "id": m.provider.id, "name": m.provider.name,
+                "siblingGroup": m.provider.sibling_group,
+                "sharedLogin": m.provider.shared_login, "refreshOwner": m.provider.refresh_owner,
+                "builtIn": m.preset.is_some(), "overridden": m.overridden,
+                "flow": m.preset.map(|p| p.flow).unwrap_or("pkce"),
+                "requiresOwnApp": m.preset.map(|p| p.requires_own_app).unwrap_or(false)
+                    && m.provider.client_id.is_empty(),
+                "connected": info.is_some(),
+                "maskedLabel": info.and_then(|i| i.get("maskedLabel")).cloned().unwrap_or(json!("")),
+                "storedAt": info.and_then(|i| i.get("storedAt")).cloned().unwrap_or(Value::Null),
+                "expiresAt": info.and_then(|i| i.get("expiresAt")).cloned().unwrap_or(Value::Null),
+                "hasRefreshToken": info.and_then(|i| i.get("hasRefreshToken")).cloned().unwrap_or(json!(false)),
+            })
+        }).collect::<Vec<_>>(),
+        "placementPolicies": ["round_robin", "weighted", "least_used", "fill_first"],
+        "selectedAccountId": selected_account_id(cfg),
+        "selectedProviderId": cfg.advanced.get("selectedProviderId").cloned().unwrap_or(json!("")),
+        "creditsEnabled": credits_enabled_global(cfg),
+        "totals": {
+            "accounts": accounts.len(),
+            "stored": stored.len(),
+            "providers": cfg.providers.len(),
+            "oauthConnected": slots.len(),
+            "paused": accounts.iter().filter(|a| a["paused"] == true).count(),
+            "exhausted": accounts.iter().filter(|a| a["exhausted"] == true).count(),
+            "credits": total_credits,
+            "requests": usage_total["requests"],
+            "totalTokens": usage_total["totalTokens"],
+            "costUsd": usage_total["costUsd"],
+        },
+        "quota": crate::features::quota_snapshot(entries, &cfg.quota_limits),
+        "generatedAt": now_iso(),
+        "note": "Quota percent merges the account's reported quotaPercent with usage-entry totals against quotaLimits when configured. Tokens/secrets are never returned.",
+    })
+}
+
+fn snapshot(state: &AppState) -> (Config, Vec<Value>) {
+    state.with_inner(|inner| (inner.cfg.clone(), inner.usage.entries.clone()))
+}
+
+fn find_enriched(state: &AppState, cfg: &Config, entries: &[Value], id: &str) -> Option<Value> {
+    enriched_accounts(state, cfg, entries)
+        .into_iter()
+        .find(|a| a.get("id").and_then(|v| v.as_str()) == Some(id))
+}
+
 pub async fn list_accounts(State(state): State<Arc<AppState>>) -> Response {
-    let cfg = state.with_inner(|inner| inner.cfg.clone());
-    json_response(200, accounts_payload(&state, &cfg))
+    let (cfg, entries) = snapshot(&state);
+    json_response(200, accounts_payload(&state, &cfg, &entries))
+}
+
+// ---- account mutations ----
+
+/// Materialise (or find) the stored entry for `id`. Derived provider /
+/// connected-OAuth cards get an overlay entry with the same id.
+/// `allow_unconnected_oauth` lets alias/plan edits pre-create an overlay
+/// for an OAuth preset that has not connected yet.
+fn ensure_stored_account(
+    state: &AppState,
+    cfg: &mut Config,
+    id: &str,
+    allow_unconnected_oauth: bool,
+) -> Result<usize, String> {
+    if let Some(pos) = cfg
+        .accounts
+        .iter()
+        .position(|a| a.get("id").and_then(|v| v.as_str()) == Some(id))
+    {
+        return Ok(pos);
+    }
+    let (provider_id, label, source) = if let Some(p) = cfg.providers.iter().find(|p| p.id == id) {
+        (p.id.clone(), p.name.clone(), "provider")
+    } else if let Some(m) = crate::presets::find_oauth_provider(cfg, id) {
+        let connected = oauth_slot_info(state).contains_key(&oauth_slot_for(&m.provider));
+        if !connected && !allow_unconnected_oauth {
+            return Err(format!("Account \"{id}\" not found (OAuth provider is not connected)"));
+        }
+        (m.provider.id.clone(), m.provider.name.clone(), "oauth")
+    } else {
+        return Err(format!("Account \"{id}\" not found"));
+    };
+    cfg.accounts.push(json!({
+        "id": id, "providerId": provider_id, "label": label, "alias": label,
+        "plan": "", "source": source, "paused": false, "pausedUntilUnix": 0,
+        "pauseReason": "", "maskedLabel": "",
+        "createdAt": now_iso(), "updatedAt": now_iso(),
+    }));
+    Ok(cfg.accounts.len() - 1)
+}
+
+fn account_exists(state: &AppState, cfg: &Config, id: &str) -> bool {
+    cfg.accounts.iter().any(|a| a.get("id").and_then(|v| v.as_str()) == Some(id))
+        || cfg.providers.iter().any(|p| p.id == id)
+        || crate::presets::find_oauth_provider(cfg, id)
+            .map(|m| oauth_slot_info(state).contains_key(&oauth_slot_for(&m.provider)))
+            .unwrap_or(false)
+}
+
+/// Pause one account inside cfg. `seconds`: Some(n>0) timed pause,
+/// None indefinite. Propagates to the linked provider when no other
+/// unpaused stored account links it (routing pauses at provider level).
+/// Returns the provider id whose batch2 pause map also needs updating.
+fn pause_in_cfg(
+    state: &AppState,
+    cfg: &mut Config,
+    id: &str,
+    seconds: Option<i64>,
+    reason: &str,
+) -> Result<Option<String>, String> {
+    let pos = ensure_stored_account(state, cfg, id, false)?;
+    let provider_id = cfg.accounts[pos]
+        .get("providerId")
+        .and_then(|v| v.as_str())
+        .unwrap_or(id)
+        .to_string();
+    let until = seconds.filter(|s| *s > 0).map(|s| now_unix() + s).unwrap_or(0);
+    cfg.accounts[pos]["paused"] = json!(until == 0);
+    cfg.accounts[pos]["pausedUntilUnix"] = json!(until);
+    cfg.accounts[pos]["pauseReason"] = json!(reason);
+    cfg.accounts[pos]["updatedAt"] = json!(now_iso());
+    let other_unpaused = cfg.accounts.iter().enumerate().any(|(i, a)| {
+        i != pos
+            && a.get("providerId").and_then(|v| v.as_str()) == Some(provider_id.as_str())
+            && !a.get("paused").and_then(|v| v.as_bool()).unwrap_or(false)
+            && a.get("pausedUntilUnix").and_then(|v| v.as_i64()).unwrap_or(0) <= now_unix()
+    });
+    if !other_unpaused {
+        if let Some(p) = cfg.providers.iter_mut().find(|p| p.id == provider_id) {
+            p.paused = until == 0;
+            p.paused_until_unix = until;
+            p.pause_reason = reason.to_string();
+            return Ok(Some(provider_id));
+        }
+    }
+    Ok(None)
+}
+
+fn resume_in_cfg(
+    state: &AppState,
+    cfg: &mut Config,
+    id: &str,
+) -> Result<Option<String>, String> {
+    if !account_exists(state, cfg, id) {
+        return Err(format!("Account \"{id}\" not found"));
+    }
+    let mut provider_id = id.to_string();
+    if let Some(account) = cfg
+        .accounts
+        .iter_mut()
+        .find(|a| a.get("id").and_then(|v| v.as_str()) == Some(id))
+    {
+        provider_id = account
+            .get("providerId")
+            .and_then(|v| v.as_str())
+            .unwrap_or(id)
+            .to_string();
+        account["paused"] = json!(false);
+        account["pausedUntilUnix"] = json!(0);
+        account["pauseReason"] = json!("");
+        account["updatedAt"] = json!(now_iso());
+    }
+    let other_paused = cfg.accounts.iter().any(|a| {
+        a.get("id").and_then(|v| v.as_str()) != Some(id)
+            && a.get("providerId").and_then(|v| v.as_str()) == Some(provider_id.as_str())
+            && (a.get("paused").and_then(|v| v.as_bool()).unwrap_or(false)
+                || a.get("pausedUntilUnix").and_then(|v| v.as_i64()).unwrap_or(0) > now_unix())
+    });
+    if !other_paused {
+        if let Some(p) = cfg.providers.iter_mut().find(|p| p.id == provider_id) {
+            p.paused = false;
+            p.paused_until_unix = 0;
+            p.pause_reason = String::new();
+            return Ok(Some(provider_id));
+        }
+    }
+    Ok(None)
+}
+
+fn sync_pause_map(state: &AppState, provider_id: Option<String>, until: Option<i64>) {
+    if let Some(pid) = provider_id {
+        if let Ok(mut map) = state.batch2.account_paused.lock() {
+            match until {
+                Some(until) if until > now_unix() => {
+                    map.insert(pid, until);
+                }
+                _ => {
+                    map.remove(&pid);
+                }
+            }
+        }
+    }
+}
+
+pub async fn create_account(State(state): State<Arc<AppState>>, bytes: Bytes) -> Response {
+    let body = match parse_body(&bytes) {
+        Ok(b) => b,
+        Err(e) => return error_response(e.status, &e.message),
+    };
+    let input = body.get("account").cloned().unwrap_or(body.clone());
+    let stripped = count_secret_fields(&input);
+    let mut entry = match sanitize_account_input(&input, "manual") {
+        Ok(e) => e,
+        Err(e) => return error_response(400, &e),
+    };
+    let result = state.with_inner(|inner| {
+        let requested_id = entry.get("id").and_then(|v| v.as_str()).map(|s| s.to_string());
+        if let Some(id) = &requested_id {
+            if inner.cfg.accounts.iter().any(|a| a.get("id").and_then(|v| v.as_str()) == Some(id.as_str())) {
+                return Err((409, format!("Account \"{id}\" already exists")));
+            }
+        }
+        let base = requested_id.unwrap_or_else(|| {
+            let label = entry["label"].as_str().unwrap_or("account");
+            format!("{}-{}", slugify(label), &random_hex(3)[..6])
+        });
+        let id = unique_account_id(&inner.cfg, &base);
+        entry["id"] = json!(id);
+        inner.cfg.accounts.push(entry);
+        state.persist(inner);
+        Ok((id, inner.cfg.clone(), inner.usage.entries.clone()))
+    });
+    match result {
+        Ok((id, cfg, entries)) => json_response(201, json!({
+            "ok": true,
+            "account": find_enriched(&state, &cfg, &entries, &id),
+            "strippedSecretFields": stripped,
+        })),
+        Err((status, message)) => error_response(status, &message),
+    }
+}
+
+/// POST /api/accounts/import — array, {accounts:[...]}, {items:[...]} or a
+/// single object. Secret-shaped fields are stripped (counted, never
+/// stored or returned). mode: "merge" (default, upsert by id),
+/// "skip" (leave existing ids untouched), "replace" (drop stored manual
+/// accounts first; provider/OAuth overlays are kept).
+pub async fn import_accounts(State(state): State<Arc<AppState>>, bytes: Bytes) -> Response {
+    let body = match parse_body(&bytes) {
+        Ok(b) => b,
+        Err(e) => return error_response(e.status, &e.message),
+    };
+    let (items, mode) = if let Some(arr) = body.as_array() {
+        (arr.clone(), "merge".to_string())
+    } else {
+        let mode = body
+            .get("mode")
+            .and_then(|v| v.as_str())
+            .unwrap_or("merge")
+            .to_lowercase();
+        let items = body
+            .get("accounts")
+            .or_else(|| body.get("items"))
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_else(|| vec![body.clone()]);
+        (items, mode)
+    };
+    if !["merge", "skip", "replace"].contains(&mode.as_str()) {
+        return error_response(400, "mode must be merge|skip|replace");
+    }
+    if items.len() > 500 {
+        return error_response(400, "import is capped at 500 accounts per request");
+    }
+    let stripped: usize = items.iter().map(count_secret_fields).sum();
+    let mut sanitized: Vec<Value> = Vec::new();
+    let mut errors: Vec<Value> = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        match sanitize_account_input(item, "import") {
+            Ok(entry) => sanitized.push(entry),
+            Err(e) => errors.push(json!({"index": index, "error": e})),
+        }
+    }
+    let (imported_ids, updated, skipped, cfg, entries) = state.with_inner(|inner| {
+        if mode == "replace" {
+            inner.cfg.accounts.retain(|a| {
+                matches!(
+                    a.get("source").and_then(|v| v.as_str()),
+                    Some("provider") | Some("oauth")
+                )
+            });
+        }
+        let (mut imported_ids, mut updated, mut skipped) = (Vec::new(), 0usize, 0usize);
+        for mut entry in sanitized {
+            let requested = entry.get("id").and_then(|v| v.as_str()).map(|s| s.to_string());
+            let existing_pos = requested.as_ref().and_then(|id| {
+                inner.cfg.accounts.iter().position(|a| {
+                    a.get("id").and_then(|v| v.as_str()) == Some(id.as_str())
+                })
+            });
+            match existing_pos {
+                Some(_) if mode == "skip" => {
+                    skipped += 1;
+                }
+                Some(pos) => {
+                    // Merge whitelisted fields over the existing entry,
+                    // keeping its id/source/createdAt.
+                    let keep_id = inner.cfg.accounts[pos]["id"].clone();
+                    let keep_source = inner.cfg.accounts[pos].get("source").cloned();
+                    let keep_created = inner.cfg.accounts[pos].get("createdAt").cloned();
+                    entry["id"] = keep_id;
+                    if let Some(source) = keep_source {
+                        entry["source"] = source;
+                    }
+                    if let Some(created) = keep_created {
+                        entry["createdAt"] = created;
+                    }
+                    imported_ids.push(entry["id"].as_str().unwrap_or_default().to_string());
+                    inner.cfg.accounts[pos] = entry;
+                    updated += 1;
+                }
+                None => {
+                    let base = requested.unwrap_or_else(|| {
+                        let label = entry["label"].as_str().unwrap_or("account");
+                        format!("{}-{}", slugify(label), &random_hex(3)[..6])
+                    });
+                    let id = unique_account_id(&inner.cfg, &base);
+                    entry["id"] = json!(id.clone());
+                    inner.cfg.accounts.push(entry);
+                    imported_ids.push(id);
+                }
+            }
+        }
+        state.persist(inner);
+        (imported_ids, updated, skipped, inner.cfg.clone(), inner.usage.entries.clone())
+    });
+    let accounts: Vec<Value> = imported_ids
+        .iter()
+        .filter_map(|id| find_enriched(&state, &cfg, &entries, id))
+        .collect();
+    json_response(200, json!({
+        "ok": true, "mode": mode,
+        "imported": accounts.len(), "updated": updated, "skipped": skipped,
+        "errors": errors, "strippedSecretFields": stripped,
+        "accounts": accounts,
+        "note": "Secret-shaped fields (tokens/keys/cookies) were stripped and never stored or returned.",
+    }))
+}
+
+/// PUT/PATCH /api/accounts/:id — alias/label/plan (plus quotaPercent,
+/// credits, creditsEnabled, providerId). Derived cards get an overlay.
+pub async fn update_account(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    bytes: Bytes,
+) -> Response {
+    let body = match parse_body(&bytes) {
+        Ok(b) => b,
+        Err(e) => return error_response(e.status, &e.message),
+    };
+    let input = body.get("account").cloned().unwrap_or(body);
+    if let Some(q) = acct_num(&input, &["quotaPercent", "quota_percent", "quota"]) {
+        if !(0.0..=100.0).contains(&q) {
+            return error_response(400, "quotaPercent must be between 0 and 100");
+        }
+    }
+    if let Some(c) = acct_num(&input, &["credits", "creditBalance", "balance"]) {
+        if c < 0.0 {
+            return error_response(400, "credits must be >= 0");
+        }
+    }
+    let result = state.with_inner(|inner| {
+        let pos = ensure_stored_account(&state, &mut inner.cfg, &id, true)
+            .map_err(|e| (404, e))?;
+        let account = &mut inner.cfg.accounts[pos];
+        if let Some(label) = acct_str(&input, &["label", "name", "title"]) {
+            account["label"] = json!(label);
+        }
+        if let Some(alias) = acct_str(&input, &["alias"]) {
+            account["alias"] = json!(alias);
+        }
+        if let Some(plan) = input.get("plan").or_else(|| input.get("tier")) {
+            if let Some(plan) = plan.as_str() {
+                account["plan"] = json!(plan.trim().chars().take(80).collect::<String>());
+            }
+        }
+        if let Some(provider_id) = acct_str(&input, &["providerId", "provider_id", "provider"]) {
+            account["providerId"] = json!(slugify(&provider_id));
+        }
+        if let Some(q) = acct_num(&input, &["quotaPercent", "quota_percent", "quota"]) {
+            account["quotaPercent"] = json!(q);
+        }
+        if let Some(c) = acct_num(&input, &["credits", "creditBalance", "balance"]) {
+            account["credits"] = json!(c);
+        }
+        if let Some(enabled) = input
+            .get("creditsEnabled")
+            .or_else(|| input.get("showCredits"))
+            .and_then(|v| v.as_bool())
+        {
+            account["creditsEnabled"] = json!(enabled);
+        }
+        if let Some(masked) = acct_str(&input, &["email", "accountEmail"]) {
+            account["maskedLabel"] = json!(mask_label(&masked));
+        }
+        account["updatedAt"] = json!(now_iso());
+        state.persist(inner);
+        Ok::<_, (u16, String)>((inner.cfg.clone(), inner.usage.entries.clone()))
+    });
+    match result {
+        Ok((cfg, entries)) => json_response(200, json!({
+            "ok": true, "account": find_enriched(&state, &cfg, &entries, &id),
+        })),
+        Err((status, message)) => error_response(status, &message),
+    }
+}
+
+/// DELETE /api/accounts/:id — stored accounts and overlays only. A
+/// provider/OAuth-derived card must be removed via its own endpoint.
+pub async fn delete_account(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+    let result = state.with_inner(|inner| {
+        let Some(pos) = inner
+            .cfg
+            .accounts
+            .iter()
+            .position(|a| a.get("id").and_then(|v| v.as_str()) == Some(id.as_str()))
+        else {
+            let hint = if inner.cfg.providers.iter().any(|p| p.id == id) {
+                format!("Account \"{id}\" is provider-derived; delete the provider via DELETE /api/providers/{id}")
+            } else if crate::presets::find_oauth_provider(&inner.cfg, &id).is_some() {
+                format!("Account \"{id}\" is OAuth-derived; disconnect it via POST /api/oauth/disconnect")
+            } else {
+                format!("Account \"{id}\" not found")
+            };
+            return Err((404, hint));
+        };
+        let removed = inner.cfg.accounts.remove(pos);
+        let source = removed.get("source").and_then(|v| v.as_str()).unwrap_or("manual").to_string();
+        if selected_account_id(&inner.cfg) == id {
+            inner.cfg.advanced.remove("selectedAccountId");
+            inner.cfg.advanced.remove("selectedProviderId");
+        }
+        state.persist(inner);
+        Ok::<_, (u16, String)>(source)
+    });
+    match result {
+        Ok(source) => {
+            if let Ok(mut map) = state.batch2.account_paused.lock() {
+                map.remove(&id);
+            }
+            json_response(200, json!({
+                "ok": true, "deleted": id, "source": source,
+                "note": if source == "provider" || source == "oauth" {
+                    "Overlay removed; the derived provider/OAuth account remains."
+                } else { "Account removed." },
+            }))
+        }
+        Err((status, message)) => error_response(status, &message),
+    }
 }
 
 pub async fn pause_account(
@@ -378,50 +1417,371 @@ pub async fn pause_account(
     bytes: Bytes,
 ) -> Response {
     let body = parse_body(&bytes).unwrap_or(json!({}));
-    let seconds = body.get("seconds").and_then(|v| v.as_i64()).unwrap_or(300).max(0);
-    let reason = body.get("reason").and_then(|v| v.as_str()).unwrap_or("manual pause").to_string();
-    let exists = state.with_inner(|inner| inner.cfg.providers.iter().any(|p| p.id == id));
-    if !exists {
-        return error_response(404, &format!("Account/provider \"{id}\" not found"));
-    }
-    if let Ok(mut m) = state.batch2.account_paused.lock() {
-        m.insert(id.clone(), now_unix() + seconds);
-    }
-    state.with_inner(|inner| {
-        if let Some(p) = inner.cfg.providers.iter_mut().find(|p| p.id == id) {
-            p.paused_until_unix = now_unix() + seconds;
-            p.pause_reason = reason.clone();
-        }
+    let reason = body
+        .get("reason")
+        .and_then(|v| v.as_str())
+        .unwrap_or("manual pause")
+        .to_string();
+    // Explicit seconds = timed pause. No seconds: stored/OAuth accounts
+    // pause until resumed; a bare provider card keeps the legacy
+    // 300-second default.
+    let seconds = body.get("seconds").and_then(|v| v.as_i64());
+    let result = state.with_inner(|inner| {
+        let is_stored = inner
+            .cfg
+            .accounts
+            .iter()
+            .any(|a| a.get("id").and_then(|v| v.as_str()) == Some(id.as_str()));
+        let effective = match seconds {
+            Some(s) => Some(s.max(0)),
+            None if is_stored => None,
+            None if inner.cfg.providers.iter().any(|p| p.id == id) => Some(300),
+            None => None,
+        };
+        let provider = pause_in_cfg(&state, &mut inner.cfg, &id, effective, &reason)
+            .map_err(|e| (404, e))?;
         state.persist(inner);
+        Ok::<_, (u16, String)>((provider, effective, inner.cfg.clone(), inner.usage.entries.clone()))
     });
-    json_response(200, json!({"ok": true, "id": id, "pausedUntilUnix": now_unix() + seconds, "reason": reason}))
+    match result {
+        Ok((provider, effective, cfg, entries)) => {
+            let until = effective.filter(|s| *s > 0).map(|s| now_unix() + s);
+            sync_pause_map(&state, provider, until);
+            json_response(200, json!({
+                "ok": true, "id": id, "paused": true,
+                "pausedUntilUnix": until.unwrap_or(0), "reason": reason,
+                "account": find_enriched(&state, &cfg, &entries, &id),
+            }))
+        }
+        Err((status, message)) => error_response(status, &message),
+    }
 }
 
 pub async fn resume_account(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
-    if let Ok(mut m) = state.batch2.account_paused.lock() {
-        m.remove(&id);
-    }
-    if let Ok(mut m) = state.batch2.account_failures.lock() {
-        m.remove(&id);
-    }
-    let found = state.with_inner(|inner| {
-        let mut found = false;
-        if let Some(p) = inner.cfg.providers.iter_mut().find(|p| p.id == id) {
-            p.paused = false;
-            p.paused_until_unix = 0;
-            p.pause_reason = String::new();
-            found = true;
+    let result = state.with_inner(|inner| {
+        let provider = resume_in_cfg(&state, &mut inner.cfg, &id).map_err(|e| (404, e))?;
+        state.persist(inner);
+        Ok::<_, (u16, String)>((provider, inner.cfg.clone(), inner.usage.entries.clone()))
+    });
+    match result {
+        Ok((provider, cfg, entries)) => {
+            sync_pause_map(&state, provider, None);
+            if let Ok(mut map) = state.batch2.account_failures.lock() {
+                map.remove(&id);
+            }
+            json_response(200, json!({
+                "ok": true, "id": id, "paused": false,
+                "account": find_enriched(&state, &cfg, &entries, &id),
+            }))
         }
-        if found {
+        Err((status, message)) => error_response(status, &message),
+    }
+}
+
+/// POST /api/accounts/:id/test — probe the linked provider's model list
+/// (same discover path as provider test). Unlinked/OAuth-only accounts
+/// report tested:false instead of pretending a probe ran.
+pub async fn test_account(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+    let (cfg, entries) = snapshot(&state);
+    let Some(account) = find_enriched(&state, &cfg, &entries, &id) else {
+        return error_response(404, &format!("Account \"{id}\" not found"));
+    };
+    let provider_id = account["providerId"].as_str().unwrap_or_default().to_string();
+    let Some(provider) = cfg.providers.iter().find(|p| p.id == provider_id).cloned() else {
+        return json_response(200, json!({
+            "ok": false, "id": id, "providerId": provider_id, "tested": false,
+            "connected": account["connected"],
+            "error": "No linked provider to test; connect a provider or OAuth login for this account first.",
+            "account": account,
+        }));
+    };
+    let started = Instant::now();
+    let result = crate::upstream::discover_models(&state.client, &provider, Duration::from_secs(10)).await;
+    let ok = result.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+    let model_count = result
+        .get("models")
+        .and_then(|v| v.as_array())
+        .map(|m| m.len())
+        .unwrap_or(0);
+    if let Ok(mut failures) = state.batch2.account_failures.lock() {
+        if ok {
+            failures.remove(&provider_id);
+        } else {
+            *failures.entry(provider_id.clone()).or_insert(0) += 1;
+        }
+    }
+    // Record the outcome on the stored entry when there is one.
+    let (cfg, entries) = state.with_inner(|inner| {
+        if let Some(stored) = inner
+            .cfg
+            .accounts
+            .iter_mut()
+            .find(|a| a.get("id").and_then(|v| v.as_str()) == Some(id.as_str()))
+        {
+            stored["lastTest"] = json!({
+                "ok": ok, "at": now_iso(),
+                "latencyMs": started.elapsed().as_millis() as i64,
+                "modelCount": model_count,
+                "error": result.get("error").cloned().unwrap_or(Value::Null),
+            });
+            stored["updatedAt"] = json!(now_iso());
             state.persist(inner);
         }
-        found
+        (inner.cfg.clone(), inner.usage.entries.clone())
     });
-    if found {
-        json_response(200, json!({"ok": true, "id": id, "paused": false}))
-    } else {
-        error_response(404, &format!("Account/provider \"{id}\" not found"))
+    json_response(200, json!({
+        "ok": ok, "id": id, "providerId": provider_id, "tested": true,
+        "status": result.get("status").cloned().unwrap_or(json!(0)),
+        "latencyMs": result.get("latencyMs").cloned()
+            .unwrap_or(json!(started.elapsed().as_millis() as i64)),
+        "models": result.get("models").cloned().unwrap_or(json!([])),
+        "modelCount": model_count,
+        "error": result.get("error").cloned().unwrap_or(Value::Null),
+        "account": find_enriched(&state, &cfg, &entries, &id),
+    }))
+}
+
+fn select_in_cfg(cfg: &mut Config, id: &str, provider_id: &str) {
+    cfg.advanced.insert("selectedAccountId".into(), json!(id));
+    cfg.advanced.insert("selectedProviderId".into(), json!(provider_id));
+    for account in cfg.accounts.iter_mut() {
+        let is_selected = account.get("id").and_then(|v| v.as_str()) == Some(id);
+        account["selected"] = json!(is_selected);
     }
+}
+
+/// POST /api/accounts/:id/use-next — select this account; its provider is
+/// preferred first in routing attempt order (see prefer_selected_attempts).
+pub async fn use_next_account(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+    let (cfg, entries) = snapshot(&state);
+    let Some(account) = find_enriched(&state, &cfg, &entries, &id) else {
+        return error_response(404, &format!("Account \"{id}\" not found"));
+    };
+    let provider_id = account["providerId"].as_str().unwrap_or_default().to_string();
+    let (cfg, entries) = state.with_inner(|inner| {
+        select_in_cfg(&mut inner.cfg, &id, &provider_id);
+        state.persist(inner);
+        (inner.cfg.clone(), inner.usage.entries.clone())
+    });
+    json_response(200, json!({
+        "ok": true, "selectedAccountId": id, "selectedProviderId": provider_id,
+        "account": find_enriched(&state, &cfg, &entries, &id),
+        "note": "Selected account's provider is preferred first among resolved routing attempts; paused/exhausted selections are skipped.",
+    }))
+}
+
+/// POST /api/accounts/use-next — rotate selection to the next usable
+/// (unpaused, unexhausted) account after the current selection.
+pub async fn rotate_next_account(State(state): State<Arc<AppState>>) -> Response {
+    let (cfg, entries) = snapshot(&state);
+    let accounts = enriched_accounts(&state, &cfg, &entries);
+    if accounts.is_empty() {
+        return error_response(404, "No accounts to select");
+    }
+    let current = selected_account_id(&cfg);
+    let start = accounts
+        .iter()
+        .position(|a| a.get("id").and_then(|v| v.as_str()) == Some(current.as_str()))
+        .map(|pos| pos + 1)
+        .unwrap_or(0);
+    let usable = |a: &Value| a["paused"] != true && a["exhausted"] != true && a["enabled"] != false;
+    let next = (0..accounts.len())
+        .map(|offset| &accounts[(start + offset) % accounts.len()])
+        .find(|a| usable(a))
+        .cloned();
+    let Some(next) = next else {
+        return json_response(409, json!({
+            "ok": false, "error": "All accounts are paused or exhausted",
+            "selectedAccountId": current,
+        }));
+    };
+    let id = next["id"].as_str().unwrap_or_default().to_string();
+    let provider_id = next["providerId"].as_str().unwrap_or_default().to_string();
+    let (cfg, entries) = state.with_inner(|inner| {
+        select_in_cfg(&mut inner.cfg, &id, &provider_id);
+        state.persist(inner);
+        (inner.cfg.clone(), inner.usage.entries.clone())
+    });
+    json_response(200, json!({
+        "ok": true, "selectedAccountId": id, "selectedProviderId": provider_id,
+        "account": find_enriched(&state, &cfg, &entries, &id),
+    }))
+}
+
+/// POST /api/accounts/pause-exhausted — pause every account at/over the
+/// quota threshold (default 100%) or, when credits tracking is on, with
+/// a zero credit balance.
+pub async fn pause_exhausted_accounts(
+    State(state): State<Arc<AppState>>,
+    bytes: Bytes,
+) -> Response {
+    let body = parse_body(&bytes).unwrap_or(json!({}));
+    let threshold = body
+        .get("thresholdPercent")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(100.0)
+        .clamp(0.0, 100.0);
+    let seconds = body.get("seconds").and_then(|v| v.as_i64());
+    let include_credits = body
+        .get("includeCredits")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let (cfg, entries) = snapshot(&state);
+    let exhausted_ids: Vec<String> = enriched_accounts(&state, &cfg, &entries)
+        .into_iter()
+        .filter(|a| {
+            let quota_hit = a["quotaPercent"]
+                .as_f64()
+                .map(|q| q >= threshold)
+                .unwrap_or(false);
+            let credits_hit = include_credits
+                && a["creditsEnabled"] == true
+                && a["credits"].as_f64().map(|c| c <= 0.0).unwrap_or(false);
+            (quota_hit || credits_hit) && a["paused"] != true
+        })
+        .filter_map(|a| a["id"].as_str().map(|s| s.to_string()))
+        .collect();
+    let mut paused_providers: Vec<Option<String>> = Vec::new();
+    let (paused_ids, cfg, entries) = state.with_inner(|inner| {
+        let mut done = Vec::new();
+        for id in &exhausted_ids {
+            if let Ok(provider) = pause_in_cfg(
+                &state,
+                &mut inner.cfg,
+                id,
+                seconds,
+                "quota exhausted",
+            ) {
+                paused_providers.push(provider);
+                done.push(id.clone());
+            }
+        }
+        if !done.is_empty() {
+            state.persist(inner);
+        }
+        (done, inner.cfg.clone(), inner.usage.entries.clone())
+    });
+    let until = seconds.filter(|s| *s > 0).map(|s| now_unix() + s);
+    for provider in paused_providers {
+        sync_pause_map(&state, provider, until);
+    }
+    json_response(200, json!({
+        "ok": true, "thresholdPercent": threshold,
+        "paused": paused_ids, "pausedCount": paused_ids.len(),
+        "accounts": enriched_accounts(&state, &cfg, &entries),
+    }))
+}
+
+/// POST /api/accounts/refresh-quotas — recompute quota usage from usage
+/// entries. Stored accounts get quotaPercent updated when a computed
+/// percent exists (quotaLimits configured); otherwise the reported
+/// percent is kept and only the usage snapshot/timestamp refresh.
+pub async fn refresh_account_quotas(
+    State(state): State<Arc<AppState>>,
+    bytes: Bytes,
+) -> Response {
+    let body = parse_body(&bytes).unwrap_or(json!({}));
+    let only_id = body.get("id").and_then(|v| v.as_str()).map(|s| s.to_string());
+    let (cfg, entries) = snapshot(&state);
+    let enriched = enriched_accounts(&state, &cfg, &entries);
+    if let Some(id) = &only_id {
+        if !enriched.iter().any(|a| a.get("id").and_then(|v| v.as_str()) == Some(id.as_str())) {
+            return error_response(404, &format!("Account \"{id}\" not found"));
+        }
+    }
+    let computed: HashMap<String, (Option<f64>, Value)> = enriched
+        .iter()
+        .filter_map(|a| {
+            let id = a["id"].as_str()?.to_string();
+            Some((id, (a["quota"]["computedPercent"].as_f64(), a["usage"].clone())))
+        })
+        .collect();
+    let refreshed_at = now_iso();
+    let (updated, cfg, entries) = state.with_inner(|inner| {
+        let mut updated = 0usize;
+        for account in inner.cfg.accounts.iter_mut() {
+            let id = account.get("id").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+            if only_id.as_deref().map(|want| want != id).unwrap_or(false) {
+                continue;
+            }
+            if let Some((percent, usage)) = computed.get(&id) {
+                if let Some(percent) = percent {
+                    account["quotaPercent"] = json!(percent.min(100.0));
+                }
+                account["quotaUsage"] = usage.clone();
+                account["quotaRefreshedAt"] = json!(refreshed_at);
+                account["updatedAt"] = json!(refreshed_at);
+                updated += 1;
+            }
+        }
+        if updated > 0 {
+            state.persist(inner);
+        }
+        (updated, inner.cfg.clone(), inner.usage.entries.clone())
+    });
+    json_response(200, json!({
+        "ok": true, "refreshedAt": refreshed_at, "updatedStoredAccounts": updated,
+        "limitsConfigured": !cfg.quota_limits.is_empty(),
+        "accounts": enriched_accounts(&state, &cfg, &entries),
+        "quota": crate::features::quota_snapshot(&entries, &cfg.quota_limits),
+        "note": if cfg.quota_limits.is_empty() {
+            "No quotaLimits configured, so quotaPercent stays as reported; usage totals were recomputed from usage entries."
+        } else {
+            "quotaPercent recomputed from usage entries against quotaLimits."
+        },
+    }))
+}
+
+/// POST /api/accounts/credits — toggle credits tracking. No id: global
+/// toggle (body {enabled} sets, empty body flips). With {id}: per-account
+/// toggle/set (derived cards get an overlay).
+pub async fn toggle_account_credits(
+    State(state): State<Arc<AppState>>,
+    bytes: Bytes,
+) -> Response {
+    let body = parse_body(&bytes).unwrap_or(json!({}));
+    let want = body
+        .get("enabled")
+        .or_else(|| body.get("creditsEnabled"))
+        .or_else(|| body.get("showCredits"))
+        .and_then(|v| v.as_bool());
+    if let Some(id) = body.get("id").and_then(|v| v.as_str()).map(|s| s.to_string()) {
+        let result = state.with_inner(|inner| {
+            let pos = ensure_stored_account(&state, &mut inner.cfg, &id, true)
+                .map_err(|e| (404, e))?;
+            let current = inner.cfg.accounts[pos]
+                .get("creditsEnabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let next = want.unwrap_or(!current);
+            inner.cfg.accounts[pos]["creditsEnabled"] = json!(next);
+            inner.cfg.accounts[pos]["updatedAt"] = json!(now_iso());
+            state.persist(inner);
+            Ok::<_, (u16, String)>((next, inner.cfg.clone(), inner.usage.entries.clone()))
+        });
+        return match result {
+            Ok((enabled, cfg, entries)) => json_response(200, json!({
+                "ok": true, "scope": "account", "id": id,
+                "creditsEnabled": enabled,
+                "globalCreditsEnabled": credits_enabled_global(&cfg),
+                "account": find_enriched(&state, &cfg, &entries, &id),
+            })),
+            Err((status, message)) => error_response(status, &message),
+        };
+    }
+    let (enabled, cfg, entries) = state.with_inner(|inner| {
+        let next = want.unwrap_or(!credits_enabled_global(&inner.cfg));
+        inner
+            .cfg
+            .advanced
+            .insert("accountsCreditsEnabled".into(), json!(next));
+        state.persist(inner);
+        (next, inner.cfg.clone(), inner.usage.entries.clone())
+    });
+    json_response(200, json!({
+        "ok": true, "scope": "global", "creditsEnabled": enabled,
+        "accounts": enriched_accounts(&state, &cfg, &entries),
+    }))
 }
 
 pub async fn list_pools(State(state): State<Arc<AppState>>) -> Response {
@@ -2468,6 +3828,66 @@ mod tests {
         let out = extract_update_binary(&raw, &root.join("out2")).unwrap();
         assert_eq!(std::fs::read_to_string(&out).unwrap(), "raw-bytes");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn account_input_sanitizes_secrets() {
+        let entry = sanitize_account_input(&json!({
+            "providerId": "chatgpt", "label": "Work", "alias": "work-1",
+            "plan": "plus", "quotaPercent": 42, "credits": 12.5,
+            "accessToken": "SECRET-A", "nested": {"apiKey": "SECRET-B"},
+            "email": "gaurav@example.com",
+        }), "import").unwrap();
+        let text = entry.to_string();
+        assert!(!text.contains("SECRET"), "{text}");
+        assert!(!text.contains("gaurav@example.com"), "{text}");
+        assert_eq!(entry["maskedLabel"], "g•••@example.com");
+        assert_eq!(entry["quotaPercent"], 42.0);
+        assert_eq!(count_secret_fields(&json!({"a": {"access_token": "x"}, "apiKey": "y"})), 2);
+        assert!(is_secret_key("refreshToken") && !is_secret_key("credits"));
+        assert!(sanitize_account_input(&json!({"quotaPercent": 101, "providerId": "x"}), "manual").is_err());
+        assert!(sanitize_account_input(&json!({"credits": -1, "providerId": "x"}), "manual").is_err());
+        assert!(sanitize_account_input(&json!({}), "manual").is_err());
+        assert_eq!(mask_label("Gaurav"), "G•••v");
+    }
+
+    #[test]
+    fn account_quota_from_usage_and_selection_preference() {
+        let mut cfg = Config::default();
+        cfg.quota_limits.insert("monthlyTokens".into(), json!(200));
+        let entries = vec![json!({
+            "provider": "mock", "status": 200, "totalTokens": 50,
+            "promptTokens": 40, "completionTokens": 10, "costUsd": 0.5,
+            "ts": now_iso(),
+        })];
+        let usage = usage_stats(&entries, |e| e["provider"] == "mock");
+        assert_eq!(usage["totalTokens"], 50);
+        let quota = quota_view(&cfg, Some(10.0), &usage);
+        assert_eq!(quota["computedPercent"], 25.0);
+        assert_eq!(quota["percentUsed"], 25.0);
+        assert_eq!(quota["exhausted"], false);
+        // No limits + no report = unknown, not zero.
+        let unknown = quota_view(&Config::default(), None, &usage);
+        assert!(unknown["percentUsed"].is_null());
+
+        // Selected account's provider moves first; paused selection does not.
+        let mk = |id: &str| Provider { id: id.into(), ..Default::default() };
+        cfg.accounts.push(json!({"id": "acct-1", "providerId": "side", "label": "S",
+                                 "paused": false, "quotaPercent": 10}));
+        select_in_cfg(&mut cfg, "acct-1", "side");
+        let mut attempts = vec![
+            (mk("mock"), "m1".into(), "mock/m1".into()),
+            (mk("side"), "m2".into(), "side/m2".into()),
+        ];
+        prefer_selected_attempts(&cfg, &mut attempts);
+        assert_eq!(attempts[0].0.id, "side");
+        cfg.accounts[0]["paused"] = json!(true);
+        let mut attempts = vec![
+            (mk("mock"), "m1".into(), "mock/m1".into()),
+            (mk("side"), "m2".into(), "side/m2".into()),
+        ];
+        prefer_selected_attempts(&cfg, &mut attempts);
+        assert_eq!(attempts[0].0.id, "mock", "paused selection must not prefer");
     }
     #[tokio::test]
     async fn delegation_allowlist_and_jail() {

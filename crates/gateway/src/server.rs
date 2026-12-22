@@ -1429,6 +1429,9 @@ async fn handle_completion_inner(
             }
         }
     }
+    // Multi-account pool: the selected account's provider is preferred
+    // first among the attempts this request already resolved to.
+    crate::batch2::prefer_selected_attempts(&cfg, &mut attempts);
     // Fallback policy (2.20, opt-in): appended attempts, tried on failure.
     let fallback_enabled = cfg_bool(&cfg.fallback_policy, "enabled");
     if fallback_enabled {
@@ -2740,10 +2743,11 @@ async fn relay_handler(
         let (attempts, combo) = resolve_routes(&inner.cfg, &requested, Some(&mut wrr))?;
         Ok((attempts, combo, inner.cfg.clone(), plugin_upstream_headers(&inner.cfg, &state.home)))
     });
-    let (attempts, combo, cfg, plugin_headers) = match snapshot {
+    let (mut attempts, combo, cfg, plugin_headers) = match snapshot {
         Ok(v) => v,
         Err(e) => return error_response(e.status, &e.message),
     };
+    crate::batch2::prefer_selected_attempts(&cfg, &mut attempts);
     let path = if kind == "embeddings" { "embeddings" } else { "images/generations" };
     let mut last: Option<(u16, String)> = None;
     let total: usize = attempts.iter().map(|(p, _, _)| p.resolved_keys().len().max(1)).sum();
@@ -3337,9 +3341,22 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .route("/api/free-models", get(crate::batch2::free_models))
         .route("/api/protocols", get(crate::batch2::protocols))
         .route("/api/models/diagnose", post(crate::batch2::diagnose_model))
-        .route("/api/accounts", get(crate::batch2::list_accounts))
+        .route("/api/accounts", get(crate::batch2::list_accounts).post(crate::batch2::create_account))
+        .route("/api/accounts/import", post(crate::batch2::import_accounts))
+        .route("/api/accounts/pause-exhausted", post(crate::batch2::pause_exhausted_accounts))
+        .route("/api/accounts/refresh-quotas", post(crate::batch2::refresh_account_quotas))
+        .route("/api/accounts/credits", post(crate::batch2::toggle_account_credits))
+        .route("/api/accounts/use-next", post(crate::batch2::rotate_next_account))
+        .route(
+            "/api/accounts/:id",
+            axum::routing::put(crate::batch2::update_account)
+                .patch(crate::batch2::update_account)
+                .delete(crate::batch2::delete_account),
+        )
         .route("/api/accounts/:id/pause", post(crate::batch2::pause_account))
         .route("/api/accounts/:id/resume", post(crate::batch2::resume_account))
+        .route("/api/accounts/:id/test", post(crate::batch2::test_account))
+        .route("/api/accounts/:id/use-next", post(crate::batch2::use_next_account))
         .route("/api/account-pools", get(crate::batch2::list_pools).post(crate::batch2::upsert_pool))
         .route("/api/account-pools/:id", delete(crate::batch2::delete_pool))
         .route("/api/bridges/policy", get(crate::batch2::get_bridge_policy).post(crate::batch2::set_bridge_policy).put(crate::batch2::set_bridge_policy))
