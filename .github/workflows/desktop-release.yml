@@ -217,7 +217,7 @@ jobs:
           (cd dist && tar -czf "$NAME.tar.gz" "$NAME" && rm -rf "$NAME")
           ls -la dist
           test -n "$(ls -A dist)" || { echo "no bundles produced"; exit 1; }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: desktop-${{ matrix.target }}
           path: dist/*
@@ -258,7 +258,7 @@ jobs:
             find "$APP_PATH" -name '*.appex' -print
           ditto -c -k --keepParent "$APP_PATH" UrmateGatewayCompanion-macos.zip
           ls -la UrmateGatewayCompanion-macos.zip
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: macos-companion
           path: app/UrmateGatewayCompanion-macos.zip
