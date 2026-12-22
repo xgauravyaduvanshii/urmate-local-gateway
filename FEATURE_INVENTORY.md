@@ -348,6 +348,9 @@ Urmate Rust module layout. File counts are inventory scale, not a target.
 
 | 13.6 | Gemini Web built-in provider (gemini.google.com session, OpenAI+Anthropic+Responses sidecar, streaming, tool calls) | `geminiweb/gemini_web_api.py`, gateway-managed sidecar on 8767, provider after MuseAI | implemented |
 | 13.7 | Gemini cookie+XSRF sync via same Chrome extension with password | `extension/` + `POST /api/geminiweb/cookie-sync`, 0600 config | implemented |
+| 13.9 | ChatGPT Web built-in provider (chatgpt.com session, sentinel PoW, OpenAI+Anthropic+Responses sidecar, streaming, tool calls) | `chatgptweb/chatgpt_web_api.py`, gateway-managed sidecar on 8768, provider after Gemini Web | implemented |
+| 13.10 | ChatGPT cookie+device sync via same Chrome extension with password | `extension/` v3.2.0 + `POST /api/chatgptweb/cookie-sync`, 0600 config | implemented |
+| 13.11 | ChatGPT Web dashboard page (start/stop, sync setup, test chat) | `dashboard/src/pages/ChatGptWeb.svelte`, featured after Gemini Web | implemented |
 | 13.8 | Gemini Web dashboard page (start/stop, sync setup, test chat) | `dashboard/src/pages/GeminiWeb.svelte`, featured after MuseAI | implemented |
 
 ## Roadmap (phased, by user value)

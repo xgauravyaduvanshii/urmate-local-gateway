@@ -9,6 +9,7 @@
 // here — status keeps masked counts/flags only.
 let museTimer = null;
 let geminiTimer = null;
+let chatgptTimer = null;
 
 async function getSettings() {
   return chrome.storage.local.get(["projectUrl", "password", "autoSync"]);
@@ -193,9 +194,42 @@ async function syncGeminiNow(reason, force) {
   }
 }
 
+// --- ChatGPT Web (chatgpt.com) ---
+async function syncChatGptNow(reason, force) {
+  const s = await getSettings();
+  if (!canSync(s, force)) {
+    if (force) await recordStatus("lastChatGpt",
+      "fail: gateway URL/password not set (save sync settings first)");
+    return;
+  }
+  const cookies = await chrome.cookies.getAll({ domain: "chatgpt.com" });
+  if (!cookies.length) {
+    if (force) await recordStatus("lastChatGpt",
+      "fail: no chatgpt.com cookie (log in at chatgpt.com first)");
+    return;
+  }
+  cookies.sort((a, b) => a.name.localeCompare(b.name));
+  const cookie = cookies.map((c) => c.name + "=" + c.value).join("; ");
+  const device = cookies.find((c) => c.name === "Oai-Device-Id");
+  try {
+    const base = s.projectUrl.replace(/\/$/, "");
+    const r = await postJson(base, "/api/chatgptweb/cookie-sync", {
+      password: s.password, cookie,
+      deviceId: device ? device.value : "",
+      language: (typeof navigator !== "undefined" && navigator.language) || "en-US",
+    });
+    await recordStatus("lastChatGpt", r.ok
+      ? "ok (" + reason + ", " + cookies.length + " cookies)"
+      : "fail: HTTP " + r.status);
+  } catch (e) {
+    await recordStatus("lastChatGpt", "fail: " + (e && e.message ? e.message : e));
+  }
+}
+
 async function syncAll(reason) {
   await syncNow(reason, false);
   await syncGeminiNow(reason, false);
+  await syncChatGptNow(reason, false);
 }
 
 chrome.cookies.onChanged.addListener((info) => {
@@ -204,6 +238,9 @@ chrome.cookies.onChanged.addListener((info) => {
   if (domain === "muse.ai" || domain.endsWith(".muse.ai")) {
     clearTimeout(museTimer);
     museTimer = setTimeout(() => syncNow("cookie change", false), 3000);
+  } else if (domain === "chatgpt.com" || domain.endsWith(".chatgpt.com")) {
+    clearTimeout(chatgptTimer);
+    chatgptTimer = setTimeout(() => syncChatGptNow("cookie change", false), 5000);
   } else if (domain === "google.com" || domain.endsWith(".google.com")) {
     // Google rotates cookies often — coalesce bursts before syncing.
     clearTimeout(geminiTimer);
@@ -217,6 +254,10 @@ chrome.runtime.onInstalled.addListener(() => syncAll("install"));
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg && msg.type === "syncNow") {
     syncNow("manual", true).then(() => sendResponse({ done: true }));
+    return true;
+  }
+  if (msg && msg.type === "syncChatGptNow") {
+    syncChatGptNow("manual", true).then(() => sendResponse({ done: true }));
     return true;
   }
   if (msg && msg.type === "syncGeminiNow") {

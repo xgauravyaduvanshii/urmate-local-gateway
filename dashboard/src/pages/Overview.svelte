@@ -94,6 +94,18 @@
   </div>
 </div>
 
+<div class="card" style="margin-bottom:18px;border-color:rgba(80,220,180,.45)">
+  <div class="row">
+    <div>
+      <h3>✦ ChatGPT Web <span class="pill pink">NEW · Top feature</span></h3>
+      <p class="sub">Built-in chatgpt.com API, managed by this gateway — your own
+        ChatGPT session as an OpenAI provider, no API key. Sync cookies with the extension,
+        start it once and <code>chatgptweb/auto</code> routes for every client.</p>
+    </div>
+    <button class="btn primary right" onclick={() => go('chatgptweb')}>Open ChatGPT Web →</button>
+  </div>
+</div>
+
 <div class="grid g4" style="margin-bottom:18px">
   <div class="card stat"><div class="ico">⚡</div><div class="lbl">Requests</div>
     <div class="val">{fmt(o.requests)}</div>
