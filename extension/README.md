@@ -1,8 +1,9 @@
 # Urmate Cookie Sync (Chrome extension)
 
-Companion extension for the built-in **MuseAI** and **Gemini Web** features
-of [Urmate Local Gateway](../README.md). It keeps your muse.ai cookie and
-your gemini.google.com / Google cookies synced to your own gateway so the
+Companion extension for the built-in **MuseAI**, **Gemini Web**, **ChatGPT
+Web** and **Claude Web** features of [Urmate Local Gateway](../README.md).
+It keeps your muse.ai, gemini.google.com / Google, chatgpt.com and
+claude.ai cookies synced to your own gateway so the
 sidecars never go stale — plus one-click cookie copy and tunl login setup.
 
 By Gaurav Kumar Yadav · [urmate.tech](https://urmate.tech) ·
@@ -14,24 +15,29 @@ By Gaurav Kumar Yadav · [urmate.tech](https://urmate.tech) ·
 2. **Load unpacked** → select this `extension/` folder.
    (Or run `./build-zip.sh` to package a zip first.)
 3. If you are upgrading, reload the extension so Chrome picks up the new
-   `gemini.google.com` / `*.google.com` host permissions and the `scripting`
+   `gemini.google.com` / `*.google.com`, `chatgpt.com` and `claude.ai`
+   host permissions and the `scripting`
    permission, and approve them if prompted.
 
 ## Set up auto-sync
 
 1. In the gateway dashboard, set a **cookie-sync password**.
-2. Log in at [muse.ai](https://muse.ai) and/or
-   [gemini.google.com](https://gemini.google.com) in the same browser.
+2. Log in at [muse.ai](https://muse.ai), [gemini.google.com](https://gemini.google.com),
+   [chatgpt.com](https://chatgpt.com) and/or [claude.ai](https://claude.ai)
+   in the same browser.
 3. Open the extension popup: gateway URL `http://127.0.0.1:20200`
    (or your tunl URL), the same sync password, **Auto sync ON**, Save.
-4. Press **Sync now** / **Sync Gemini now** once to verify. After that,
+4. Press **Sync now** / **Sync Gemini now** / **Sync Claude now** once to
+   verify. After that,
    cookie changes, browser starts and installs re-sync automatically:
    - muse.ai cookie → `POST /api/museai/cookie-sync`
    - Google/Gemini cookies + XSRF token + build label →
      `POST /api/geminiweb/cookie-sync`
+   - chatgpt.com cookies + device id → `POST /api/chatgptweb/cookie-sync`
+   - claude.ai cookies + timezone → `POST /api/claudeweb/cookie-sync`
 
-Both syncs share the same gateway URL, password and auto-sync toggle. A
-manual **Sync now** / **Sync Gemini now** press always runs (it is an
+All syncs share the same gateway URL, password and auto-sync toggle. A
+manual sync press always runs (it is an
 explicit action), even with auto-sync OFF.
 
 ## Gemini Web sync details

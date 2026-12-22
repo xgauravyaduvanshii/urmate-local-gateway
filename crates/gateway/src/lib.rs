@@ -12,6 +12,7 @@ pub mod config;
 pub mod features;
 pub mod mgmt;
 pub mod chatgptweb;
+pub mod claudeweb;
 pub mod geminiweb;
 pub mod museai;
 pub mod presets;

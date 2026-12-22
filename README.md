@@ -2,7 +2,7 @@
 
 # Urmate Local Gateway
 
-**Local AI gateway & universal LLM proxy in Rust + Svelte** — with **MuseAI built in** (chat, image, video and 1,298 voices from muse.ai) **Gemini Web built in** (your gemini.google.com session as an OpenAI provider, no API key) and **ChatGPT Web built in** (your chatgpt.com session, no API key), plus Claude, Gemini, DeepSeek, Kimi, Qwen, GLM, Groq, Ollama and 60+ providers with Codex, Claude Code, Cursor, Cline and any OpenAI-compatible tool. Fast native Rust backend, dark glass dashboard, desktop app scaffold, SDKs and client bridges.
+**Local AI gateway & universal LLM proxy in Rust + Svelte** — with **MuseAI built in** (chat, image, video and 1,298 voices from muse.ai) **Gemini Web built in** (your gemini.google.com session as an OpenAI provider, no API key) **ChatGPT Web built in** (your chatgpt.com session, no API key) and **Claude Web built in** (your claude.ai session, no API key), plus Claude, Gemini, DeepSeek, Kimi, Qwen, GLM, Groq, Ollama and 60+ providers with Codex, Claude Code, Cursor, Cline and any OpenAI-compatible tool. Fast native Rust backend, dark glass dashboard, desktop app scaffold, SDKs and client bridges.
 
 ![Dashboard](design/media-generation-ui-design-mockup-desktop-dashb-0-4db1a18e-cf0a-413b-af30-f18898031021.webp)
 
@@ -73,11 +73,37 @@ Setup: start the gateway, open the **ChatGPT Web** page, set a sync password,
 install the extension, sign in at chatgpt.com, enable auto-sync, press
 **Start ChatGPT Web**. Full guide: [chatgptweb/README.md](chatgptweb/README.md)
 
+## ✦ NEW — Claude Web, built in (top feature)
+
+Your own [claude.ai](https://claude.ai) session as an
+OpenAI-compatible provider — no API key needed. The gateway runs the
+bundled sidecar (`claudeweb/claude_web_api.py`) and registers it right
+after MuseAI, Gemini Web and ChatGPT Web. Each request uses a temporary
+claude.ai chat that is deleted afterwards.
+
+- **Models**: `claudeweb/claude-sonnet-4`, `claude-opus-4`,
+  `claude-3-7-sonnet`, `claude-3-5-sonnet`, `claude-3-5-haiku` — Chat
+  Completions with streaming + tool calling, Responses and Anthropic
+  Messages shapes on the sidecar
+- **Dashboard Claude Web page**: start/stop, status, sync-password setup
+  and a test chat
+- **Cookie auto-sync**: the same companion extension (v3.3.0) now also
+  syncs your claude.ai cookies to your gateway (same password flow,
+  stored only in `~/.urmate-gateway/claudeweb/`, never in the repo)
+- Management API: `/api/claudeweb/status|start|stop|config|sync-password|cookie-sync|chat`
+- **Cloudflare note**: claude.ai bot-checks plain HTTP clients, so install
+  the optional Chrome-impersonation transport where the gateway runs —
+  `pip install curl_cffi` — and/or set a proxy (`CLAUDEWEB_PROXY`)
+
+Setup: start the gateway, open the **Claude Web** page, set a sync password,
+install/reload the extension, sign in at claude.ai, enable auto-sync, press
+**Start Claude Web**. Full guide: [claudeweb/README.md](claudeweb/README.md)
+
 ## Features
 - **MuseAI (built-in, top feature)**: managed muse.ai sidecar — chat/tools, image, video, TTS with 1,298 voices, cookie-sync extension, models first in `/v1/models` (see above)
 - **Rust gateway** (axum/tokio) on `127.0.0.1:20200`: OpenAI Chat Completions, OpenAI Responses, Anthropic Messages, Gemini (`/v1beta`) and Ollama (`/api/*`) inbound — streaming + tool calls, embeddings, images, combos with failover/weighted routing, key pools, quota/pricing, OAuth PKCE/device, MCP stdio mode
 - **Codex bridge**: ready-to-paste provider config (openai-chat + responses adapters), model routing, exec tool-call passthrough verified by tests
-- **63 provider presets** incl. OpenAI, Anthropic, Gemini, xAI, DeepSeek, OpenRouter, Ollama, LM Studio, MuseAI Local, Gemini Web Local, ChatGPT Web Local; model discovery
+- **64 provider presets** incl. OpenAI, Anthropic, Gemini, xAI, DeepSeek, OpenRouter, Ollama, LM Studio, MuseAI Local, Gemini Web Local, ChatGPT Web Local, Claude Web Local; model discovery
 - **Svelte dashboard**: dark black + pink/red glass design — 32 pages: MuseAI, Overview, Providers, Models, Combos, Usage, Clients, Playground, Connections, Bridges, Remote Link/Workspace, Sessions, Subagents, Logs, Debug, Advisor, Storage, Startup, Profiles, Compatibility, Catalog, Accounts, Importers, Protocols, Messaging, Delegation, Lab, Tray, Advanced, Settings — i18n en/hi/es, classic theme
 - **CLI `ulg`**: start/stop, gui, init, status/health/ready, provider, combo, account, connect, service, shim, update, uninstall, capabilities, doctor, telemetry, alias, catalog, profile, lab, mcp
 - **Bridges**: Codex, Claude Code, Cursor, Cline, OpenCode, Continue, Aider config snippets
@@ -89,16 +115,16 @@ install the extension, sign in at chatgpt.com, enable auto-sync, press
 
 ## Download
 
-[![Download Chrome Extension](https://img.shields.io/badge/Download-Chrome%20Extension-ff2e88?style=for-the-badge&logo=googlechrome&logoColor=white)](https://github.com/xgauravyaduvanshii/urmate-local-gateway/releases/download/v0.3.0/urmate-museai-cookie-sync-v3.0.0.zip)
+[![Download Chrome Extension](https://img.shields.io/badge/Download-Chrome%20Extension-ff2e88?style=for-the-badge&logo=googlechrome&logoColor=white)](https://github.com/xgauravyaduvanshii/urmate-local-gateway/releases/download/v0.3.0/urmate-museai-cookie-sync-v3.3.0.zip)
 [![Download Desktop App](https://img.shields.io/badge/Download-Desktop%20App%20%28Windows%20%2F%20macOS%20%2F%20Linux%29-ff1e1e?style=for-the-badge)](https://github.com/xgauravyaduvanshii/urmate-local-gateway/releases/tag/v0.3.0)
 [![GitHub Release](https://img.shields.io/github/v/release/xgauravyaduvanshii/urmate-local-gateway?style=for-the-badge&color=ff2e88)](https://github.com/xgauravyaduvanshii/urmate-local-gateway/releases)
 
-### Install the Chrome extension (MuseAI + Gemini cookie sync)
-1. Download `urmate-museai-cookie-sync-v3.0.0.zip` from the release above and unzip it.
+### Install the Chrome extension (MuseAI + Gemini + ChatGPT + Claude cookie sync)
+1. Download `urmate-museai-cookie-sync-v3.3.0.zip` from the release above and unzip it.
 2. Open `chrome://extensions` in Chrome.
 3. Turn on **Developer mode** (top right).
 4. Click **Load unpacked** and select the unzipped folder.
-5. Open the extension, set your gateway URL (`http://127.0.0.1:20200`) and the same sync password you set in the dashboard MuseAI / Gemini Web pages, then enable auto-sync. The extension syncs both muse.ai and gemini.google.com cookies to your gateway only.
+5. Open the extension, set your gateway URL (`http://127.0.0.1:20200`) and the same sync password you set in the dashboard MuseAI / Gemini Web pages, then enable auto-sync. The extension syncs muse.ai, gemini.google.com, chatgpt.com and claude.ai cookies to your gateway only.
 
 
 #### Built-in tunl tunnel (one-click public URL)

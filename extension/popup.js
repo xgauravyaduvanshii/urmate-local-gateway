@@ -95,10 +95,12 @@ document.getElementById("copyConfigBtn").addEventListener("click", () =>
 // --- Auto sync settings ---
 const syncStatusEl = document.getElementById("syncStatus");
 const geminiSyncStatusEl = document.getElementById("geminiSyncStatus");
+const claudeSyncStatusEl = document.getElementById("claudeSyncStatus");
 async function loadSyncSettings() {
   const s = await chrome.storage.local.get(
     ["projectUrl", "password", "autoSync", "lastSync", "lastSyncResult",
-     "lastGeminiSync", "lastGeminiSyncResult", "tunlToken"]);
+     "lastGeminiSync", "lastGeminiSyncResult",
+     "lastClaudeSync", "lastClaudeSyncResult", "tunlToken"]);
   document.getElementById("projectUrl").value = s.projectUrl || "http://127.0.0.1:20200";
   document.getElementById("syncPassword").value = s.password || "";
   document.getElementById("autoSync").checked = !!s.autoSync;
@@ -108,12 +110,16 @@ async function loadSyncSettings() {
   geminiSyncStatusEl.textContent = s.lastGeminiSync ?
     "Last Gemini sync: " + s.lastGeminiSync + " - " +
       (s.lastGeminiSyncResult || "") : "";
+  claudeSyncStatusEl.textContent = s.lastClaudeSync ?
+    "Last Claude sync: " + s.lastClaudeSync + " - " +
+      (s.lastClaudeSyncResult || "") : "";
 }
 const badgeEl = document.getElementById("syncBadge");
 const geminiBadgeEl = document.getElementById("geminiBadge");
+const claudeBadgeEl = document.getElementById("claudeBadge");
 function refreshBadge() {
   const on = document.getElementById("autoSync").checked;
-  for (const el of [badgeEl, geminiBadgeEl]) {
+  for (const el of [badgeEl, geminiBadgeEl, claudeBadgeEl]) {
     el.textContent = on ? "● ON" : "● OFF";
     el.className = "badge " + (on ? "on" : "off");
   }
@@ -188,6 +194,40 @@ document.getElementById("syncGeminiBtn").addEventListener("click", async () => {
   await loadSyncSettings();
   refreshBadge();
   refreshGeminiCount();
+});
+
+// --- Claude Web sync (same gateway URL + password + auto-sync toggle) ---
+// Cookie values/names are never shown — masked count only.
+async function refreshClaudeCount() {
+  const el = document.getElementById("claudeCookieCount");
+  try {
+    const cookies = await chrome.cookies.getAll({ domain: "claude.ai" });
+    el.textContent = "Claude cookies: " + cookies.length + " found";
+  } catch (e) {
+    el.textContent = "";
+  }
+}
+refreshClaudeCount();
+
+document.getElementById("openClaudeBtn").addEventListener("click", async () => {
+  const tabs = await chrome.tabs.query({ url: "https://claude.ai/*" });
+  if (tabs.length && tabs[0].id != null) {
+    await chrome.tabs.update(tabs[0].id, { active: true });
+    if (tabs[0].windowId != null) {
+      await chrome.windows.update(tabs[0].windowId, { focused: true });
+    }
+  } else {
+    await chrome.tabs.create({ url: "https://claude.ai/" });
+  }
+  window.close();
+});
+
+document.getElementById("syncClaudeBtn").addEventListener("click", async () => {
+  claudeSyncStatusEl.textContent = "Syncing Claude...";
+  await chrome.runtime.sendMessage({ type: "syncClaudeNow" });
+  await loadSyncSettings();
+  refreshBadge();
+  refreshClaudeCount();
 });
 
 // --- Tunl login setup ---

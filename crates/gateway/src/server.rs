@@ -76,6 +76,7 @@ pub struct AppState {
     pub museai: crate::museai::MuseAiState,
     pub geminiweb: crate::geminiweb::GeminiWebState,
     pub chatgptweb: crate::chatgptweb::ChatGptWebState,
+    pub claudeweb: crate::claudeweb::ClaudeWebState,
 }
 
 impl AppState {
@@ -129,6 +130,7 @@ impl AppState {
             museai: crate::museai::MuseAiState::default(),
             geminiweb: crate::geminiweb::GeminiWebState::default(),
             chatgptweb: crate::chatgptweb::ChatGptWebState::default(),
+            claudeweb: crate::claudeweb::ClaudeWebState::default(),
         })
     }
 
@@ -2913,7 +2915,8 @@ async fn admin_guard(
     ) || path.starts_with("/api/sidecar/")
             || path == "/api/museai/cookie-sync"
             || path == "/api/geminiweb/cookie-sync"
-            || path == "/api/chatgptweb/cookie-sync";
+            || path == "/api/chatgptweb/cookie-sync"
+            || path == "/api/claudeweb/cookie-sync";
     if !exempt {
         let headers = req.headers().clone();
         let ok = state.with_inner(|inner| check_admin(&inner.cfg, &headers))
@@ -3092,6 +3095,17 @@ pub fn build_app(state: Arc<AppState>) -> Router {
             post(crate::chatgptweb::api_cookie_sync).options(crate::chatgptweb::api_cookie_sync_options),
         )
         .route("/api/chatgptweb/chat", post(crate::chatgptweb::api_chat))
+        // Built-in Claude Web (top feature alongside MuseAI + Gemini/ChatGPT Web).
+        .route("/api/claudeweb/status", get(crate::claudeweb::api_status))
+        .route("/api/claudeweb/start", post(crate::claudeweb::api_start))
+        .route("/api/claudeweb/stop", post(crate::claudeweb::api_stop))
+        .route("/api/claudeweb/config", post(crate::claudeweb::api_config))
+        .route("/api/claudeweb/sync-password", post(crate::claudeweb::api_sync_password))
+        .route(
+            "/api/claudeweb/cookie-sync",
+            post(crate::claudeweb::api_cookie_sync).options(crate::claudeweb::api_cookie_sync_options),
+        )
+        .route("/api/claudeweb/chat", post(crate::claudeweb::api_chat))
         // Built-in tunl tunnel (one-click public URL; see tunl.rs).
         // Admin routes like the rest of the management API.
         .route("/api/tunl/status", get(crate::tunl::api_status))

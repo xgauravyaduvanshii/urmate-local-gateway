@@ -352,6 +352,9 @@ Urmate Rust module layout. File counts are inventory scale, not a target.
 | 13.10 | ChatGPT cookie+device sync via same Chrome extension with password | `extension/` v3.2.0 + `POST /api/chatgptweb/cookie-sync`, 0600 config | implemented |
 | 13.11 | ChatGPT Web dashboard page (start/stop, sync setup, test chat) | `dashboard/src/pages/ChatGptWeb.svelte`, featured after Gemini Web | implemented |
 | 13.8 | Gemini Web dashboard page (start/stop, sync setup, test chat) | `dashboard/src/pages/GeminiWeb.svelte`, featured after MuseAI | implemented |
+| 13.12 | Claude Web built-in provider (claude.ai session, org/chat/completion SSE, temp chat deleted after, OpenAI+Anthropic+Responses sidecar, streaming, tool calls, optional curl_cffi Chrome impersonation + proxy) | `claudeweb/claude_web_api.py`, gateway-managed sidecar on 8769, provider after ChatGPT Web | implemented |
+| 13.13 | Claude cookie+timezone sync via same Chrome extension with password | `extension/` v3.3.0 + `POST /api/claudeweb/cookie-sync`, 0600 config | implemented |
+| 13.14 | Claude Web dashboard page (start/stop, sync setup, test chat, Cloudflare note) | `dashboard/src/pages/ClaudeWeb.svelte`, featured after ChatGPT Web | implemented |
 
 ## Roadmap (phased, by user value)
 

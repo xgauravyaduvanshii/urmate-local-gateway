@@ -10,6 +10,7 @@
 let museTimer = null;
 let geminiTimer = null;
 let chatgptTimer = null;
+let claudeTimer = null;
 
 async function getSettings() {
   return chrome.storage.local.get(["projectUrl", "password", "autoSync"]);
@@ -226,10 +227,43 @@ async function syncChatGptNow(reason, force) {
   }
 }
 
+// --- Claude Web (claude.ai) ---
+async function syncClaudeNow(reason, force) {
+  const s = await getSettings();
+  if (!canSync(s, force)) {
+    if (force) await recordStatus("lastClaude",
+      "fail: gateway URL/password not set (save sync settings first)");
+    return;
+  }
+  const cookies = await chrome.cookies.getAll({ domain: "claude.ai" });
+  if (!cookies.length) {
+    if (force) await recordStatus("lastClaude",
+      "fail: no claude.ai cookie (log in at claude.ai first)");
+    return;
+  }
+  cookies.sort((a, b) => a.name.localeCompare(b.name));
+  const cookie = cookies.map((c) => c.name + "=" + c.value).join("; ");
+  try {
+    const base = s.projectUrl.replace(/\/$/, "");
+    const r = await postJson(base, "/api/claudeweb/cookie-sync", {
+      password: s.password, cookie,
+      timezone: (typeof Intl !== "undefined" &&
+        Intl.DateTimeFormat().resolvedOptions().timeZone) || "",
+    });
+    await recordStatus("lastClaude", r.ok
+      ? "ok (" + reason + ", " + cookies.length + " cookies)"
+      : "fail: HTTP " + r.status);
+  } catch (e) {
+    await recordStatus("lastClaude",
+      "fail: " + (e && e.message ? e.message : e));
+  }
+}
+
 async function syncAll(reason) {
   await syncNow(reason, false);
   await syncGeminiNow(reason, false);
   await syncChatGptNow(reason, false);
+  await syncClaudeNow(reason, false);
 }
 
 chrome.cookies.onChanged.addListener((info) => {
@@ -241,6 +275,9 @@ chrome.cookies.onChanged.addListener((info) => {
   } else if (domain === "chatgpt.com" || domain.endsWith(".chatgpt.com")) {
     clearTimeout(chatgptTimer);
     chatgptTimer = setTimeout(() => syncChatGptNow("cookie change", false), 5000);
+  } else if (domain === "claude.ai" || domain.endsWith(".claude.ai")) {
+    clearTimeout(claudeTimer);
+    claudeTimer = setTimeout(() => syncClaudeNow("cookie change", false), 5000);
   } else if (domain === "google.com" || domain.endsWith(".google.com")) {
     // Google rotates cookies often — coalesce bursts before syncing.
     clearTimeout(geminiTimer);
@@ -258,6 +295,10 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   }
   if (msg && msg.type === "syncChatGptNow") {
     syncChatGptNow("manual", true).then(() => sendResponse({ done: true }));
+    return true;
+  }
+  if (msg && msg.type === "syncClaudeNow") {
+    syncClaudeNow("manual", true).then(() => sendResponse({ done: true }));
     return true;
   }
   if (msg && msg.type === "syncGeminiNow") {
