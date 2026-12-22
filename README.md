@@ -57,6 +57,50 @@ page, sync your cookie, press **Start MuseAI**. Full guide:
 4. Click **Load unpacked** and select the unzipped folder.
 5. Open the extension, set your gateway URL (`http://127.0.0.1:20200`) and the same sync password you set in the dashboard MuseAI page, then enable auto-sync.
 
+
+#### Optional: use your own tunl tunnel (safest remote option)
+
+If the gateway runs on another machine (for example a VPS) and the
+extension runs in your browser, you can reach the gateway through your
+own [tunl](https://urmate.tech) tunnel instead of exposing the port.
+Your cookie is still only sent to your own gateway URL, protected by
+your sync password.
+
+1. Install the tunl CLI / SDK:
+
+   ```bash
+   npm install -g @urmatetech/tunl-sdk
+   # or use it without installing: npx -y @urmatetech/tunl-sdk
+   ```
+
+2. Log in once (device-code flow, or set a token):
+
+   ```bash
+   tunl login
+   # or: export TUNNEL_TOKEN=<your-token>
+   ```
+
+3. Start a tunnel to the gateway port with a fixed subdomain so the
+   URL never changes:
+
+   ```bash
+   tunl http --port 20200 --subdomain my-gateway
+   # Public URL: https://my-gateway.tunl.cloud
+   ```
+
+4. In the extension, set the gateway URL to
+   `https://my-gateway.tunl.cloud` (instead of `http://127.0.0.1:20200`)
+   and keep the same sync password.
+
+Atomic restart helper (keeps the same subdomain/URL, new tunnel is
+verified healthy before the old one stops):
+
+```bash
+TUNL_SUBDOMAIN=my-gateway ./scripts/tunl-atomic-restart.sh start
+TUNL_SUBDOMAIN=my-gateway ./scripts/tunl-atomic-restart.sh restart
+TUNL_SUBDOMAIN=my-gateway ./scripts/tunl-atomic-restart.sh status
+```
+
 Desktop installers (unsigned) for Windows (.msi/.exe), macOS (.dmg + menu-bar companion) and Linux (.AppImage/.deb/.rpm) are on the [releases page](https://github.com/xgauravyaduvanshii/urmate-local-gateway/releases/tag/v0.3.0).
 
 ## Quick start
