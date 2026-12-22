@@ -19,6 +19,8 @@ pub struct TrayItems {
     pub status: MenuItem<tauri::Wry>,
     pub accounts: MenuItem<tauri::Wry>,
     pub quota: MenuItem<tauri::Wry>,
+    pub tunl_url: MenuItem<tauri::Wry>,
+    pub tunl_toggle: MenuItem<tauri::Wry>,
     pub update: MenuItem<tauri::Wry>,
     pub autostart: CheckMenuItem<tauri::Wry>,
 }
@@ -32,6 +34,8 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
     let start = MenuItem::with_id(app, "start", "Start Gateway", true, None::<&str>)?;
     let stop = MenuItem::with_id(app, "stop", "Stop Gateway (sidecar only)", true, None::<&str>)?;
     let restart = MenuItem::with_id(app, "restart", "Restart Gateway", true, None::<&str>)?;
+    let tunl_url = MenuItem::with_id(app, "tunl-url", "tunl tunnel: off", false, None::<&str>)?;
+    let tunl_toggle = MenuItem::with_id(app, "tunl-toggle", "Start tunl Tunnel", true, None::<&str>)?;
     let sep2 = PredefinedMenuItem::separator(app)?;
     let autostart_on = app.autolaunch().is_enabled().unwrap_or(false);
     let autostart = CheckMenuItem::with_id(
@@ -60,7 +64,8 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
     let menu = Menu::with_items(
         app,
         &[
-            &open, &status, &accounts, &quota, &sep1, &start, &stop, &restart, &sep2,
+            &open, &status, &accounts, &quota, &tunl_url, &sep1, &start, &stop, &restart,
+            &tunl_toggle, &sep2,
             &autostart, &zoom, &cli, &update, &sep3, &quit,
         ],
     )?;
@@ -85,10 +90,12 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
     }
     builder.build(app)?;
     let state = app.state::<AppState>();
-    *state.tray_items.lock().unwrap() = Some(TrayItems {
+    *state.lock_tray_items() = Some(TrayItems {
         status,
         accounts,
         quota,
+        tunl_url,
+        tunl_toggle,
         update,
         autostart,
     });
@@ -96,10 +103,15 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
 }
 
 pub fn show_main_window(app: &AppHandle) {
-    if let Some(w) = app.get_webview_window("main") {
-        let _ = w.show();
-        let _ = w.unminimize();
-        let _ = w.set_focus();
+    match app.get_webview_window("main") {
+        Some(w) => {
+            if let Err(e) = w.show() {
+                crate::log::line(&format!("window show failed: {e}"));
+            }
+            let _ = w.unminimize();
+            let _ = w.set_focus();
+        }
+        None => crate::log::line("show_main_window: main window not found"),
     }
 }
 
@@ -134,6 +146,19 @@ fn handle_menu_event(app: &AppHandle, id: &str) {
                 crate::navigate_when_ready(&handle).await;
             });
         }
+        "tunl-toggle" => {
+            // Toggle the built-in tunl tunnel through the gateway API;
+            // first start may install the SDK, so this runs async and
+            // the tray refreshes with the live URL when it finishes.
+            let handle = app.clone();
+            tauri::async_runtime::spawn(async move {
+                match crate::commands::tunl_toggle_inner().await {
+                    Ok(line) => crate::log::line(&line),
+                    Err(e) => crate::log::line(&format!("tunl toggle failed: {e}")),
+                }
+                refresh(&handle).await;
+            });
+        }
         "autostart" => {
             let launcher = app.autolaunch();
             if launcher.is_enabled().unwrap_or(false) {
@@ -147,19 +172,19 @@ fn handle_menu_event(app: &AppHandle, id: &str) {
             });
         }
         "cli-install" => match crate::cli_install::install() {
-            Ok(status) => eprintln!("[ulg-desktop] CLI install: {}", status.detail),
-            Err(e) => eprintln!("[ulg-desktop] CLI install failed: {e}"),
+            Ok(status) => crate::log::line(&format!("CLI install: {}", status.detail)),
+            Err(e) => crate::log::line(&format!("CLI install failed: {e}")),
         },
         "update" => {
             let handle = app.clone();
             tauri::async_runtime::spawn(async move {
                 match crate::commands::check_for_updates_inner(&handle).await {
                     Ok(Some(version)) => {
-                        eprintln!("[ulg-desktop] update available: {version}");
+                        crate::log::line(&format!("update available: {version}"));
                         show_main_window(&handle);
                     }
-                    Ok(None) => eprintln!("[ulg-desktop] no update available"),
-                    Err(e) => eprintln!("[ulg-desktop] update check: {e}"),
+                    Ok(None) => crate::log::line("no update available"),
+                    Err(e) => crate::log::line(&format!("update check: {e}")),
                 }
                 refresh(&handle).await;
             });
@@ -184,11 +209,16 @@ pub async fn refresh(app: &AppHandle) {
     let probe = gateway::probe().await;
     let (mode, pending_update) = {
         let state = app.state::<AppState>();
-        let inner = state.inner.lock().unwrap();
+        let inner = state.lock_inner();
         (inner.mode, inner.pending_update.clone())
     };
     let summary = if matches!(probe, gateway::Probe::Ours(_)) {
         gateway::summary().await
+    } else {
+        None
+    };
+    let tunl = if matches!(probe, gateway::Probe::Ours(_)) {
+        crate::commands::tunl_status_inner().await
     } else {
         None
     };
@@ -241,8 +271,15 @@ pub async fn refresh(app: &AppHandle) {
         let badge = pending_update
             .as_ref()
             .map(|v| format!("\nUpdate available: v{v}"));
+        let tunl_line = match &tunl {
+            Some(t) if t.running => match &t.url {
+                Some(url) => format!("\ntunl tunnel: {url}"),
+                None => "\ntunl tunnel: running".to_string(),
+            },
+            _ => String::new(),
+        };
         let _ = tray.set_tooltip(Some(format!(
-            "{tooltip}{}",
+            "{tooltip}{tunl_line}{}",
             badge.clone().unwrap_or_default()
         )));
         #[cfg(target_os = "macos")]
@@ -257,13 +294,30 @@ pub async fn refresh(app: &AppHandle) {
     }
     let items = {
         let state = app.state::<AppState>();
-        let items = state.tray_items.lock().unwrap().clone();
+        let items = state.lock_tray_items().clone();
         items
     };
     if let Some(items) = items {
         let _ = items.status.set_text(&status_text);
         let _ = items.accounts.set_text(&accounts_text);
         let _ = items.quota.set_text(&quota_text);
+        match &tunl {
+            Some(t) if t.running => {
+                let _ = items.tunl_url.set_text(format!(
+                    "tunl tunnel: {}",
+                    t.url.clone().unwrap_or_else(|| "running".to_string())
+                ));
+                let _ = items.tunl_toggle.set_text("Stop tunl Tunnel");
+            }
+            Some(t) if t.state == "installing" || t.state == "starting" || t.state == "restarting" => {
+                let _ = items.tunl_url.set_text(format!("tunl tunnel: {}…", t.state));
+                let _ = items.tunl_toggle.set_text("Toggle tunl Tunnel");
+            }
+            _ => {
+                let _ = items.tunl_url.set_text("tunl tunnel: off");
+                let _ = items.tunl_toggle.set_text("Start tunl Tunnel");
+            }
+        }
         if let Some(version) = &pending_update {
             let _ = items.update.set_text(format!("Update to v{version}…"));
         }

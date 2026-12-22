@@ -58,51 +58,64 @@ page, sync your cookie, press **Start MuseAI**. Full guide:
 5. Open the extension, set your gateway URL (`http://127.0.0.1:20200`) and the same sync password you set in the dashboard MuseAI page, then enable auto-sync.
 
 
-#### Optional: use your own tunl tunnel (safest remote option)
+#### Built-in tunl tunnel (one-click public URL)
 
-If the gateway runs on another machine (for example a VPS) and the
-extension runs in your browser, you can reach the gateway through your
-own [tunl](https://urmate.tech) tunnel instead of exposing the port.
-Your cookie is still only sent to your own gateway URL, protected by
-your sync password.
+The gateway ships with a built-in [tunl](https://urmate.tech) tunnel, so
+you can reach it from anywhere — phone, another laptop, the Chrome
+extension on a different machine — without exposing the port and without
+installing or configuring anything by hand. Your cookie is still only
+sent to your own gateway URL, protected by your sync password.
 
-1. Install the tunl CLI:
+1. Open the dashboard **Remote Link** page.
+2. Paste a tunl API token once (create one at
+   [urmate.tech → Dashboard → Tunnel → Settings → API Tokens](https://urmate.tech/dashboard/tunnel/settings/api-tokens);
+   skip this if `TUNNEL_TOKEN` is already set in the gateway environment).
+3. Click **Start tunnel**. The first start automatically installs the
+   `@urmatetech/tunl-sdk` package into `~/.urmate-gateway/tunl/sidecar/`
+   (Node.js 20+ required) and brings up a stable public URL such as
+   `https://urmate-gateway-a1b2c3.tunl.cloud`. The subdomain is generated
+   once, remembered, and reused on every restart — including automatic
+   restarts after a crash — so the URL never changes. You can also pick
+   your own subdomain on the same card.
+4. Copy the URL and paste it as the gateway URL in the Chrome extension
+   (it auto-fills the same field the local `http://127.0.0.1:20200` URL
+   uses), or use `<tunnel-url>/v1` as the base URL in any client with
+   your gateway key.
+5. Optionally enable **Auto-start with the gateway** so the tunnel comes
+   up (same URL) on every gateway boot. The desktop app's tray menu has
+   the same Start/Stop toggle and shows the live URL.
 
-   ```bash
-   npm i -g @urmatetech/tunl-cli
-   ```
+The token is stored only in `~/.urmate-gateway/tunl/config.json`
+(owner-only, mode 0600), is passed to the tunnel sidecar through its
+environment, and is never returned by the API or written to logs.
+Management API (admin routes): `GET /api/tunl/status`,
+`POST /api/tunl/start`, `POST /api/tunl/stop`, `POST /api/tunl/config`.
 
-   Developers can also embed tunnels in their own apps with the
-   `@urmatetech/tunl-sdk` package (`startTunnel({ port, subdomain })`,
-   token via `TUNNEL_TOKEN`).
+<details>
+<summary>Manual alternative: run the tunl CLI yourself</summary>
 
-2. Log in once (device-code flow, or set a token):
+Developers can also embed tunnels in their own apps with the
+`@urmatetech/tunl-sdk` package (`startTunnel({ port, subdomain })`
+resolves to `{ publicUrl, tunnelId, stop() }`; the token is read from
+`TUNNEL_TOKEN` — there is no token option), or run the CLI directly:
 
-   ```bash
-   tunl login
-   # or: export TUNNEL_TOKEN=<your-token>
-   ```
+```bash
+npm i -g @urmatetech/tunl-cli
+tunl login
+# or: export TUNNEL_TOKEN=<your-token>
+tunl http --port 20200 --subdomain my-gateway
+# Public URL: https://my-gateway.tunl.cloud
+```
 
-3. Start a tunnel to the gateway port with a fixed subdomain so the
-   URL never changes:
-
-   ```bash
-   tunl http --port 20200 --subdomain my-gateway
-   # Public URL: https://my-gateway.tunl.cloud
-   ```
-
-4. In the extension, set the gateway URL to
-   `https://my-gateway.tunl.cloud` (instead of `http://127.0.0.1:20200`)
-   and keep the same sync password.
-
-Atomic restart helper (keeps the same subdomain/URL, new tunnel is
-verified healthy before the old one stops):
+Atomic restart helper for the manual CLI tunnel (same subdomain/URL):
 
 ```bash
 TUNL_SUBDOMAIN=my-gateway ./scripts/tunl-atomic-restart.sh start
 TUNL_SUBDOMAIN=my-gateway ./scripts/tunl-atomic-restart.sh restart
 TUNL_SUBDOMAIN=my-gateway ./scripts/tunl-atomic-restart.sh status
 ```
+
+</details>
 
 Desktop installers (unsigned) for Windows (.msi/.exe), macOS (.dmg + menu-bar companion) and Linux (.AppImage/.deb/.rpm) are on the [releases page](https://github.com/xgauravyaduvanshii/urmate-local-gateway/releases/tag/v0.3.0).
 

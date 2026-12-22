@@ -155,7 +155,7 @@
       <svg viewBox="0 0 {W} {H}" style="width:100%;height:auto;display:block;margin-top:10px" role="img" aria-label="API usage chart">
         <defs>
           <linearGradient id="lg" x1="0" y1="0" x2="1" y2="0">
-            <stop offset="0" stop-color="#ff2e63"/><stop offset=".55" stop-color="#ff3b30"/><stop offset="1" stop-color="#ff6a3d"/>
+            <stop offset="0" stop-color="#e50914"/><stop offset=".55" stop-color="#b00610"/><stop offset="1" stop-color="#7a040c"/>
           </linearGradient>
           <linearGradient id="ag" x1="0" y1="0" x2="0" y2="1">
             <stop offset="0" stop-color="rgba(255,46,99,.45)"/><stop offset="1" stop-color="rgba(255,46,99,0)"/>
@@ -168,7 +168,7 @@
         <path d={line} fill="none" stroke="url(#lg)" stroke-width="3" stroke-linecap="round"/>
         {#each pts as p, i}
           <!-- svelte-ignore a11y_no_static_element_interactions (chart hover point; values also in stats) -->
-          <circle cx={p.x} cy={p.y} r={hover === i ? 6 : 3.5} fill="#ff4d8d" stroke="#0a0508" stroke-width="2"
+          <circle cx={p.x} cy={p.y} r={hover === i ? 6 : 3.5} fill="#e50914" stroke="#0a0508" stroke-width="2"
             onmouseenter={() => (hover = i)} onmouseleave={() => (hover = -1)} style="cursor:pointer"/>
           {#if i % Math.ceil(pts.length / 6) === 0 || i === pts.length - 1}
             <text x={p.x} y={H - 8} fill="#8a7d86" font-size="12" text-anchor="middle">{p.label}</text>

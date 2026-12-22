@@ -2923,6 +2923,8 @@ async fn admin_guard(
 }
 
 pub fn build_app(state: Arc<AppState>) -> Router {
+    // Built-in tunl tunnel: auto-start on gateway boot if configured.
+    crate::tunl::maybe_auto_start(&state);
     let api = Router::new()
         .route("/api/overview", get(api_overview))
         .route("/api/status", get(api_status))
@@ -3062,6 +3064,12 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .route("/api/museai/video", post(crate::museai::api_video))
         .route("/api/museai/video/:id", get(crate::museai::api_video_poll))
         .route("/api/museai/tts", post(crate::museai::api_tts))
+        // Built-in tunl tunnel (one-click public URL; see tunl.rs).
+        // Admin routes like the rest of the management API.
+        .route("/api/tunl/status", get(crate::tunl::api_status))
+        .route("/api/tunl/start", post(crate::tunl::api_start))
+        .route("/api/tunl/stop", post(crate::tunl::api_stop))
+        .route("/api/tunl/config", post(crate::tunl::api_config))
         // Sidecar + Ollama (gateway auth, admin-exempt)
         .route("/api/sidecar/search", post(sidecar_search))
         .route("/api/sidecar/vision", post(sidecar_vision))

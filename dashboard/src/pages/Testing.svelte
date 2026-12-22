@@ -253,7 +253,7 @@
             <stop offset="0%" stop-color="rgba(255,46,99,.55)"/><stop offset="100%" stop-color="rgba(255,46,99,.02)"/>
           </linearGradient></defs>
           <polygon points={chartPath.area} fill="url(#lat-fill)"/>
-          <polyline points={chartPath.line} fill="none" stroke="#ff4d8d" stroke-width="2.5" stroke-linejoin="round"/>
+          <polyline points={chartPath.line} fill="none" stroke="#e50914" stroke-width="2.5" stroke-linejoin="round"/>
         </svg>
         <div class="pct-row">
           <div><span>P50</span><b>{pct(50)} ms</b></div>

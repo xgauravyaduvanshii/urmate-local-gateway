@@ -15,6 +15,7 @@ pub mod museai;
 pub mod presets;
 pub mod server;
 pub mod translate;
+pub mod tunl;
 pub mod upstream;
 pub mod usage;
 pub mod util;

@@ -36,48 +36,48 @@
   import Lab from './pages/Lab.svelte';
   import RemoteWorkspace from './pages/RemoteWorkspace.svelte';
 
-  // [id, i18n key, icon, subtitle]
+  // [id, i18n key, subtitle]
   const SECTIONS = [
     ['main', [
-      ['museai', 'MuseAI', '✦', 'Built-in muse.ai — chat, image, video and 1,298 voices'],
-      ['overview', 'overview', '▦', 'Local gateway status and API activity at a glance'],
-      ['providers', 'providers', '⬡', 'Manage upstream AI providers and local endpoints'],
-      ['models', 'models', '▣', 'Every model your gateway can route to'],
-      ['combos', 'combos', '⧉', 'One model name backed by several providers'],
-      ['usage', 'usage', '📈', 'Requests, tokens, cost, quota and pricing'],
-      ['clients', 'clients', '👥', 'Who is calling your gateway, per client'],
-      ['playground', 'playground', '💬', 'Chat with any model through your gateway'],
-      ['testing', 'testing', '⚡', 'Provider & model connectivity, latency and ping tests']
+      ['museai', 'MuseAI', 'Built-in muse.ai — chat, image, video and 1,298 voices'],
+      ['overview', 'overview', 'Local gateway status and API activity at a glance'],
+      ['providers', 'providers', 'Manage upstream AI providers and local endpoints'],
+      ['models', 'models', 'Every model your gateway can route to'],
+      ['combos', 'combos', 'One model name backed by several providers'],
+      ['usage', 'usage', 'Requests, tokens, cost, quota and pricing'],
+      ['clients', 'clients', 'Who is calling your gateway, per client'],
+      ['playground', 'playground', 'Chat with any model through your gateway'],
+      ['testing', 'testing', 'Provider & model connectivity, latency and ping tests']
     ]],
     ['connect', [
-      ['connections', 'connections', '⇄', 'Connected clients and integrations'],
-      ['bridges', 'bridges', '⌘', 'Connect any client or coding tool'],
-      ['remote', 'remote', '🔗', 'Reach this gateway from anywhere, privately'],
-      ['keys', 'keys', '🔑', 'Keys clients use to call this gateway']
+      ['connections', 'connections', 'Connected clients and integrations'],
+      ['bridges', 'bridges', 'Connect any client or coding tool'],
+      ['remote', 'remote', 'Reach this gateway from anywhere, privately'],
+      ['keys', 'keys', 'Keys clients use to call this gateway']
     ]],
     ['operate', [
-      ['sessions', 'sessions', '◐', 'Live and past conversations through the gateway'],
-      ['subagents', 'subagents', '✧', 'Agent tree, tasks and token spend'],
-      ['logs', 'logs', '☰', 'Recent gateway activity'],
-      ['debug', 'debug', '🐞', 'Memory, API explorer, telemetry and lab'],
-      ['advisor', 'advisor', '💡', 'Cost, quota and reliability recommendations']
+      ['sessions', 'sessions', 'Live and past conversations through the gateway'],
+      ['subagents', 'subagents', 'Agent tree, tasks and token spend'],
+      ['logs', 'logs', 'Recent gateway activity'],
+      ['debug', 'debug', 'Memory, API explorer, telemetry and lab'],
+      ['advisor', 'advisor', 'Cost, quota and reliability recommendations']
     ]],
     ['system', [
-      ['storage', 'storage', '▤', 'Disk usage, retention, backup and import'],
-      ['startup', 'startup', '⏻', 'Launch at login and the background service'],
-      ['profiles', 'profiles', '⇶', 'Rules that decide where requests go'],
-      ['compatibility', 'compatibility', '✓', 'Client × format support matrix'],
-      ['tray', 'tray', '▾', 'Menu bar / system tray icon and notifications'],
-      ['advanced', 'advanced', '⚒', 'Timeouts, flags, plugins and raw config'],
-      ['settings', 'settings', '⚙', 'Default model, host, port and more'],
-      ['catalog', 'catalog', '✦', 'Model catalog, context windows, effort ladders and free models'],
-      ['accounts', 'accounts', '✦', 'OAuth accounts, key pools, placement and auto-pause'],
-      ['importers', 'importers', '✦', 'Read-only import of other tool configs'],
-      ['protocols', 'protocols', '✦', 'Ingress x upstream protocol contract matrix'],
-      ['messaging', 'messaging', '✦', 'Agent session messaging queue and receipts'],
-      ['delegation', 'delegation', '✦', 'External-agent delegation tasks'],
-      ['lab', 'lab', '✦', 'Compatibility lab evidence runs'],
-      ['workspace', 'workspace', '✦', 'Remote workspace identity and executor grants']
+      ['storage', 'storage', 'Disk usage, retention, backup and import'],
+      ['startup', 'startup', 'Launch at login and the background service'],
+      ['profiles', 'profiles', 'Rules that decide where requests go'],
+      ['compatibility', 'compatibility', 'Client × format support matrix'],
+      ['tray', 'tray', 'Menu bar / system tray icon and notifications'],
+      ['advanced', 'advanced', 'Timeouts, flags, plugins and raw config'],
+      ['settings', 'settings', 'Default model, host, port and more'],
+      ['catalog', 'catalog', 'Model catalog, context windows, effort ladders and free models'],
+      ['accounts', 'accounts', 'OAuth accounts, key pools, placement and auto-pause'],
+      ['importers', 'importers', 'Read-only import of other tool configs'],
+      ['protocols', 'protocols', 'Ingress x upstream protocol contract matrix'],
+      ['messaging', 'messaging', 'Agent session messaging queue and receipts'],
+      ['delegation', 'delegation', 'External-agent delegation tasks'],
+      ['lab', 'lab', 'Compatibility lab evidence runs'],
+      ['workspace', 'workspace', 'Remote workspace identity and executor grants']
     ]]
   ];
   const PAGES = SECTIONS.flatMap(([, items]) => items);
@@ -143,50 +143,165 @@
     : id === 'providers' ? data.providers.length
     : id === 'models' ? data.models.length
     : id === 'keys' ? data.keys.length : null;
+
+  // Sidebar icons: one monochrome outline set (24x24, stroke = currentColor).
+  const ICONS = {
+    museai: '<path d="M12 3l1.9 5.4L19.5 10l-5.6 1.9L12 17.5l-1.9-5.6L4.5 10l5.6-1.6z"/><path d="M19 15.5l.8 2.2 2.2.8-2.2.8L19 21.5l-.8-2.2-2.2-.8 2.2-.8z"/>',
+    overview: '<rect x="3.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.5"/>',
+    providers: '<path d="M12 3l7.8 4.5v9L12 21l-7.8-4.5v-9z"/><circle cx="12" cy="12" r="3"/>',
+    models: '<path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"/><path d="M4 7.5l8 4.5 8-4.5M12 12v9"/>',
+    combos: '<path d="M12 3.5l9 4.8-9 4.8-9-4.8z"/><path d="M3.5 12.5l8.5 4.5 8.5-4.5M3.5 17l8.5 4.5 8.5-4.5"/>',
+    usage: '<path d="M5 20v-6M12 20V5M19 20v-9"/>',
+    clients: '<circle cx="9" cy="8" r="3.4"/><path d="M3 20c.6-3.4 3-5.2 6-5.2s5.4 1.8 6 5.2"/><path d="M15.5 5.2a3.4 3.4 0 0 1 0 6M17.8 15c1.8.7 2.9 2.4 3.2 5"/>',
+    playground: '<path d="M4 5.5A1.5 1.5 0 0 1 5.5 4h13A1.5 1.5 0 0 1 20 5.5v9A1.5 1.5 0 0 1 18.5 16H9l-5 4z"/>',
+    testing: '<path d="M13 2.5L4.5 13.5H11l-1 8 8.5-11H12z"/>',
+    connections: '<path d="M7 4L3.5 7.5 7 11M3.5 7.5H17M17 13l3.5 3.5L17 20M20.5 16.5H7"/>',
+    bridges: '<path d="M10.5 13.5a4.6 4.6 0 0 0 6.5 0l3-3a4.6 4.6 0 1 0-6.5-6.5l-1.6 1.6"/><path d="M13.5 10.5a4.6 4.6 0 0 0-6.5 0l-3 3a4.6 4.6 0 1 0 6.5 6.5l1.6-1.6"/>',
+    remote: '<circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c2.4 2.5 3.6 5.4 3.6 8.5s-1.2 6-3.6 8.5c-2.4-2.5-3.6-5.4-3.6-8.5s1.2-6 3.6-8.5z"/>',
+    keys: '<circle cx="8" cy="15.5" r="4.5"/><path d="M11.3 12.2L20 3.5M16.5 7l3 3"/>',
+    sessions: '<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/>',
+    subagents: '<circle cx="6" cy="5.5" r="2.5"/><circle cx="6" cy="18.5" r="2.5"/><circle cx="18" cy="12" r="2.5"/><path d="M6 8v8M6 12h6.5a3 3 0 0 1 3 0"/>',
+    logs: '<path d="M8.5 6H20M8.5 12H20M8.5 18H20"/><path d="M4 6h.01M4 12h.01M4 18h.01"/>',
+    debug: '<rect x="3.5" y="4.5" width="17" height="15" rx="2"/><path d="M7 9.5l3 2.5-3 2.5M12.5 15H17"/>',
+    advisor: '<path d="M9.5 18h5M10.5 21h3"/><path d="M12 3a6 6 0 0 1 3.6 10.8c-.6.5-1.1 1.2-1.3 2.2h-4.6c-.2-1-.7-1.7-1.3-2.2A6 6 0 0 1 12 3z"/>',
+    storage: '<ellipse cx="12" cy="5.5" rx="7.5" ry="2.8"/><path d="M4.5 5.5v13c0 1.5 3.4 2.8 7.5 2.8s7.5-1.3 7.5-2.8v-13"/><path d="M4.5 12c0 1.5 3.4 2.8 7.5 2.8s7.5-1.3 7.5-2.8"/>',
+    startup: '<path d="M12 3.5V11"/><path d="M6.3 6.5a8 8 0 1 0 11.4 0"/>',
+    profiles: '<circle cx="6" cy="5.5" r="2.5"/><circle cx="6" cy="18.5" r="2.5"/><circle cx="18" cy="7.5" r="2.5"/><path d="M6 8v8M18 10v1.5a4 4 0 0 1-4 4H8.5"/>',
+    compatibility: '<circle cx="12" cy="12" r="8.5"/><path d="M8.5 12.3l2.4 2.4 4.6-5"/>',
+    tray: '<path d="M3.5 13.5l2.2-7A2 2 0 0 1 7.6 5h8.8a2 2 0 0 1 1.9 1.5l2.2 7V18a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/><path d="M3.5 13.5H9l1.2 2h3.6l1.2-2h5.5"/>',
+    advanced: '<path d="M8.5 7L4 12l4.5 5M15.5 7L20 12l-4.5 5"/>',
+    settings: '<circle cx="12" cy="12" r="3.2"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M18.4 5.6l-2.1 2.1M7.7 16.3l-2.1 2.1"/>',
+    catalog: '<path d="M5 4.5A1.5 1.5 0 0 1 6.5 3H19v15H6.5A1.5 1.5 0 0 0 5 19.5z"/><path d="M5 18V4.5M19 18H6.5A1.5 1.5 0 0 0 5 19.5 1.5 1.5 0 0 0 6.5 21H19z"/>',
+    accounts: '<rect x="3" y="5.5" width="18" height="13" rx="2"/><circle cx="8.5" cy="11" r="2"/><path d="M5.8 16c.5-1.5 1.5-2.2 2.7-2.2s2.2.7 2.7 2.2M14.5 10h4M14.5 14h4"/>',
+    importers: '<path d="M12 3.5v11M7.5 10.5L12 15l4.5-4.5"/><path d="M4 17v2A1.5 1.5 0 0 0 5.5 20.5h13A1.5 1.5 0 0 0 20 19v-2"/>',
+    protocols: '<path d="M4 8h13M13.5 4.5L17 8l-3.5 3.5M20 16H7M10.5 12.5L7 16l3.5 3.5"/>',
+    messaging: '<rect x="3" y="5.5" width="18" height="13" rx="2"/><path d="M4 7l8 6 8-6"/>',
+    delegation: '<path d="M20.5 3.5L11 13M20.5 3.5L14 20.5l-3-7.5-7.5-3z"/>',
+    lab: '<path d="M10 3.5h4M10.5 3.5v5L5 18a2 2 0 0 0 1.8 3h10.4A2 2 0 0 0 19 18l-5.5-9.5v-5"/><path d="M7.5 14.5h9"/>',
+    workspace: '<path d="M3.5 7A1.5 1.5 0 0 1 5 5.5h4l2 2.5h8A1.5 1.5 0 0 1 20.5 9.5v8A1.5 1.5 0 0 1 19 19H5a1.5 1.5 0 0 1-1.5-1.5z"/>'
+  };
+  const icon = (id) => `<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">${ICONS[id] || ICONS.overview}</svg>`;
+
+  // Collapsed icon rail (desktop). On mobile the same button closes the drawer.
+  let collapsed = $state(typeof localStorage !== 'undefined' && localStorage.getItem('ulg-sidebar-collapsed') === '1');
+  function toggleSidebar() {
+    if (window.innerWidth <= 860) { navOpen = false; return; }
+    collapsed = !collapsed;
+    try { localStorage.setItem('ulg-sidebar-collapsed', collapsed ? '1' : '0'); } catch { /* noop */ }
+  }
+
+  // Recent chats: titles from the Chat page's localStorage history.
+  let recentChats = $state([]);
+  function loadRecentChats() {
+    try {
+      const raw = JSON.parse(localStorage.getItem('ulg-chat-conversations') || '[]');
+      recentChats = (Array.isArray(raw) ? raw : [])
+        .filter((c) => c && typeof c === 'object')
+        .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+        .slice(0, 5)
+        .map((c) => ({ id: c.id || '', title: (c.title || '').trim() || 'New chat' }));
+    } catch { recentChats = []; }
+  }
+  function openRecentChat(chat) {
+    if (chat.id) { try { localStorage.setItem('ulg-chat-active', chat.id); } catch { /* noop */ } }
+    go('playground');
+  }
+  $effect(() => { void page; loadRecentChats(); });
+  onMount(() => {
+    loadRecentChats();
+    const onStorage = (e) => { if (e.key === 'ulg-chat-conversations') loadRecentChats(); };
+    addEventListener('storage', onStorage);
+    addEventListener('focus', loadRecentChats);
+    return () => { removeEventListener('storage', onStorage); removeEventListener('focus', loadRecentChats); };
+  });
 </script>
 
 <a class="skip-link" href="#main">{$t('skip')}</a>
-<div class="shell">
+<div class="shell {collapsed ? 'collapsed' : ''}">
   {#if navOpen}
     <button class="scrim" aria-label={$t('close')} onclick={() => (navOpen = false)}></button>
   {/if}
   <aside class="side {navOpen ? 'open' : ''}" aria-label="Sidebar">
-    <div class="brand"><div class="logo" aria-hidden="true">U</div>
-      <div><b>Urmate</b><span>Local Gateway</span></div>
+    <div class="brand">
+      <img class="logo" src="./logo.png" alt="" aria-hidden="true"/>
+      <div class="brand-text"><span class="brand-name">Urmate</span>
+        <span class="brand-sub">Local Gateway</span></div>
       {#if data?.overview?.version}<span class="ver">v{data.overview.version}</span>{/if}
+      <button class="collapse-btn" onclick={toggleSidebar}
+        aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+        aria-expanded={!collapsed} title={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"
+          stroke-linecap="round" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><path d="M9.5 4.5v15"/></svg>
+      </button>
     </div>
-    <div class="workspace"><b>local-workspace</b><span>{origin.replace(/^https?:\/\//, '')}</span></div>
+    <button class="workspace" onclick={() => go('overview')} title="Local workspace — {origin}">
+      <span class="ws-thumb {data?.demo ? 'off' : ''}" aria-hidden="true">U</span>
+      <span class="ws-text"><b>Local workspace</b>
+        <span class="ws-sub">{origin.replace(/^https?:\/\//, '')}</span></span>
+    </button>
+    <section class="recent" aria-label="Recent chats">
+      <div class="recent-head">
+        <h2>Recent chats</h2>
+        {#if recentChats.length}<span class="recent-count">{recentChats.length}</span>{/if}
+        <button onclick={() => go('playground')} aria-label="Open chat" title="Open chat">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5l7 7-7 7"/></svg>
+        </button>
+      </div>
+      {#if recentChats.length}
+        <ul class="recent-list">
+          {#each recentChats as chat (chat.id || chat.title)}
+            <li><button onclick={() => openRecentChat(chat)} title={chat.title}>
+              <span class="ico" aria-hidden="true">{@html icon('playground')}</span>
+              <span class="recent-title">{chat.title}</span>
+            </button></li>
+          {/each}
+        </ul>
+      {:else}
+        <p class="recent-empty">No recent chats yet</p>
+      {/if}
+    </section>
     <!-- svelte-ignore a11y_no_noninteractive_element_interactions (arrow-key roving focus for nav buttons) -->
     <nav class="nav" aria-label="Primary" onkeydown={navKeys}>
       {#each SECTIONS as [section, items]}
         <div class="nav-sec" aria-hidden="true">{$t(section)}</div>
-        {#each items as [id, key, ico]}
-          <button data-nav class={page === id ? 'active' : ''} aria-current={page === id ? 'page' : undefined}
+        {#each items as [id, key]}
+          <button data-nav class={page === id ? 'active' : ''} title={$t(key)}
+            aria-current={page === id ? 'page' : undefined}
             onclick={() => go(id)}>
-            <span class="ico" aria-hidden="true">{ico}</span>{$t(key)}
-            {#if id === 'museai'}<span class="badge">NEW</span>{:else if badge(id) != null}<span class="badge">{badge(id)}</span>{/if}
+            <span class="ico" aria-hidden="true">{@html icon(id)}</span>
+            <span class="nav-label">{$t(key)}</span>
+            {#if id === 'museai'}<span class="badge new">NEW</span>{:else if badge(id) != null}<span class="badge">{badge(id)}</span>{/if}
           </button>
         {/each}
       {/each}
     </nav>
     <div class="side-foot">
-      <div class="status-card" role="status">
-        <span class="dot {data?.demo ? 'off' : ''}"></span>
-        <b>{!data ? $t('connecting') : data.demo ? $t('demoData') : $t('gatewayOnline')}</b>
-        <span>{origin}</span>
-        {#if data && !data.demo}<span>{data.providers.filter(p => p.enabled).length} providers · {data.models.filter(m => m.enabled !== false).length} models</span>{/if}
+      <div class="status-card" role="status"
+        title={!data ? $t('connecting') : data.demo ? $t('demoData') : $t('gatewayOnline')}>
+        <div class="status-line">
+          <span class="dot {data?.demo ? 'off' : ''}" aria-hidden="true"></span>
+          <b class="status-text">{!data ? $t('connecting') : data.demo ? $t('demoData') : $t('gatewayOnline')}</b>
+        </div>
+        <span class="status-sub status-text">{origin}</span>
+        {#if data && !data.demo}<span class="status-sub status-text">{data.providers.filter(p => p.enabled).length} providers · {data.models.filter(m => m.enabled !== false).length} models</span>{/if}
       </div>
-      <div class="owner"><div class="avatar" aria-hidden="true">G</div>
-        <div><b>Gaurav Kumar Yadav</b><span><a href="https://urmate.tech" target="_blank" rel="noreferrer">urmate.tech</a></span></div>
+      <div class="owner">
+        <div class="avatar" aria-hidden="true">G</div>
+        <div class="owner-text"><b>Gaurav Kumar Yadav</b>
+          <span class="owner-sub"><a href="https://urmate.tech" target="_blank" rel="noreferrer">urmate.tech</a></span></div>
+        <button class="owner-dots" onclick={() => go('settings')}
+          aria-label="Owner settings" title="Owner settings">⋮</button>
       </div>
     </div>
   </aside>
 
   <main class="main" id="main" tabindex="-1">
     <div class="topbar">
-      <button class="btn hamburger" aria-label={$t('menu')} aria-expanded={navOpen}
-        onclick={() => (navOpen = !navOpen)}>☰</button>
-      <div><h1>{$t(meta[1])}</h1><p>{meta[3]}</p></div>
+      <button class="btn icon hamburger" aria-label={$t('menu')} aria-expanded={navOpen}
+        onclick={() => (navOpen = !navOpen)}>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+      </button>
+      <div><h1>{$t(meta[1])}</h1><p>{meta[2]}</p></div>
       <div class="top-actions">
         <div class="search">
           <input id="global-search" placeholder="{$t('search')}  ⌘K" bind:value={search} onkeydown={doSearch}
@@ -195,12 +310,19 @@
         <select class="locale-select" bind:value={$locale} aria-label={$t('language')}>
           {#each LOCALES as [code, label]}<option value={code}>{label}</option>{/each}
         </select>
-        <button class="btn" aria-pressed={theme === 'classic'}
+        <button class="btn icon" aria-pressed={theme === 'classic'}
           title={theme === 'classic' ? $t('glass') : $t('classic')}
           onclick={() => (theme = theme === 'classic' ? 'glass' : 'classic')}>
-          {theme === 'classic' ? '✦' : '▤'}<span class="sr-only">{theme === 'classic' ? $t('glass') : $t('classic')}</span>
+          {#if theme === 'classic'}
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4l1.7 4.8L18.5 10l-4.8 1.7L12 16.5l-1.7-4.8L5.5 10l4.8-1.2z"/><path d="M18.5 15.5l.7 2 2 .7-2 .7-.7 2-.7-2-2-.7 2-.7z"/></svg>
+          {:else}
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M4 9.5h16M9.5 9.5V20"/></svg>
+          {/if}
+          <span class="sr-only">{theme === 'classic' ? $t('glass') : $t('classic')}</span>
         </button>
-        <button class="btn" onclick={refresh} title={$t('refresh')} aria-label={$t('refresh')}>↻</button>
+        <button class="btn icon" onclick={refresh} title={$t('refresh')} aria-label={$t('refresh')}>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.3-5.6M20 3.5V8h-4.5"/></svg>
+        </button>
         <button class="btn primary" onclick={() => go('playground')}>+ {$t('newRequest')}</button>
       </div>
     </div>
@@ -257,7 +379,7 @@
           </div>
         {/snippet}
       </svelte:boundary>{/key}
-      <p class="muted small" style="text-align:center;margin-top:36px">
+      <p class="muted small footer-note">
         Urmate Local Gateway · by Gaurav Kumar Yadav · <a href="https://urmate.tech" target="_blank" rel="noreferrer">urmate.tech</a> · {$t('runsLocally')}
       </p>
     {/if}

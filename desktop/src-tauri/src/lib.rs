@@ -10,6 +10,7 @@
 
 mod cli_install;
 mod commands;
+mod log;
 mod gateway;
 mod recovery;
 mod sidecar;
@@ -27,6 +28,9 @@ pub struct Inner {
     pub persisted: recovery::DesktopState,
     pub intentional_stop: bool,
     pub pending_update: Option<String>,
+    /// Last fatal-ish startup problem (sidecar spawn failure, latched
+    /// crash loop, …), shown on the splash instead of a blank window.
+    pub startup_error: Option<String>,
 }
 
 pub struct AppState {
@@ -37,6 +41,19 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// Lock `inner`, recovering from poisoning instead of panicking.
+    /// A panic while holding the lock must not brick every later
+    /// startup/tray/command path via `lock().unwrap()`.
+    pub fn lock_inner(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn lock_tray_items(
+        &self,
+    ) -> std::sync::MutexGuard<'_, Option<tray::TrayItems>> {
+        self.tray_items.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn new() -> Self {
         AppState {
             inner: Mutex::new(Inner {
@@ -46,6 +63,7 @@ impl AppState {
                 persisted: recovery::DesktopState::default(),
                 intentional_stop: false,
                 pending_update: None,
+                startup_error: None,
             }),
             tray_items: Mutex::new(None),
             bootstrapped: AtomicBool::new(false),
@@ -64,12 +82,25 @@ document.body.innerHTML = '<div style="text-align:center;max-width:520px;padding
 "#;
 
 fn splash(app: &tauri::AppHandle, message: &str) {
+    log::line(&format!("splash: {message}"));
     if let Some(w) = app.get_webview_window("main") {
-        let escaped = message.replace('\\', "\\\\").replace('\'', "\\'");
+        // The window must be visible with the loading page immediately;
+        // never leave the user staring at nothing while the gateway
+        // starts (or fails to).
+        let _ = w.show();
+        let _ = w.unminimize();
+        let escaped = message
+            .replace('\\', "\\\\")
+            .replace('\'', "\\'")
+            .replace('\n', " ");
         let js = format!(
             "{SPLASH_JS}\nvar el=document.getElementById('ulg-status'); if(el) el.textContent='{escaped}';"
         );
-        let _ = w.eval(&js);
+        if let Err(e) = w.eval(&js) {
+            log::line(&format!("splash eval failed (will retry): {e}"));
+        }
+    } else {
+        log::line("splash: main window not found yet");
     }
 }
 
@@ -77,7 +108,7 @@ fn splash(app: &tauri::AppHandle, message: &str) {
 /// point the main window at it. If a foreign process holds the port or
 /// the latch is open, show that on the splash instead of a browser error.
 pub async fn navigate_when_ready(app: &tauri::AppHandle) {
-    for _ in 0..60 {
+    for attempt in 0..60 {
         match gateway::probe().await {
             gateway::Probe::Ours(_) => {
                 if let Some(w) = app.get_webview_window("main") {
@@ -86,15 +117,21 @@ pub async fn navigate_when_ready(app: &tauri::AppHandle) {
                         .map(|u| u.as_str().starts_with(gateway::GATEWAY_URL))
                         .unwrap_or(false);
                     if !already {
-                        if let Ok(url) = gateway::GATEWAY_URL.parse::<tauri::Url>() {
-                            let _ = w.navigate(url);
+                        match gateway::GATEWAY_URL.parse::<tauri::Url>() {
+                            Ok(url) => {
+                                log::line(&format!("navigating main window to {url}"));
+                                if let Err(e) = w.navigate(url) {
+                                    log::line(&format!("window navigate failed: {e}"));
+                                }
+                            }
+                            Err(e) => log::line(&format!("bad gateway URL: {e}")),
                         }
                     }
+                    let _ = w.show();
+                    let _ = w.unminimize();
                     let zoom = app
                         .state::<AppState>()
-                        .inner
-                        .lock()
-                        .unwrap()
+                        .lock_inner()
                         .persisted
                         .zoom;
                     let _ = w.set_zoom(zoom);
@@ -114,7 +151,10 @@ pub async fn navigate_when_ready(app: &tauri::AppHandle) {
                 return;
             }
             gateway::Probe::Down => {
-                let mode = app.state::<AppState>().inner.lock().unwrap().mode;
+                let (mode, startup_error) = {
+                    let inner = app.state::<AppState>().lock_inner();
+                    (inner.mode, inner.startup_error.clone())
+                };
                 if mode == Mode::Latched {
                     splash(
                         app,
@@ -122,6 +162,26 @@ pub async fn navigate_when_ready(app: &tauri::AppHandle) {
                          Choose Start Gateway from the tray to try again.",
                     );
                     return;
+                }
+                // Surface a sidecar spawn failure immediately instead of
+                // leaving a blank/loading window for the full timeout.
+                if let Some(err) = startup_error {
+                    splash(
+                        app,
+                        &format!(
+                            "The gateway could not be started: {err}. \
+                             Choose Start Gateway from the tray to retry. \
+                             Details were written to the desktop log ({}).",
+                            log::path().display()
+                        ),
+                    );
+                    return;
+                }
+                // Re-apply the splash periodically: the first eval can
+                // race the about:blank page load and be lost, which
+                // would leave a blank white window.
+                if attempt % 10 == 9 {
+                    splash(app, "Starting the local gateway on 127.0.0.1:20200…");
                 }
             }
         }
@@ -133,8 +193,12 @@ pub async fn navigate_when_ready(app: &tauri::AppHandle) {
     }
     splash(
         app,
-        "The gateway did not come up on 127.0.0.1:20200. \
-         Try Start Gateway from the tray, or run `ulg start` in a terminal.",
+        &format!(
+            "The gateway did not come up on 127.0.0.1:20200. \
+             Try Start Gateway from the tray, or run `ulg start` in a terminal. \
+             Details were written to the desktop log ({}).",
+            log::path().display()
+        ),
     );
 }
 
@@ -144,7 +208,7 @@ pub fn set_zoom(app: &tauri::AppHandle, zoom: f64) {
         let _ = w.set_zoom(zoom);
     }
     let state = app.state::<AppState>();
-    let mut inner = state.inner.lock().unwrap();
+    let mut inner = state.lock_inner();
     inner.persisted.zoom = zoom;
     recovery::save(app, &inner.persisted);
 }
@@ -153,7 +217,7 @@ pub fn set_zoom(app: &tauri::AppHandle, zoom: f64) {
 /// on update-install restart, and on app exit.
 pub fn shutdown_cleanly(app: &tauri::AppHandle) {
     let state = app.state::<AppState>();
-    let mut inner = state.inner.lock().unwrap();
+    let mut inner = state.lock_inner();
     inner.intentional_stop = true;
     if let Some(mut child) = inner.sidecar.take() {
         child.kill();
@@ -164,15 +228,73 @@ pub fn shutdown_cleanly(app: &tauri::AppHandle) {
     recovery::save(app, &inner.persisted);
 }
 
+/// Guarantee a deserializable `plugins.updater` config before building.
+///
+/// ROOT CAUSE of the v0.3.0 "installed but does not launch" bug: the
+/// committed tauri.conf.json has `"plugins": {}` and the release workflow
+/// only injects `plugins.updater` for signed builds. But
+/// tauri-plugin-updater's `Config` deserializer *requires* `pubkey`
+/// (no serde default), and Tauri deserializes the plugin config during
+/// `Builder::build()` — so every unsigned build failed plugin
+/// initialization, hit `.expect(...)`, and aborted before any window
+/// existed, silently on Windows (GUI subsystem, panic = abort).
+///
+/// Fix: if the updater config is missing or has no usable pubkey,
+/// inject an empty-but-valid stub (`pubkey: ""`, no endpoints). The
+/// plugin then initializes, and `app.updater()` returns its
+/// `EmptyEndpoints` error, which the update commands already report as
+/// "updater not configured in this build". Signed builds keep their
+/// injected endpoint + pubkey untouched.
+fn ensure_updater_config(context: &mut tauri::Context<tauri::Wry>) {
+    let plugins = &mut context.config_mut().plugins.0;
+    let usable = plugins
+        .get("updater")
+        .and_then(|v| v.get("pubkey"))
+        .and_then(|v| v.as_str())
+        .map(|k| !k.trim().is_empty())
+        .unwrap_or(false);
+    if usable {
+        log::line("updater: signed config present (pubkey set)");
+    } else {
+        log::line(
+            "updater: no usable plugins.updater.pubkey in config; \
+             injecting empty stub so the app still launches \
+             (updates disabled in this build)",
+        );
+        plugins.insert(
+            "updater".to_string(),
+            serde_json::json!({ "pubkey": "", "endpoints": [] }),
+        );
+    }
+}
+
 pub fn run() {
-    let app = tauri::Builder::default()
+    // Log + panic hook first: if anything below fails, there is a file
+    // to diagnose from instead of a silent disappearance.
+    log::install_panic_hook();
+    log::line(&format!(
+        "starting Urmate Local Gateway desktop v{} pid={} os={} arch={} exe={:?} log={}",
+        env!("CARGO_PKG_VERSION"),
+        std::process::id(),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        std::env::current_exe().ok(),
+        log::path().display(),
+    ));
+
+    let mut context = tauri::generate_context!();
+    ensure_updater_config(&mut context);
+
+    let built = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+            log::line("second launch detected; showing existing main window");
             tray::show_main_window(app);
         }))
         .plugin(tauri_plugin_shell::init())
         // Updater config (endpoint + pubkey) is injected by the release
-        // workflow from CI secrets; unsigned dev builds simply have no
-        // updater config and check_for_updates reports that clearly.
+        // workflow from CI secrets; unsigned builds get the empty stub
+        // from ensure_updater_config above and check_for_updates reports
+        // "not configured" instead of the app failing to launch.
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
@@ -192,15 +314,39 @@ pub fn run() {
             commands::cli_uninstall,
             commands::open_dashboard,
             commands::check_for_updates,
-            commands::install_update
+            commands::install_update,
+            commands::tunl_status,
+            commands::tunl_toggle
         ])
         .setup(|app| {
+            log::line("setup: begin");
+            // Show the window FIRST, before tray/state/sidecar work, so
+            // the user always sees the app launch. Nothing in setup may
+            // be fatal: a tray or state failure must not take the
+            // window (and the whole app) down with it.
+            tray::show_main_window(app.handle());
+            splash(app.handle(), "Starting the local gateway on 127.0.0.1:20200…");
+            if let Ok(dir) = app.path().app_config_dir() {
+                log::line(&format!("setup: app_config_dir={}", dir.display()));
+                let _ = std::fs::create_dir_all(&dir);
+            }
+            if let Ok(dir) = app.path().resource_dir() {
+                log::line(&format!(
+                    "setup: resource_dir={} dashboard_dist={} museai={} tunl={}",
+                    dir.display(),
+                    dir.join("dashboard/dist/index.html").is_file()
+                        || dir.join("dashboard/index.html").is_file(),
+                    dir.join("museai/museai_api.py").is_file(),
+                    dir.join("services/tunl/tunl-sidecar.mjs").is_file()
+                        || dir.join("tunl/tunl-sidecar.mjs").is_file(),
+                ));
+            }
             // Restore persisted recovery state (crash history, zoom).
             {
                 let handle = app.handle().clone();
                 if let Some(previous) = recovery::load(&handle) {
                     let state = handle.state::<AppState>();
-                    let mut inner = state.inner.lock().unwrap();
+                    let mut inner = state.lock_inner();
                     inner.latch = sidecar::latch_from_history(previous.crash_history.clone());
                     inner.persisted = recovery::DesktopState {
                         crash_history: previous.crash_history,
@@ -210,7 +356,14 @@ pub fn run() {
                     recovery::save(&handle, &inner.persisted);
                 }
             }
-            tray::build(app.handle())?;
+            // Tray is optional: on Windows a tray-icon failure used to
+            // propagate out of setup and abort the whole launch.
+            match tray::build(app.handle()) {
+                Ok(()) => log::line("setup: tray built"),
+                Err(e) => log::line(&format!(
+                    "setup: tray build FAILED (continuing without tray): {e}"
+                )),
+            }
             splash(app.handle(), "Starting the local gateway on 127.0.0.1:20200…");
 
             let handle = app.handle().clone();
@@ -253,6 +406,7 @@ pub fn run() {
                     let _ = commands::check_for_updates_inner(&handle).await;
                 }
             });
+            log::line("setup: done, background tasks spawned");
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -262,11 +416,29 @@ pub fn run() {
                 let _ = window.hide();
             }
         })
-        .build(tauri::generate_context!())
-        .expect("error building Urmate Local Gateway desktop");
+        .build(context);
+
+    // Never panic on a build failure: record it in the log file (the
+    // only place a GUI-subsystem Windows user can be pointed to) and
+    // exit with a nonzero code.
+    let app = match built {
+        Ok(app) => {
+            log::line("tauri app built; entering event loop");
+            app
+        }
+        Err(e) => {
+            log::line(&format!(
+                "FATAL: error building Urmate Local Gateway desktop: {e}. \
+                 Log file: {}",
+                log::path().display()
+            ));
+            std::process::exit(1);
+        }
+    };
 
     app.run(|app_handle, event| {
         if let RunEvent::Exit = event {
+            log::line("exit event; shutting down cleanly");
             shutdown_cleanly(app_handle);
         }
     });

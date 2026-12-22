@@ -45,7 +45,7 @@ pub async fn gateway_status(
 ) -> Result<GatewayStatus, String> {
     let probe = gateway::probe().await;
     let (mode, sidecar_managed, pending_update) = {
-        let inner = state.inner.lock().unwrap();
+        let inner = state.lock_inner();
         (
             inner.mode,
             inner.sidecar.is_some(),
@@ -159,7 +159,7 @@ pub async fn check_for_updates_inner(app: &tauri::AppHandle) -> Result<Option<St
             let version = update.version.clone();
             {
                 let state = app.state::<AppState>();
-                state.inner.lock().unwrap().pending_update = Some(version.clone());
+                state.lock_inner().pending_update = Some(version.clone());
             }
             crate::tray::refresh(app).await;
             Ok(Some(version))
@@ -189,19 +189,177 @@ pub async fn install_update(app: tauri::AppHandle) -> Result<(), String> {
         .await
         .map_err(|e| format!("update check failed: {e}"))?
         .ok_or("no update available")?;
-    eprintln!(
-        "[ulg-desktop] installing update v{} (current v{})",
+    crate::log::line(&format!(
+        "installing update v{} (current v{})",
         update.version, update.current_version
-    );
+    ));
     update
         .download_and_install(
             |chunk, total| {
-                eprintln!("[ulg-desktop] update download: {chunk} bytes (total {total:?})");
+                crate::log::line(&format!("update download: {chunk} bytes (total {total:?})"));
             },
-            || eprintln!("[ulg-desktop] update download finished, installing"),
+            || crate::log::line("update download finished, installing"),
         )
         .await
         .map_err(|e| format!("update install failed: {e}"))?;
     crate::shutdown_cleanly(&app);
     app.restart();
+}
+
+// ---------------------------------------------------------- tunl tunnel
+//
+// Built-in tunl tunnel control: the tray and dashboard talk to the
+// gateway's /api/tunl/* management routes (see crates/gateway/src/tunl.rs
+// in the gateway). Raw HTTP/1.1 over loopback, like gateway.rs, so the
+// shell stays dependency-light. Note: if the user set an admin key, the
+// gateway will refuse these calls with 401 — the dashboard (which holds
+// the admin session) remains the place to start/stop then.
+
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::time::Duration;
+
+#[derive(Serialize, Clone, Default)]
+pub struct TunlStatus {
+    pub running: bool,
+    pub url: Option<String>,
+    pub subdomain: Option<String>,
+    pub state: String,
+    pub auto_start: bool,
+}
+
+fn tunl_http(method: &str, path: &str, timeout: Duration) -> Result<(u16, serde_json::Value), String> {
+    let addr = format!("{}:{}", gateway::GATEWAY_HOST, gateway::GATEWAY_PORT)
+        .parse()
+        .map_err(|e| format!("bad gateway address: {e}"))?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
+        .map_err(|_| "gateway is not running".to_string())?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let body = if method == "POST" { "{}" } else { "" };
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {}:{}\r\nConnection: close\r\n\
+         Accept: application/json\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\n\r\n{body}",
+        gateway::GATEWAY_HOST,
+        gateway::GATEWAY_PORT,
+        body.len()
+    );
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("tunl request failed: {e}"))?;
+    let mut raw = String::new();
+    stream
+        .read_to_string(&mut raw)
+        .map_err(|e| format!("tunl response failed: {e}"))?;
+    let (head, resp_body) = raw
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| "malformed gateway response".to_string())?;
+    let status: u16 = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| "malformed gateway response".to_string())?;
+    // The gateway sets Content-Length; chunked is handled defensively by
+    // trimming to the outermost JSON object when needed.
+    let json_text = match (resp_body.find('{'), resp_body.rfind('}')) {
+        (Some(start), Some(end)) if end > start => &resp_body[start..=end],
+        _ => resp_body,
+    };
+    let value: serde_json::Value = serde_json::from_str(json_text).unwrap_or_default();
+    Ok((status, value))
+}
+
+fn tunl_status_from(value: &serde_json::Value) -> TunlStatus {
+    TunlStatus {
+        running: value.get("running").and_then(|v| v.as_bool()).unwrap_or(false),
+        url: value.get("url").and_then(|v| v.as_str()).map(|s| s.to_string()),
+        subdomain: value
+            .get("subdomain")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string()),
+        state: value
+            .get("state")
+            .and_then(|v| v.as_str())
+            .unwrap_or("stopped")
+            .to_string(),
+        auto_start: value.get("autoStart").and_then(|v| v.as_bool()).unwrap_or(false),
+    }
+}
+
+fn tunl_error_message(status: u16, value: &serde_json::Value) -> String {
+    if status == 401 {
+        return "admin key required — start/stop the tunnel from the dashboard".to_string();
+    }
+    value
+        .get("error")
+        .and_then(|e| e.get("message"))
+        .and_then(|m| m.as_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("gateway returned HTTP {status}"))
+}
+
+/// Current tunnel status, or None when the gateway is unreachable.
+pub async fn tunl_status_inner() -> Option<TunlStatus> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let (status, value) = tunl_http("GET", "/api/tunl/status", Duration::from_secs(2)).ok()?;
+        if status != 200 {
+            return None;
+        }
+        Some(tunl_status_from(&value))
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Toggle the tunnel via the gateway API. Starting can take a while on
+/// first use (the gateway installs the tunl SDK), hence the long timeout.
+/// Returns a human-readable result line for logs/tooltip.
+pub async fn tunl_toggle_inner() -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let (status, value) = tunl_http("GET", "/api/tunl/status", Duration::from_secs(3))?;
+        if status != 200 {
+            return Err(tunl_error_message(status, &value));
+        }
+        let current = tunl_status_from(&value);
+        if current.running {
+            let (status, value) = tunl_http("POST", "/api/tunl/stop", Duration::from_secs(15))?;
+            if status != 200 {
+                return Err(tunl_error_message(status, &value));
+            }
+            Ok("tunl tunnel stopped".to_string())
+        } else {
+            // First start installs @urmatetech/tunl-sdk; allow for that.
+            let (status, value) =
+                tunl_http("POST", "/api/tunl/start", Duration::from_secs(300))?;
+            if status != 200 {
+                return Err(tunl_error_message(status, &value));
+            }
+            let started = tunl_status_from(&value);
+            Ok(match started.url {
+                Some(url) => format!("tunl tunnel live: {url}"),
+                None => "tunl tunnel started".to_string(),
+            })
+        }
+    })
+    .await
+    .map_err(|e| format!("tunl task failed: {e}"))?
+}
+
+// NOTE: register these two commands in lib.rs `generate_handler![...]`
+// (commands::tunl_status, commands::tunl_toggle) to expose them to the
+// dashboard; the tray uses the *_inner helpers directly.
+
+#[tauri::command]
+pub async fn tunl_status() -> Option<TunlStatus> {
+    tunl_status_inner().await
+}
+
+#[tauri::command]
+pub async fn tunl_toggle(app: tauri::AppHandle) -> Result<String, String> {
+    let result = tunl_toggle_inner().await;
+    crate::tray::refresh(&app).await;
+    result
 }

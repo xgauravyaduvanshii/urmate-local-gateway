@@ -260,7 +260,22 @@ export async function streamChat({ model, messages, temperature, topP, maxTokens
         const j = JSON.parse(payload);
         if (j.error?.message) throw new Error(j.error.message);
         const delta = j.choices?.[0]?.delta || {};
-        const text = delta.content || j.choices?.[0]?.text || '';
+        const rawContent = delta.content ?? j.choices?.[0]?.text ?? '';
+        // Content may be a plain string (usual) or OpenAI-style parts
+        // ([{type:'text',text},{type:'image_url',image_url:{url}}]) when a
+        // model returns media. Flatten parts to text + markdown images so
+        // existing onToken(string) callers keep working unchanged.
+        let text = '';
+        if (typeof rawContent === 'string') text = rawContent;
+        else if (Array.isArray(rawContent)) {
+          text = rawContent.map((p) => {
+            if (typeof p === 'string') return p;
+            if (p?.type === 'text') return p.text || '';
+            const url = p?.image_url?.url || (p?.type === 'image_url' ? p.url : '');
+            if (url) return `\n\n![generated image](${url})\n\n`;
+            return '';
+          }).join('');
+        }
         if (text) onToken?.(text);
         const reasoning = delta.reasoning_content || delta.reasoning || '';
         if (reasoning) onReasoning?.(reasoning);
@@ -274,4 +289,91 @@ export async function streamChat({ model, messages, temperature, topP, maxTokens
       } catch (e) { if (e instanceof SyntaxError) continue; throw e; }
     }
   }
+}
+
+// ---- MuseAI media (built-in sidecar) --------------------------------------
+// Payload/response shapes mirror dashboard/src/pages/MuseAI.svelte exactly:
+//   POST /api/museai/image  { prompt }            -> { data: [{ url | b64_json }] }
+//   POST /api/museai/video  { prompt }            -> { data: [...] } | { id }
+//   GET  /api/museai/video/:id                    -> { status, data: [{ url | b64_json }], error? }
+//   POST /api/museai/tts    { input, voice? }     -> audio bytes (blob)
+//   GET  /api/museai/status                       -> { running, cookieConfigured, voiceId, ... }
+// Chat attachments need no helper: streamChat passes `messages` through, so
+// OpenAI content parts work as-is, e.g.
+//   { role: 'user', content: [{ type: 'text', text },
+//                             { type: 'image_url', image_url: { url: 'data:image/png;base64,…' } }] }
+
+/** MuseAI sidecar status. Throws on HTTP/network error. */
+export async function museaiStatus() {
+  return get('/api/museai/status');
+}
+
+/** { url | b64_json } media item -> playable src (URL or data URI), else null. */
+export function museaiMediaSrc(item, kind) {
+  if (!item) return null;
+  if (item.url) return item.url;
+  if (item.b64_json) {
+    const mime = kind === 'video' ? 'video/mp4' : kind === 'audio' ? 'audio/mpeg' : 'image/png';
+    return `data:${mime};base64,${item.b64_json}`;
+  }
+  return null;
+}
+
+/** Generate an image. Resolves a playable src string. Throws on failure. */
+export async function museaiImage(prompt, { signal } = {}) {
+  const r = await req('/api/museai/image', { method: 'POST', signal, body: JSON.stringify({ prompt }) });
+  const src = museaiMediaSrc(r?.data?.[0], 'image');
+  if (!src) throw new Error('Image finished but no image data was returned');
+  return src;
+}
+
+/**
+ * Generate a video: submit, then poll every `pollMs` (default 4s, up to
+ * `maxPolls` = 90, same as MuseAI.svelte). onStatus(text) reports progress.
+ * Resolves a playable src string. Throws on failure/timeout/abort.
+ */
+export async function museaiVideo(prompt, { signal, onStatus, pollMs = 4000, maxPolls = 90 } = {}) {
+  const job = await req('/api/museai/video', { method: 'POST', signal, body: JSON.stringify({ prompt }) });
+  const immediate = museaiMediaSrc(job?.data?.[0], 'video');
+  if (immediate) return immediate;
+  const id = job?.id;
+  if (!id) throw new Error('Video job returned no id');
+  for (let i = 0; i < maxPolls; i++) {
+    onStatus?.(`Generating video… (${Math.round(((i + 1) * pollMs) / 1000)}s)`);
+    await new Promise((resolve, reject) => {
+      const t = setTimeout(resolve, pollMs);
+      signal?.addEventListener('abort', () => {
+        clearTimeout(t);
+        reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+      }, { once: true });
+    });
+    const poll = await req(`/api/museai/video/${encodeURIComponent(id)}`, { signal });
+    const src = museaiMediaSrc(poll?.data?.[0], 'video');
+    if (poll?.status === 'completed' || src) {
+      if (!src) throw new Error('Video finished but no video data was returned');
+      return src;
+    }
+    if (poll?.status === 'failed') throw new Error(poll.error?.message || 'Video generation failed');
+  }
+  throw new Error('Video is still generating — try again in a minute');
+}
+
+/**
+ * Text-to-speech. `voice` is a MuseAI voiceId (optional; the sidecar default
+ * is used when omitted). Resolves an audio Blob. Throws on failure.
+ */
+export async function museaiTts(text, { voice, signal } = {}) {
+  const res = await fetch('/api/museai/tts', {
+    method: 'POST', signal,
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ input: text, ...(voice ? { voice } : {}) })
+  });
+  if (!res.ok) {
+    let msg = `TTS failed (HTTP ${res.status})`;
+    try { const b = await res.json(); msg = b?.error?.message || b?.error || msg; } catch { /* non-JSON */ }
+    const e = new Error(msg); e.status = res.status; throw e;
+  }
+  const blob = await res.blob();
+  if (!blob.size) throw new Error('TTS finished but no audio data was returned');
+  return blob;
 }

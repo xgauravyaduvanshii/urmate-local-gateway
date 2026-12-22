@@ -2,6 +2,11 @@
 # Urmate Local Gateway — tunl tunnel with atomic restart (same subdomain/URL).
 # MIT (c) Gaurav Kumar Yadav, urmate.tech
 #
+# NOTE: the gateway now has a BUILT-IN tunl tunnel (dashboard Remote Link
+# page, or POST /api/tunl/start) that installs @urmatetech/tunl-sdk and
+# supervises it for you — prefer that. This script remains for running
+# the standalone tunl CLI by hand.
+#
 # Usage:
 #   TUNL_SUBDOMAIN=my-gateway ./scripts/tunl-atomic-restart.sh [port]
 #   ./scripts/tunl-atomic-restart.sh restart   # atomically restart, same URL
@@ -25,7 +30,7 @@ tunl_cmd() {
   if command -v tunl >/dev/null 2>&1; then
     echo "tunl http --port $PORT --subdomain $SUBDOMAIN"
   elif [ -n "${TUNNEL_TOKEN:-}" ]; then
-    echo "npx -y @urmatetech/tunl-sdk http --port $PORT --subdomain $SUBDOMAIN"
+    echo "npx -y @urmatetech/tunl-cli http --port $PORT --subdomain $SUBDOMAIN"
   else
     echo "tunl http --port $PORT --subdomain $SUBDOMAIN"
   fi

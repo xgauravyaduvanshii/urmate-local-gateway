@@ -31,7 +31,7 @@
   <svg viewBox="0 0 {W} {H}" style="width:100%;height:auto;display:block" role="img" aria-label={summary}>
     <defs>
       <linearGradient id="chg-line" x1="0" y1="0" x2="1" y2="0">
-        <stop offset="0" stop-color="#ff2e63"/><stop offset=".55" stop-color="#ff3b30"/><stop offset="1" stop-color="#ff6a3d"/>
+        <stop offset="0" stop-color="#e50914"/><stop offset=".55" stop-color="#b00610"/><stop offset="1" stop-color="#7a040c"/>
       </linearGradient>
       <linearGradient id="chg-area" x1="0" y1="0" x2="0" y2="1">
         <stop offset="0" stop-color="rgba(255,46,99,.45)"/><stop offset="1" stop-color="rgba(255,46,99,0)"/>
@@ -46,7 +46,7 @@
       {#each pts as p, i}
         <!-- svelte-ignore a11y_no_noninteractive_tabindex (chart points are keyboard-focusable by design) -->
         <rect x={p.x - bw / 2} y={p.y} width={bw} height={H - 30 - p.y} rx="5"
-          fill={hover === i ? '#ff4d8d' : 'url(#chg-line)'} opacity={hover === -1 || hover === i ? 1 : 0.45}
+          fill={hover === i ? '#e50914' : 'url(#chg-line)'} opacity={hover === -1 || hover === i ? 1 : 0.45}
           tabindex="0" role="img" aria-label="{p.label}: {fmtCompact(p.v)}"
           onmouseenter={() => (hover = i)} onmouseleave={() => (hover = -1)}
           onfocus={() => (hover = i)} onblur={() => (hover = -1)} style="cursor:pointer;outline:none">
@@ -58,7 +58,7 @@
       <path d={line} fill="none" stroke="url(#chg-line)" stroke-width="3" stroke-linecap="round"/>
       {#each pts as p, i}
         <!-- svelte-ignore a11y_no_noninteractive_tabindex (chart points are keyboard-focusable by design) -->
-        <circle cx={p.x} cy={p.y} r={hover === i ? 6 : 3.5} fill="#ff4d8d" stroke="#0a0508" stroke-width="2"
+        <circle cx={p.x} cy={p.y} r={hover === i ? 6 : 3.5} fill="#e50914" stroke="#0a0508" stroke-width="2"
           tabindex="0" role="img" aria-label="{p.label}: {fmtCompact(p.v)}"
           onmouseenter={() => (hover = i)} onmouseleave={() => (hover = -1)}
           onfocus={() => (hover = i)} onblur={() => (hover = -1)} style="cursor:pointer;outline:none">

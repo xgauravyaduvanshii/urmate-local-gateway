@@ -53,32 +53,86 @@ pub enum Mode {
 }
 
 /// Spawn the bundled sidecar and wire its exit into the supervision latch.
+///
+/// A spawn failure is non-fatal by design: the caller records it in
+/// `startup_error`, the splash shows it, and the window/tray stay alive
+/// so the user can retry. Everything is logged to the desktop log file
+/// (stderr is invisible in GUI-subsystem Windows builds).
 pub fn start(app: &tauri::AppHandle) -> Result<SidecarHandle, String> {
-    let (mut rx, child) = app
+    // externalBin sidecars land next to the app executable with the
+    // target triple stripped (`ulg.exe` on Windows). Log what is
+    // actually there so a missing/corrupt sidecar is obvious in the log.
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let ulg = dir.join(if cfg!(windows) { "ulg.exe" } else { "ulg" });
+            let helper = dir.join(if cfg!(windows) {
+                "ulg-helper.exe"
+            } else {
+                "ulg-helper"
+            });
+            crate::log::line(&format!(
+                "sidecar check: {} exists={} ; {} exists={}",
+                ulg.display(),
+                ulg.is_file(),
+                helper.display(),
+                helper.is_file()
+            ));
+        }
+    }
+    let mut command = app
         .shell()
         .sidecar("ulg")
         .map_err(|e| format!("sidecar lookup failed: {e}"))?
         .args(["start", "--port", "20200"])
-        .env("ULG_DESKTOP_SHELL", "1")
+        .env("ULG_DESKTOP_SHELL", "1");
+    // Point the gateway at bundled resources when they are shipped
+    // (bundle.resources). Without these the installed gateway cannot
+    // find dashboard/dist, museai/ or services/tunl next to itself and
+    // serves its placeholder page instead of the dashboard.
+    if let Ok(res) = app.path().resource_dir() {
+        for (env, candidates) in [
+            (
+                "ULG_DASHBOARD_DIR",
+                vec![res.join("dashboard/dist"), res.join("dashboard")],
+            ),
+            ("ULG_MUSEAI_DIR", vec![res.join("museai")]),
+            (
+                "ULG_TUNL_DIR",
+                vec![res.join("services/tunl"), res.join("tunl")],
+            ),
+        ] {
+            if let Some(dir) = candidates.into_iter().find(|d| d.is_dir()) {
+                crate::log::line(&format!("sidecar env {env}={}", dir.display()));
+                command = command.env(env, dir.to_string_lossy().into_owned());
+            } else {
+                crate::log::line(&format!(
+                    "sidecar env {env}: no bundled resource dir found under {}",
+                    res.display()
+                ));
+            }
+        }
+    }
+    let (mut rx, child) = command
         .spawn()
         .map_err(|e| format!("sidecar spawn failed: {e}"))?;
     let pid = child.pid();
+    crate::log::line(&format!("sidecar spawned pid={pid}"));
 
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
         while let Some(event) = rx.recv().await {
             match event {
                 CommandEvent::Stdout(line) | CommandEvent::Stderr(line) => {
-                    eprintln!("[ulg sidecar] {}", String::from_utf8_lossy(&line).trim_end());
+                    crate::log::line(&format!("[ulg sidecar] {}", String::from_utf8_lossy(&line).trim_end()));
                 }
                 CommandEvent::Error(err) => {
-                    eprintln!("[ulg sidecar] error: {err}");
+                    crate::log::line(&format!("[ulg sidecar] error: {err}"));
                 }
                 CommandEvent::Terminated(payload) => {
-                    eprintln!(
+                    crate::log::line(&format!(
                         "[ulg sidecar] exited pid={pid} code={:?} signal={:?}",
                         payload.code, payload.signal
-                    );
+                    ));
                     on_sidecar_exit(&handle).await;
                     break;
                 }
@@ -92,7 +146,7 @@ pub fn start(app: &tauri::AppHandle) -> Result<SidecarHandle, String> {
 async fn on_sidecar_exit(app: &tauri::AppHandle) {
     let state = app.state::<AppState>();
     {
-        let mut inner = state.inner.lock().unwrap();
+        let mut inner = state.lock_inner();
         inner.sidecar = None;
         inner.persisted.sidecar_pid = None;
         if inner.intentional_stop {
@@ -104,7 +158,7 @@ async fn on_sidecar_exit(app: &tauri::AppHandle) {
     }
     // Unexpected exit: latch decides whether we may restart.
     let backoff = {
-        let mut inner = state.inner.lock().unwrap();
+        let mut inner = state.lock_inner();
         let result = inner.latch.record_crash(recovery::now_unix());
         inner.persisted.crash_history = inner.latch.history.clone();
         if result.is_none() {
@@ -115,7 +169,7 @@ async fn on_sidecar_exit(app: &tauri::AppHandle) {
     };
     match backoff {
         Some(secs) => {
-            eprintln!("[ulg-desktop] sidecar crashed; restarting in {secs}s");
+            crate::log::line(&format!("sidecar crashed; restarting in {secs}s"));
             crate::tray::refresh(app).await;
             tokio_sleep(secs).await;
             // Someone may have attached/started in the meantime.
@@ -125,20 +179,21 @@ async fn on_sidecar_exit(app: &tauri::AppHandle) {
             }
             match start(app) {
                 Ok(child) => {
-                    let mut inner = state.inner.lock().unwrap();
+                    let mut inner = state.lock_inner();
                     inner.persisted.sidecar_pid = child.pid();
                     inner.sidecar = Some(child);
                     inner.mode = Mode::Managed;
                     recovery::save(app, &inner.persisted);
                 }
                 Err(e) => {
-                    eprintln!("[ulg-desktop] sidecar restart failed: {e}");
+                    crate::log::line(&format!("sidecar restart failed: {e}"));
+                    state.lock_inner().startup_error = Some(e);
                     set_mode(app, Mode::Down);
                 }
             }
         }
         None => {
-            eprintln!("[ulg-desktop] supervision latch open; not restarting sidecar");
+            crate::log::line("supervision latch open; not restarting sidecar");
         }
     }
     crate::tray::refresh(app).await;
@@ -155,7 +210,7 @@ async fn tokio_sleep(secs: u64) {
 
 pub fn set_mode(app: &tauri::AppHandle, mode: Mode) {
     let state = app.state::<AppState>();
-    state.inner.lock().unwrap().mode = mode;
+    state.lock_inner().mode = mode;
 }
 
 /// Cold-start bootstrap: probe, decide, act. Called once from setup and
@@ -165,32 +220,40 @@ pub async fn bootstrap(app: &tauri::AppHandle) {
     let probe = gateway::probe().await;
     let previous = recovery::load(app);
     let decision = decide(&probe, previous.as_ref());
-    eprintln!("[ulg-desktop] cold start: probe={probe:?} decision={decision:?}");
+    crate::log::line(&format!("cold start: probe={probe:?} decision={decision:?}"));
     match decision {
-        ColdStart::AttachExisting => set_mode(app, Mode::Attached),
+        ColdStart::AttachExisting => {
+            state.lock_inner().startup_error = None;
+            set_mode(app, Mode::Attached);
+        }
         ColdStart::ForeignProcess => set_mode(app, Mode::Foreign),
         ColdStart::StartSidecar | ColdStart::RecoverAfterCrash => {
             if decision == ColdStart::RecoverAfterCrash {
-                eprintln!("[ulg-desktop] previous shell run did not shut down cleanly; recovering");
+                crate::log::line("previous shell run did not shut down cleanly; recovering");
             }
             // A latched crash history from a previous run stays latched.
             let latched = {
-                let inner = state.inner.lock().unwrap();
+                let inner = state.lock_inner();
                 inner.latch.is_open(recovery::now_unix())
             };
             if latched {
+                state.lock_inner().startup_error = Some(
+                    "the gateway crashed repeatedly and automatic restart is paused".to_string(),
+                );
                 set_mode(app, Mode::Latched);
             } else {
                 match start(app) {
                     Ok(child) => {
-                        let mut inner = state.inner.lock().unwrap();
+                        let mut inner = state.lock_inner();
                         inner.persisted.sidecar_pid = child.pid();
                         inner.sidecar = Some(child);
                         inner.mode = Mode::Managed;
+                        inner.startup_error = None;
                         recovery::save(app, &inner.persisted);
                     }
                     Err(e) => {
-                        eprintln!("[ulg-desktop] sidecar start failed: {e}");
+                        crate::log::line(&format!("sidecar start failed: {e}"));
+                        state.lock_inner().startup_error = Some(e);
                         set_mode(app, Mode::Down);
                     }
                 }
@@ -209,10 +272,11 @@ fn decide(probe: &Probe, previous: Option<&recovery::DesktopState>) -> ColdStart
 pub async fn manual_start(app: &tauri::AppHandle) {
     {
         let state = app.state::<AppState>();
-        let mut inner = state.inner.lock().unwrap();
+        let mut inner = state.lock_inner();
         inner.latch.reset();
         inner.persisted.crash_history.clear();
         inner.intentional_stop = false;
+        inner.startup_error = None;
         recovery::save(app, &inner.persisted);
     }
     if gateway::is_healthy().await {
@@ -226,7 +290,7 @@ pub async fn manual_start(app: &tauri::AppHandle) {
 /// Manual stop: only ever stops a sidecar this shell started.
 pub fn manual_stop(app: &tauri::AppHandle) {
     let state = app.state::<AppState>();
-    let mut inner = state.inner.lock().unwrap();
+    let mut inner = state.lock_inner();
     inner.intentional_stop = true;
     if let Some(mut child) = inner.sidecar.take() {
         child.kill();
