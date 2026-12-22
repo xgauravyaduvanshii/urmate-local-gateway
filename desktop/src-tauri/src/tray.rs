@@ -257,7 +257,8 @@ pub async fn refresh(app: &AppHandle) {
     }
     let items = {
         let state = app.state::<AppState>();
-        state.tray_items.lock().unwrap().clone()
+        let items = state.tray_items.lock().unwrap().clone();
+        items
     };
     if let Some(items) = items {
         let _ = items.status.set_text(&status_text);
