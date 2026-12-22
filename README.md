@@ -43,6 +43,22 @@ page, sync your cookie, press **Start MuseAI**. Full guide:
 - **Skills**: agent skill pack (`skills/`)
 - Config `~/.urmate-gateway/config.json`, keys masked, usage/logs, gateway API-key auth
 
+
+## Download
+
+[![Download Chrome Extension](https://img.shields.io/badge/Download-Chrome%20Extension-ff2e88?style=for-the-badge&logo=googlechrome&logoColor=white)](https://github.com/xgauravyaduvanshii/urmate-local-gateway/releases/download/v0.3.0/urmate-museai-cookie-sync-v3.0.0.zip)
+[![Download Desktop App](https://img.shields.io/badge/Download-Desktop%20App%20%28Windows%20%2F%20macOS%20%2F%20Linux%29-ff1e1e?style=for-the-badge)](https://github.com/xgauravyaduvanshii/urmate-local-gateway/releases/tag/v0.3.0)
+[![GitHub Release](https://img.shields.io/github/v/release/xgauravyaduvanshii/urmate-local-gateway?style=for-the-badge&color=ff2e88)](https://github.com/xgauravyaduvanshii/urmate-local-gateway/releases)
+
+### Install the Chrome extension (MuseAI cookie sync)
+1. Download `urmate-museai-cookie-sync-v3.0.0.zip` from the release above and unzip it.
+2. Open `chrome://extensions` in Chrome.
+3. Turn on **Developer mode** (top right).
+4. Click **Load unpacked** and select the unzipped folder.
+5. Open the extension, set your gateway URL (`http://127.0.0.1:20200`) and the same sync password you set in the dashboard MuseAI page, then enable auto-sync.
+
+Desktop installers (unsigned) for Windows (.msi/.exe), macOS (.dmg + menu-bar companion) and Linux (.AppImage/.deb/.rpm) are on the [releases page](https://github.com/xgauravyaduvanshii/urmate-local-gateway/releases/tag/v0.3.0).
+
 ## Quick start
 ```bash
 ./scripts/install.sh   # builds Rust gateway, installs ulg
