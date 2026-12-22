@@ -515,7 +515,18 @@ async fn run(cli: &Cli) -> Result<(), String> {
             let open = matches!(cli.command, Some(Command::Start { open: true, .. }));
             let force = matches!(cli.command, Some(Command::Start { force: true, .. }));
             let (host, port, url) = listen_addr(cli);
-            if !force {
+            // Self-update restart: the old process spawned us and is about
+            // to exit; wait for it to release the port before binding.
+            let restart_wait = std::env::var("ULG_RESTART_WAIT")
+                .map(|v| v == "1").unwrap_or(false);
+            if restart_wait {
+                for _ in 0..75 {
+                    if http_get_json(&format!("http://127.0.0.1:{port}/healthz"))
+                        .await.is_none() { break; }
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+            }
+            if !force && !restart_wait {
                 if let Some((_, data)) = http_get_json(&format!("http://127.0.0.1:{port}/healthz")).await {
                     if data.get("name").and_then(|v| v.as_str()) == Some("Urmate Local Gateway") {
                         return Err(format!(

@@ -61,6 +61,11 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with: { path: artifacts, merge-multiple: true }
+      # Combined manifest the dashboard self-updater verifies against
+      # (per-asset .sha256 files are attached too).
+      - name: SHA256SUMS manifest
+        shell: bash
+        run: cd artifacts && sha256sum *.tar.gz > SHA256SUMS && cat SHA256SUMS
       - uses: softprops/action-gh-release@v2
         with:
           files: artifacts/*

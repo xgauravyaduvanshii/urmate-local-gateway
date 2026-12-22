@@ -423,12 +423,52 @@ pub struct Config {
     pub memory: BTreeMap<String, Value>,
 }
 
+/// User home from the environment. Windows GUI processes normally have
+/// no `HOME` (that is a Unix/Git-Bash variable); the native variable is
+/// `USERPROFILE`. Consulting only `HOME` made the desktop build fall
+/// back to a *relative* `./.urmate-gateway` under whatever directory the
+/// app happened to be launched from — config landed in the install
+/// folder and child processes spawned with a different working
+/// directory (the tunl sidecar) resolved the same relative path
+/// somewhere else entirely and died with ENOENT (exit code 1).
+fn user_home_from_env(home: Option<String>, userprofile: Option<String>, windows: bool) -> Option<PathBuf> {
+    let pick = |v: Option<String>| v.filter(|s| !s.trim().is_empty()).map(PathBuf::from);
+    if windows {
+        pick(userprofile).or_else(|| pick(home))
+    } else {
+        pick(home).or_else(|| pick(userprofile))
+    }
+}
+
+/// Make a path absolute (joining the current directory when needed) and
+/// drop `.` components, so paths handed to child processes mean the
+/// same thing regardless of the child's working directory.
+pub fn absolutize(path: PathBuf) -> PathBuf {
+    let joined = if path.is_absolute() {
+        path
+    } else {
+        std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")).join(path)
+    };
+    let mut out = PathBuf::new();
+    for component in joined.components() {
+        if component != std::path::Component::CurDir {
+            out.push(component.as_os_str());
+        }
+    }
+    out
+}
+
 pub fn gateway_home() -> PathBuf {
     match std::env::var("ULG_CONFIG").map(|v| std::path::PathBuf::from(v.clone()).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or(v)).or_else(|_| std::env::var("URMATE_GATEWAY_HOME")) {
-        Ok(v) if !v.trim().is_empty() => PathBuf::from(v.clone()),
+        Ok(v) if !v.trim().is_empty() => absolutize(PathBuf::from(v)),
         _ => {
-            let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-            PathBuf::from(home).join(".urmate-gateway")
+            let home = user_home_from_env(
+                std::env::var("HOME").ok(),
+                std::env::var("USERPROFILE").ok(),
+                cfg!(windows),
+            )
+            .unwrap_or_else(|| PathBuf::from("."));
+            absolutize(home.join(".urmate-gateway"))
         }
     }
 }
@@ -769,5 +809,31 @@ mod tests {
         assert_eq!(again.default_model, "openai/gpt-4o");
         assert_eq!(again.api_keys, vec!["ulg-test"]);
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn windows_home_uses_userprofile_and_paths_are_absolute() {
+        // Windows GUI: HOME unset, USERPROFILE set (the desktop bug).
+        assert_eq!(
+            user_home_from_env(None, Some(r"C:\Users\gaurav".into()), true),
+            Some(PathBuf::from(r"C:\Users\gaurav"))
+        );
+        // A Git-Bash HOME must not shadow the native profile on Windows.
+        assert_eq!(
+            user_home_from_env(
+                Some("/c/Users/gaurav".into()),
+                Some(r"C:\Users\gaurav".into()),
+                true
+            ),
+            Some(PathBuf::from(r"C:\Users\gaurav"))
+        );
+        assert_eq!(
+            user_home_from_env(Some("/home/gaurav".into()), None, false),
+            Some(PathBuf::from("/home/gaurav"))
+        );
+        assert_eq!(user_home_from_env(Some("  ".into()), None, false), None);
+        let abs = absolutize(PathBuf::from("./.urmate-gateway/tunl"));
+        assert!(abs.is_absolute(), "relative home must absolutize: {abs:?}");
+        assert!(!abs.to_string_lossy().contains("/./"));
     }
 }

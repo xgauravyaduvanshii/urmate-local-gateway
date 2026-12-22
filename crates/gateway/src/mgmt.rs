@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::bridges::{bridges, BridgeContext};
-use crate::config::{expand_env_refs, Combo, Price, Profile};
+use crate::config::{expand_env_refs, Combo, OAuthProvider, Price, Profile};
 use crate::features::{
     compatibility_matrix, list_plugins, pkce_challenge, quota_snapshot, validate_base_url,
 };
@@ -892,18 +892,11 @@ fn load_oauth_tokens(state: &AppState) -> serde_json::Map<String, Value> {
         .and_then(|v| v.as_object().cloned())
         .unwrap_or_default()
 }
-fn save_oauth_token(state: &AppState, provider_id: &str, token: &Value) -> Result<(), String> {
+fn write_oauth_tokens(
+    state: &AppState,
+    all: serde_json::Map<String, Value>,
+) -> Result<(), String> {
     let path = oauth_token_path(state);
-    let mut all: serde_json::Map<String, Value> = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default();
-    let mut stored = token.clone();
-    stored["storedAt"] = json!(now_iso());
-    stored["ownerProvider"] = json!(provider_id);
-    let slot = state.with_inner(|inner| oauth_token_slot(&inner.cfg, provider_id));
-    all.insert(slot, stored);
     let tmp = state.home.join(format!("oauth_tokens.json.tmp-{}", std::process::id()));
     std::fs::write(&tmp, serde_json::to_string_pretty(&Value::Object(all)).unwrap_or_default())
         .map_err(|e| e.to_string())?;
@@ -915,30 +908,312 @@ fn save_oauth_token(state: &AppState, provider_id: &str, token: &Value) -> Resul
     std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
 }
 
+fn save_oauth_token(state: &AppState, provider_id: &str, token: &Value) -> Result<(), String> {
+    let mut all = load_oauth_tokens(state);
+    let mut stored = token.clone();
+    stored["storedAt"] = json!(now_iso());
+    stored["ownerProvider"] = json!(provider_id);
+    let slot = state.with_inner(|inner| oauth_token_slot(&inner.cfg, provider_id));
+    all.insert(slot, stored);
+    write_oauth_tokens(state, all)
+}
+
+/// Remove one stored token slot. Returns whether a token was present.
+fn remove_oauth_token(state: &AppState, slot: &str) -> Result<bool, String> {
+    let mut all = load_oauth_tokens(state);
+    if all.remove(slot).is_none() {
+        return Ok(false);
+    }
+    write_oauth_tokens(state, all)?;
+    Ok(true)
+}
+
+/// Public view of one configured OAuth provider. Never includes a secret
+/// value — only the env-var *name* the secret is read from, and whether
+/// that variable is currently set.
+fn oauth_provider_view(p: &OAuthProvider, connected: &[String]) -> Value {
+    json!({
+        "id": p.id, "name": p.name, "authUrl": p.auth_url,
+        "tokenUrl": p.token_url, "deviceUrl": p.device_url,
+        "clientId": p.client_id, "scopes": p.scopes,
+        "clientSecretEnv": p.client_secret_env,
+        "hasClientSecretEnv": !p.client_secret_env.is_empty()
+            && std::env::var(&p.client_secret_env).map(|v| !v.is_empty()).unwrap_or(false),
+        "connected": connected.contains(&p.id)
+            || (p.shared_login && !p.sibling_group.is_empty()
+                && connected.contains(&format!("group:{}", p.sibling_group))),
+        "siblingGroup": p.sibling_group, "sharedLogin": p.shared_login,
+        "refreshOwner": p.refresh_owner,
+        "tokenSlot": if p.shared_login && !p.sibling_group.is_empty() {
+            format!("group:{}", p.sibling_group) } else { p.id.clone() },
+    })
+}
+
 pub async fn oauth_list(State(state): State<Arc<AppState>>) -> Response {
     let connected = oauth_connected(&state);
     state.with_inner(|inner| {
         json_response(
             200,
             json!({
-                "providers": inner.cfg.oauth_providers.iter().map(|p| json!({
-                    "id": p.id, "name": p.name, "authUrl": p.auth_url,
-                    "tokenUrl": p.token_url, "deviceUrl": p.device_url,
-                    "clientId": p.client_id, "scopes": p.scopes,
-                    "hasClientSecretEnv": !p.client_secret_env.is_empty()
-                        && std::env::var(&p.client_secret_env).map(|v| !v.is_empty()).unwrap_or(false),
-                    "connected": connected.contains(&p.id)
-                        || (p.shared_login && !p.sibling_group.is_empty()
-                            && connected.contains(&format!("group:{}", p.sibling_group))),
-                    "siblingGroup": p.sibling_group, "sharedLogin": p.shared_login,
-                    "refreshOwner": p.refresh_owner,
-                    "tokenSlot": if p.shared_login && !p.sibling_group.is_empty() {
-                        format!("group:{}", p.sibling_group) } else { p.id.clone() },
-                })).collect::<Vec<_>>(),
-                "note": "Configure oauthProviders in config.json. Client secrets are read from the named env var, never stored inline.",
+                "providers": inner.cfg.oauth_providers.iter()
+                    .map(|p| oauth_provider_view(p, &connected)).collect::<Vec<_>>(),
+                "note": "Configure oauthProviders in config.json or POST /api/oauth/providers. Client secrets are read from the named env var, never stored inline.",
             }),
         )
     })
+}
+
+/// OAuth endpoint URLs must be https (plain http only for loopback dev
+/// servers), carry no embedded credentials or fragment, and pass the
+/// shared SSRF/metadata-host guard.
+fn validate_oauth_url(field: &str, url: &str, required: bool) -> Result<String, String> {
+    let url = url.trim();
+    if url.is_empty() {
+        return if required {
+            Err(format!("{field} is required"))
+        } else {
+            Ok(String::new())
+        };
+    }
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) || url.contains('#') {
+        return Err(format!("{field} must be a single URL without spaces or a fragment"));
+    }
+    validate_base_url(url, false).map_err(|e| format!("{field}: {e}"))?;
+    let (scheme, rest) = url
+        .split_once("://")
+        .ok_or_else(|| format!("{field} must start with https://"))?;
+    let authority = rest.split(['/', '?']).next().unwrap_or("");
+    if authority.contains('@') {
+        return Err(format!("{field} must not embed credentials"));
+    }
+    let host = if let Some(v6) = authority.strip_prefix('[') {
+        v6.split(']').next().unwrap_or("").to_ascii_lowercase()
+    } else {
+        authority.split(':').next().unwrap_or("").to_ascii_lowercase()
+    };
+    if host.is_empty() {
+        return Err(format!("{field} has no host"));
+    }
+    let loopback = matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1");
+    if scheme != "https" && !(scheme == "http" && loopback) {
+        return Err(format!(
+            "{field} must use https:// (http:// is allowed only for localhost)"
+        ));
+    }
+    Ok(url.to_string())
+}
+
+fn oauth_provider_from_body(
+    body: &Value,
+    existing: Option<&OAuthProvider>,
+) -> Result<OAuthProvider, String> {
+    // A secret value must never be accepted or persisted — only the name
+    // of the environment variable that holds it.
+    for key in ["clientSecret", "client_secret"] {
+        if body.get(key).and_then(|v| v.as_str()).is_some_and(|v| !v.trim().is_empty()) {
+            return Err(
+                "clientSecret is not accepted: set the secret in an environment variable \
+                 and pass only its name as clientSecretEnv"
+                    .into(),
+            );
+        }
+    }
+    let text = |key: &str| body.get(key).and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let name = text("name");
+    if name.is_empty() || name.chars().count() > 120 {
+        return Err("name is required (max 120 characters)".into());
+    }
+    let id = match existing {
+        Some(p) => p.id.clone(),
+        None => {
+            let raw = text("id");
+            if raw.is_empty() { slugify(&name) } else { raw }
+        }
+    };
+    let id_ok = !id.is_empty()
+        && id.len() <= 64
+        && id.chars().next().is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_');
+    if !id_ok {
+        return Err("id must be 1-64 chars of a-z, 0-9, '-' or '_' and start with a letter or digit".into());
+    }
+    let client_id = text("clientId");
+    if client_id.is_empty() || client_id.len() > 512 || client_id.chars().any(|c| c.is_whitespace()) {
+        return Err("clientId is required and must not contain spaces".into());
+    }
+    let client_secret_env = text("clientSecretEnv");
+    let env_ok = client_secret_env.is_empty()
+        || (client_secret_env.len() <= 128
+            && client_secret_env.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && client_secret_env.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
+    if !env_ok {
+        return Err("clientSecretEnv must be an environment variable name like MY_PROVIDER_SECRET (not the secret itself)".into());
+    }
+    let mut scopes: Vec<String> = Vec::new();
+    let raw_scopes: Vec<String> = match body.get("scopes") {
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(|v| v.as_str().map(|s| s.to_string()))
+            .collect(),
+        Some(Value::String(s)) => s.split(|c: char| c.is_whitespace() || c == ',').map(|s| s.to_string()).collect(),
+        _ => Vec::new(),
+    };
+    for scope in raw_scopes {
+        let scope = scope.trim().to_string();
+        if scope.is_empty() {
+            continue;
+        }
+        if scope.len() > 256
+            || !scope.chars().all(|c| c.is_ascii_alphanumeric() || "-_.:/".contains(c))
+        {
+            return Err(format!("invalid scope \"{scope}\""));
+        }
+        if !scopes.contains(&scope) {
+            scopes.push(scope);
+        }
+    }
+    if scopes.len() > 32 {
+        return Err("at most 32 scopes".into());
+    }
+    Ok(OAuthProvider {
+        id,
+        name,
+        auth_url: validate_oauth_url("authUrl", &text("authUrl"), true)?,
+        token_url: validate_oauth_url("tokenUrl", &text("tokenUrl"), true)?,
+        device_url: validate_oauth_url("deviceUrl", &text("deviceUrl"), false)?,
+        client_id,
+        client_secret_env,
+        scopes,
+        // Sibling/shared-login wiring is config-file territory; the
+        // configure form does not edit it, so keep what is already there.
+        sibling_group: existing.map(|p| p.sibling_group.clone()).unwrap_or_default(),
+        shared_login: existing.map(|p| p.shared_login).unwrap_or(false),
+        refresh_owner: existing.map(|p| p.refresh_owner).unwrap_or(false),
+    })
+}
+
+/// POST /api/oauth/providers — add one OAuth provider to config.json.
+pub async fn oauth_create_provider(State(state): State<Arc<AppState>>, bytes: Bytes) -> Response {
+    let body = match parse_body(&bytes) {
+        Ok(b) => b,
+        Err(e) => return error_response(e.status, &e.message),
+    };
+    let provider = match oauth_provider_from_body(&body, None) {
+        Ok(p) => p,
+        Err(e) => return error_response(400, &e),
+    };
+    let connected = oauth_connected(&state);
+    state.with_inner(|inner| {
+        if inner.cfg.oauth_providers.iter().any(|p| p.id == provider.id) {
+            return error_response(
+                409,
+                &format!("OAuth provider \"{}\" already exists; edit it instead", provider.id),
+            );
+        }
+        inner.cfg.oauth_providers.push(provider.clone());
+        state.persist(inner);
+        json_response(201, json!({"provider": oauth_provider_view(&provider, &connected)}))
+    })
+}
+
+/// PUT /api/oauth/providers/:id — replace one OAuth provider's settings.
+pub async fn oauth_update_provider(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    bytes: Bytes,
+) -> Response {
+    let body = match parse_body(&bytes) {
+        Ok(b) => b,
+        Err(e) => return error_response(e.status, &e.message),
+    };
+    let existing = state.with_inner(|inner| {
+        inner.cfg.oauth_providers.iter().find(|p| p.id == id).cloned()
+    });
+    let Some(existing) = existing else {
+        return error_response(404, &format!("OAuth provider \"{id}\" is not configured"));
+    };
+    let provider = match oauth_provider_from_body(&body, Some(&existing)) {
+        Ok(p) => p,
+        Err(e) => return error_response(400, &e),
+    };
+    let connected = oauth_connected(&state);
+    state.with_inner(|inner| {
+        let Some(pos) = inner.cfg.oauth_providers.iter().position(|p| p.id == id) else {
+            return error_response(404, &format!("OAuth provider \"{id}\" is not configured"));
+        };
+        inner.cfg.oauth_providers[pos] = provider.clone();
+        state.persist(inner);
+        json_response(200, json!({"provider": oauth_provider_view(&provider, &connected)}))
+    })
+}
+
+/// DELETE /api/oauth/providers/:id — remove the configuration. The stored
+/// token is deleted too, unless a sibling still shares its slot.
+pub async fn oauth_delete_provider(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Response {
+    let removed = state.with_inner(|inner| {
+        let Some(pos) = inner.cfg.oauth_providers.iter().position(|p| p.id == id) else {
+            return None;
+        };
+        let slot = oauth_token_slot(&inner.cfg, &id);
+        inner.cfg.oauth_providers.remove(pos);
+        let slot_still_used = inner
+            .cfg
+            .oauth_providers
+            .iter()
+            .any(|p| oauth_token_slot(&inner.cfg, &p.id) == slot);
+        state.persist(inner);
+        Some((slot, slot_still_used))
+    });
+    let Some((slot, slot_still_used)) = removed else {
+        return error_response(404, &format!("OAuth provider \"{id}\" is not configured"));
+    };
+    if let Ok(mut pending) = state.oauth_pending.lock() {
+        pending.retain(|_, p| p.provider_id != id);
+    }
+    let token_deleted = if slot_still_used {
+        false
+    } else {
+        remove_oauth_token(&state, &slot).unwrap_or(false)
+    };
+    json_response(200, json!({"ok": true, "deleted": id, "tokenDeleted": token_deleted}))
+}
+
+/// POST /api/oauth/disconnect {provider} — delete the stored token.
+/// For a shared-login provider this disconnects every sibling on the slot.
+pub async fn oauth_disconnect(State(state): State<Arc<AppState>>, bytes: Bytes) -> Response {
+    let body = parse_body(&bytes).unwrap_or(json!({}));
+    let provider_id = body.get("provider").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    if provider_id.is_empty() {
+        return error_response(400, "disconnect needs {provider}");
+    }
+    let (configured, slot) = state.with_inner(|inner| {
+        (
+            inner.cfg.oauth_providers.iter().any(|p| p.id == provider_id),
+            oauth_token_slot(&inner.cfg, &provider_id),
+        )
+    });
+    if let Ok(mut pending) = state.oauth_pending.lock() {
+        pending.retain(|_, p| p.provider_id != provider_id);
+    }
+    match remove_oauth_token(&state, &slot) {
+        Ok(disconnected) => {
+            if !configured && !disconnected {
+                return error_response(
+                    404,
+                    &format!("OAuth provider \"{provider_id}\" is not configured"),
+                );
+            }
+            json_response(
+                200,
+                json!({"ok": true, "provider": provider_id, "connected": false,
+                       "disconnected": disconnected, "tokenSlot": slot}),
+            )
+        }
+        Err(e) => error_response(500, &e),
+    }
 }
 
 fn oauth_start_inner(

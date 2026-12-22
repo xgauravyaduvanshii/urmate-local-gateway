@@ -78,12 +78,12 @@
     </div>
     <div class="row">
       {#if status.running}
-        <button disabled={busy} onclick={() => act('stop', () => api('/api/claudeweb/stop', { method: 'POST', body: {} }), 'Claude Web stopped')}>Stop</button>
+        <button class="btn" disabled={busy} onclick={() => act('stop', () => api('/api/claudeweb/stop', { method: 'POST', body: {} }), 'Claude Web stopped')}>Stop</button>
       {:else}
-        <button disabled={busy} onclick={() => act('start', () => api('/api/claudeweb/start', { method: 'POST', body: {} }), 'Claude Web started')}>Start Claude Web</button>
+        <button class="btn primary" disabled={busy} onclick={() => act('start', () => api('/api/claudeweb/start', { method: 'POST', body: {} }), 'Claude Web started')}>Start Claude Web</button>
       {/if}
       <label>Port <input type="number" bind:value={port} min="1024" max="65535" style="width:90px"></label>
-      <button disabled={busy} onclick={() => act('port', () => api('/api/claudeweb/config', { method: 'POST', body: { port } }), 'Port saved')}>Save port</button>
+      <button class="btn" disabled={busy} onclick={() => act('port', () => api('/api/claudeweb/config', { method: 'POST', body: { port } }), 'Port saved')}>Save port</button>
     </div>
     <p>Models: {#each status.gatewayModels as m}<code>{m}</code> {/each}</p>
     <p>Cloudflare note: claude.ai bot-checks plain HTTP clients — for reliable
@@ -97,8 +97,8 @@
     <h3>Extension cookie sync</h3>
     <p>Set a sync password here, enter the same password + this gateway URL in the Urmate extension, open claude.ai while signed in, and enable auto-sync. Cookies go only to your gateway and are stored privately on this machine.</p>
     <div class="row">
-      <input type="password" placeholder={status.syncPasswordSet ? 'New sync password' : 'Sync password (min 6 chars)'} bind:value={syncPassword}>
-      <button disabled={busy || syncPassword.length < 6}
+      <input type="password" placeholder={status.syncPasswordSet ? 'New sync password' : 'Sync password (min 6 chars)'} bind:value={syncPassword} style="flex:1;min-width:0">
+      <button class="btn primary" disabled={busy || syncPassword.length < 6}
         onclick={() => act('pw', async () => { await api('/api/claudeweb/sync-password', { method: 'POST', body: { password: syncPassword } }); syncPassword = ''; }, 'Sync password saved')}>
         {status.syncPasswordSet ? 'Change password' : 'Set password'}
       </button>
@@ -120,8 +120,8 @@
     </div>
     <div class="row">
       <input placeholder="Ask Claude…" bind:value={chatInput}
-        onkeydown={(e) => { if (e.key === 'Enter') sendChat(); }} style="flex:1">
-      <button disabled={chatting || !status.running} onclick={sendChat}>Send</button>
+        onkeydown={(e) => { if (e.key === 'Enter') sendChat(); }} style="flex:1;min-width:0">
+      <button class="btn primary" disabled={chatting || !status.running} onclick={sendChat}>Send</button>
     </div>
     {#if !status.running}<p>Start Claude Web above to test chat.</p>{/if}
   </div>
@@ -129,8 +129,8 @@
 
 <style>
   .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin: 10px 0; }
-  .chat-log { display: flex; flex-direction: column; gap: 8px; margin: 12px 0; max-height: 420px; overflow: auto; }
-  .bubble { padding: 10px 14px; border-radius: 16px; white-space: pre-wrap; }
+  .chat-log { display: flex; flex-direction: column; gap: 8px; margin: 12px 0; max-height: 420px; overflow-y: auto; overflow-x: hidden; }
+  .bubble { padding: 10px 14px; border-radius: 16px; white-space: pre-wrap; max-width: 100%; overflow-wrap: anywhere; word-break: break-word; }
   .bubble.user { align-self: flex-end; background: rgba(255,45,85,.18); }
   .bubble.assistant { align-self: flex-start; background: rgba(255,255,255,.06); }
 </style>

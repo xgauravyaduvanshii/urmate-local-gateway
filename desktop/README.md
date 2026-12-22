@@ -44,7 +44,8 @@ desktop/
     src/cli_install.rs          `ulg` CLI-on-PATH installer
     src/commands.rs             dashboard-callable commands
     icons/                      generated icon set (committed)
-    binaries/                   sidecars ulg[-helper]-<triple>[.exe]
+    binaries/                   sidecars ulg[-helper]-<triple>[.exe] +
+                                bundled Node runtime node-<triple>[.exe]
                                 (build artifacts, not committed)
 ```
 
@@ -61,6 +62,10 @@ cargo build --release --manifest-path native/Cargo.toml
 TRIPLE=$(rustc -vV | sed -n 's/host: //p')
 cp crates/gateway/target/release/ulg desktop/src-tauri/binaries/ulg-$TRIPLE
 cp native/target/release/ulg-helper  desktop/src-tauri/binaries/ulg-helper-$TRIPLE
+# Bundled Node runtime (tunl tunnel sidecar) + vendored tunl SDK
+# resource, so Remote Link works with no Node.js/npm on the machine:
+bash desktop/scripts/stage-node.sh "$TRIPLE" desktop/src-tauri/binaries
+(cd services/tunl && npm install --omit=dev --no-audit --no-fund)
 cd desktop && npx -y @tauri-apps/cli@^2 build
 ```
 

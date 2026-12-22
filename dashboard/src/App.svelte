@@ -150,6 +150,87 @@
     : id === 'models' ? data.models.length
     : id === 'keys' ? data.keys.length : null;
 
+  // ---- Self-update (sidebar foot): check -> confirm -> download/apply ->
+  // restart -> poll /healthz. Backend: /api/update/{check,download-apply,
+  // progress,restart}; progress stages drive the bar.
+  let upd = $state({ stage: 'idle', percent: 0, latest: '', current: '',
+    asset: null, error: '', note: '' });
+  let updBusy = $derived(['checking', 'downloading', 'verifying', 'extracting',
+    'applying', 'restarting'].includes(upd.stage));
+  const updVersion = $derived(data?.overview?.version || upd.current || '');
+  async function updFetch(path, opts) {
+    const res = await fetch(path, { headers: { 'content-type': 'application/json' }, ...opts });
+    const body = await res.json().catch(() => null);
+    if (!res.ok) throw new Error(body?.error?.message || body?.message || `HTTP ${res.status}`);
+    return body;
+  }
+  async function checkUpdate() {
+    if (data?.demo) { toast('Demo data — start the gateway to check for updates', true); return; }
+    upd = { ...upd, stage: 'checking', percent: 0, error: '', note: '' };
+    try {
+      const r = await updFetch('/api/update/check');
+      upd = { ...upd, current: r.current || '', latest: r.latest || '',
+        asset: r.asset || null, note: r.note || '',
+        stage: r.updateAvailable ? 'available' : 'uptodate' };
+      if (r.updateAvailable && !r.asset) {
+        upd = { ...upd, stage: 'error',
+          error: r.note || 'No release asset matches this platform' };
+      }
+    } catch (e) { upd = { ...upd, stage: 'error', error: e.message }; }
+  }
+  async function applyUpdate() {
+    upd = { ...upd, stage: 'downloading', percent: 0, error: '' };
+    try {
+      await updFetch('/api/update/download-apply', { method: 'POST', body: '{}' });
+      for (let i = 0; i < 600; i++) {
+        await new Promise((r) => setTimeout(r, 700));
+        const p = await updFetch('/api/update/progress');
+        upd = { ...upd, stage: p.stage, percent: p.percent || 0,
+          latest: p.version || upd.latest, error: p.error || '' };
+        if (p.stage === 'done') return restartGateway();
+        if (p.stage === 'error') throw new Error(p.error || 'Update failed');
+      }
+      throw new Error('Update timed out — check gateway logs');
+    } catch (e) { upd = { ...upd, stage: 'error', error: e.message }; }
+  }
+  async function restartGateway(force = false) {
+    upd = { ...upd, stage: 'restarting', percent: 100, error: '' };
+    try {
+      await updFetch('/api/update/restart',
+        { method: 'POST', body: JSON.stringify({ force }) });
+    } catch (e) {
+      // Dev builds refuse without force; offer the explicit override.
+      upd = { ...upd, stage: 'applied', error: e.message };
+      return;
+    }
+    // Poll health until the new binary answers (it waits for the old
+    // process to release the port, so brief downtime is expected).
+    for (let i = 0; i < 90; i++) {
+      await new Promise((r) => setTimeout(r, 1000));
+      try {
+        const h = await updFetch('/healthz');
+        if (h?.version && (!upd.latest || h.version === upd.latest || i > 5)) {
+          upd = { stage: 'uptodate', percent: 0, latest: h.version,
+            current: h.version, asset: null, error: '', note: '' };
+          toast(`Updated — gateway v${h.version} is running`);
+          refresh();
+          return;
+        }
+      } catch { /* still restarting */ }
+    }
+    upd = { ...upd, stage: 'error',
+      error: 'Gateway did not come back after restart — check update-restart.log in the gateway home, or roll back with: ulg update --rollback' };
+  }
+  const updLabel = $derived(
+    upd.stage === 'checking' ? 'Checking for updates…'
+    : upd.stage === 'available' ? `Update available: v${upd.latest}`
+    : upd.stage === 'confirm' ? `Update to v${upd.latest}?`
+    : upd.stage === 'uptodate' ? `Up to date${updVersion ? ` (v${updVersion})` : ''}`
+    : upd.stage === 'applied' ? `v${upd.latest} applied — restart to finish`
+    : upd.stage === 'error' ? 'Update failed'
+    : updBusy ? `${upd.stage[0].toUpperCase()}${upd.stage.slice(1)}… ${upd.percent}%`
+    : `Check for updates${updVersion ? ` · v${updVersion}` : ''}`);
+
   // Sidebar icons: one monochrome outline set (24x24, stroke = currentColor).
   const ICONS = {
     museai: '<path d="M12 3l1.9 5.4L19.5 10l-5.6 1.9L12 17.5l-1.9-5.6L4.5 10l5.6-1.6z"/><path d="M19 15.5l.8 2.2 2.2.8-2.2.8L19 21.5l-.8-2.2-2.2-.8 2.2-.8z"/>',
@@ -282,6 +363,43 @@
       {/each}
     </nav>
     <div class="side-foot">
+      <div class="update-card" role="status" aria-live="polite">
+        <button class="update-btn" onclick={checkUpdate} disabled={updBusy || upd.stage === 'confirm'}
+          title="Check GitHub releases for a newer Urmate Local Gateway">
+          <span class="ico" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 3.5v11M7.5 10.5L12 15l4.5-4.5"/><path d="M4 17v2A1.5 1.5 0 0 0 5.5 20.5h13A1.5 1.5 0 0 0 20 19v-2"/></svg></span>
+          <span class="update-meta"><b>{updLabel}</b>
+            {#if upd.stage === 'available' && upd.asset}<span class="update-sub">{upd.asset.name}{upd.asset.size ? ` · ${(upd.asset.size / 1048576).toFixed(1)} MB` : ''}</span>
+            {:else if upd.stage === 'idle' && updVersion}<span class="update-sub">Current version v{updVersion}</span>{/if}
+          </span>
+          {#if upd.stage === 'available'}<span class="badge new">NEW</span>{/if}
+        </button>
+        {#if updBusy && upd.stage !== 'checking'}
+          <div class="update-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100"
+            aria-valuenow={upd.percent} aria-label="Update progress">
+            <span style="width:{upd.percent}%"></span>
+          </div>
+        {/if}
+        {#if upd.stage === 'available'}
+          <button class="btn primary sm update-action" onclick={() => (upd = { ...upd, stage: 'confirm' })}>
+            Update to v{upd.latest}</button>
+        {:else if upd.stage === 'confirm'}
+          <p class="update-sub">Downloads the release, verifies its SHA-256, backs up the
+            current binary + config, swaps it in and restarts. Rollback stays available.</p>
+          <div class="row update-actions">
+            <button class="btn primary sm" onclick={applyUpdate}>Download &amp; restart</button>
+            <button class="btn sm" onclick={() => (upd = { ...upd, stage: 'available' })}>Cancel</button>
+          </div>
+        {:else if upd.stage === 'applied'}
+          {#if upd.error}<p class="update-sub update-err">{upd.error}</p>{/if}
+          <button class="btn primary sm update-action" onclick={() => restartGateway(true)}>
+            Restart anyway</button>
+        {:else if upd.stage === 'error'}
+          <p class="update-sub update-err">{upd.error}</p>
+          <button class="btn sm update-action" onclick={checkUpdate}>Retry check</button>
+        {:else if upd.stage === 'uptodate' && upd.note}
+          <p class="update-sub">{upd.note}</p>
+        {/if}
+      </div>
       <div class="status-card" role="status"
         title={!data ? $t('connecting') : data.demo ? $t('demoData') : $t('gatewayOnline')}>
         <div class="status-line">

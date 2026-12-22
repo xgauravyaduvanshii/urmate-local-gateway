@@ -3,14 +3,16 @@
 // MIT (c) Gaurav Kumar Yadav, urmate.tech
 //
 // Managed by the Rust gateway (crates/gateway/src/tunl.rs) — users never
-// run this by hand. The gateway materializes this script plus package.json
-// into ~/.urmate-gateway/tunl/sidecar/, runs `npm install` there on first
-// start, then spawns:
+// run this by hand. The gateway materializes this script plus the
+// vendored @urmatetech/tunl-sdk node_modules into
+// ~/.urmate-gateway/tunl/sidecar/ (desktop builds bundle both the SDK
+// and a Node.js runtime; CLI builds fall back to `npm install` there on
+// first start), then spawns:
 //
 //   node tunl-sidecar.mjs
 //   env: TUNL_PORT=<gateway port> TUNL_SUBDOMAIN=<slug>
 //        TUNNEL_TOKEN=<token>            (env only; never argv, never logged)
-//        TUNL_CWD=<private config dir>   (SDK .env.local lands here, 0600)
+//        TUNL_CWD=<absolute private config dir>  (SDK .env.local lands here)
 //
 // Verified @urmatetech/tunl-sdk@0.1.0 API (npm view + package README):
 //   import { startTunnel } from "@urmatetech/tunl-sdk";
@@ -30,10 +32,17 @@
 //   {"event":"log","message":"…"}
 //   {"event":"error","message":"…"}
 //   {"event":"stopped"}
+// Errors are ALSO written synchronously to stderr: stdout writes to a
+// pipe are asynchronous in Node and `process.exit()` can truncate a
+// pending write (notably on Windows), which used to leave the gateway
+// with nothing but "sidecar exited (exit code: 1)".
+// Exit codes: 0 clean stop, 1 generic failure, 2 bad config/no token,
+// 3 token rejected by the edge (gateway must not auto-retry).
 // The gateway stops the sidecar by writing "stop" to stdin (SIGTERM /
 // SIGINT work too); the sidecar then calls handle.stop() and exits 0.
 
-import { chmod } from "node:fs/promises";
+import { chmod, mkdir } from "node:fs/promises";
+import { mkdirSync, writeSync } from "node:fs";
 import { join } from "node:path";
 
 const port = Number.parseInt(process.env.TUNL_PORT || "20200", 10);
@@ -49,22 +58,46 @@ function redact(text) {
 }
 
 function emit(event, fields = {}) {
-  process.stdout.write(JSON.stringify({ event, ...fields }) + "\n");
+  // Synchronous write: protocol lines are tiny and must survive an
+  // immediate process.exit() (async pipe writes get truncated).
+  try {
+    writeSync(1, JSON.stringify({ event, ...fields }) + "\n");
+  } catch {
+    /* stdout closed; stderr copy below still carries errors */
+  }
+}
+
+function fail(message, code = 1) {
+  const clean = redact(message);
+  emit("error", { message: clean });
+  try {
+    writeSync(2, `tunl-sidecar: ${clean}\n`);
+  } catch {
+    /* nothing else we can do */
+  }
+  process.exit(code);
 }
 
 if (!Number.isInteger(port) || port < 1 || port > 65535) {
-  emit("error", { message: `Invalid TUNL_PORT: ${process.env.TUNL_PORT}` });
-  process.exit(2);
+  fail(`Invalid TUNL_PORT: ${process.env.TUNL_PORT}`, 2);
 }
 if (!token) {
   // Refuse rather than fall into the SDK's interactive device-code login:
   // this process has no terminal and the gateway cannot show the code.
-  emit("error", {
-    message:
-      "No tunl token available. Paste a token on the dashboard Remote Link " +
+  fail(
+    "No tunl token available. Paste a token on the dashboard Remote Link " +
       "page or set TUNNEL_TOKEN in the gateway environment.",
-  });
-  process.exit(2);
+    2,
+  );
+}
+
+// The SDK writes <cwd>/.env.local with writeFileSync and does not
+// create the directory: a missing/relative TUNL_CWD used to kill the
+// sidecar with ENOENT (exit code 1) after the tunnel was created.
+try {
+  mkdirSync(cwd, { recursive: true });
+} catch (err) {
+  fail(`Cannot create tunl config directory ${cwd}: ${err?.message || err}`);
 }
 
 let handle = null;
@@ -86,6 +119,8 @@ async function shutdown(code = 0) {
 
 process.on("SIGTERM", () => void shutdown(0));
 process.on("SIGINT", () => void shutdown(0));
+process.on("uncaughtException", (err) => fail(err?.stack || err?.message || err));
+process.on("unhandledRejection", (err) => fail(err?.stack || err?.message || err));
 process.stdin.setEncoding("utf8");
 process.stdin.on("data", (chunk) => {
   if (String(chunk).split(/\r?\n/).some((line) => line.trim() === "stop")) {
@@ -102,9 +137,29 @@ try {
     name: "Urmate Local Gateway",
     cwd,
     localHost: "127.0.0.1",
-    log: (line) => emit("log", { message: redact(line) }),
+    log: (line) => {
+      const clean = redact(line);
+      // The SDK reports "ready" even when the edge rejects the token,
+      // then loops this line forever — the public URL looks live but
+      // serves nothing. Surface it as a hard, non-retryable error.
+      if (/unauthorized/i.test(clean) && /token/i.test(clean)) {
+        try {
+          handle?.stop();
+        } catch {
+          /* ignore */
+        }
+        fail(
+          "The tunl token was rejected by the edge (Unauthorized: invalid " +
+            "or missing Tunnel token). Paste a valid token from urmate.tech " +
+            "→ Tunnel → API Tokens, then start the tunnel again.",
+          3,
+        );
+      }
+      emit("log", { message: clean });
+    },
   });
   // The SDK may persist the token to <cwd>/.env.local; keep it owner-only.
+  await mkdir(cwd, { recursive: true }).catch(() => {});
   await chmod(join(cwd, ".env.local"), 0o600).catch(() => {});
   const publicUrl =
     handle.publicUrl ||
@@ -115,6 +170,5 @@ try {
   // does not drain if the SDK ever lets go.
   setInterval(() => {}, 60_000);
 } catch (err) {
-  emit("error", { message: redact(err?.message || err) });
-  process.exit(1);
+  fail(err?.message || err, 1);
 }

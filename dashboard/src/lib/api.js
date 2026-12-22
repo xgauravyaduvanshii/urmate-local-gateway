@@ -23,6 +23,57 @@ async function req(path, opts = {}) {
 const get = (p) => req(p);
 const send = (method, p, body) => req(p, { method, body: body === undefined ? undefined : JSON.stringify(body) });
 
+// ---- Dashboard auto-key ----------------------------------------------------
+// Chat/Playground, Testing and the model list call the data plane (/v1/*).
+// When gateway API keys are configured those calls used to 401 because the
+// dashboard had no key to send. The gateway now auto-provisions a
+// loopback-only dashboard key: GET /api/dashboard-key hands it out only to
+// provably-local requests, and it is accepted only on loopback, so the user
+// never pastes a key into their own dashboard and external clients still
+// need a real gateway key. Cached in memory only (never localStorage);
+// refetched once on a 401 in case the gateway rotated it.
+let dashboardKeyPromise = null;
+export function dashboardKey() {
+  if (!dashboardKeyPromise) {
+    dashboardKeyPromise = (async () => {
+      try {
+        const res = await fetch('/api/dashboard-key', { headers: { accept: 'application/json' } });
+        if (!res.ok) return null;
+        const d = await res.json().catch(() => null);
+        return d?.key || null;
+      } catch { return null; }
+    })();
+    // Don't cache a failure for the whole session (gateway may start later).
+    dashboardKeyPromise.then((k) => { if (!k) dashboardKeyPromise = null; });
+  }
+  return dashboardKeyPromise;
+}
+const dashboardHeaders = (key) => (key
+  ? { authorization: `Bearer ${key}`, 'x-ulg-dashboard-key': key }
+  : {});
+/**
+ * fetch() for data-plane (/v1/*) calls with the dashboard auto-key attached.
+ * `explicitKey` (a user-supplied gateway key) wins over the auto-key.
+ * Retries exactly once on 401 with a freshly fetched auto-key.
+ */
+export async function gatewayFetch(path, opts = {}, explicitKey = '') {
+  const attempt = async (key) => fetch(path, {
+    ...opts,
+    headers: {
+      'content-type': 'application/json',
+      ...(explicitKey ? { authorization: `Bearer ${explicitKey}` } : dashboardHeaders(key)),
+      ...(opts.headers || {})
+    }
+  });
+  let res = await attempt(explicitKey ? null : await dashboardKey());
+  if (res.status === 401 && !explicitKey) {
+    dashboardKeyPromise = null;
+    const fresh = await dashboardKey();
+    if (fresh) { await res.text().catch(() => ''); res = await attempt(fresh); }
+  }
+  return res;
+}
+
 export const fmt = (n) => (n == null || isNaN(n) ? '—' : Number(n).toLocaleString('en-US'));
 export const compact = (n) => {
   if (n == null || isNaN(n)) return '—';
@@ -185,7 +236,9 @@ Object.assign(api, {
 
 /** Model ids from the OpenAI-compatible /v1/models endpoint. Throws on HTTP error. */
 export async function listGatewayModels() {
-  const d = await get('/v1/models');
+  const res = await gatewayFetch('/v1/models', { method: 'GET' });
+  const d = await res.json().catch(() => null);
+  if (!res.ok) throw new Error(d?.error?.message || `HTTP ${res.status}`);
   return (d?.data || d?.models || []).map((m) => (typeof m === 'string' ? m : m.id)).filter(Boolean);
 }
 
@@ -199,9 +252,8 @@ export async function pingModel(model, timeoutMs = 30000) {
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), timeoutMs);
   try {
-    const res = await fetch('/v1/chat/completions', {
+    const res = await gatewayFetch('/v1/chat/completions', {
       method: 'POST', signal: ctl.signal,
-      headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ model, messages: [{ role: 'user', content: 'ping' }], max_tokens: 1, stream: false })
     });
     const latencyMs = Math.round(performance.now() - started);
@@ -229,15 +281,14 @@ export async function pingModel(model, timeoutMs = 30000) {
  * Throws on HTTP error.
  */
 export async function streamChat({ model, messages, temperature, topP, maxTokens, apiKey, signal, onToken, onReasoning, onToolCall, onUsage }) {
-  const res = await fetch('/v1/chat/completions', {
+  const res = await gatewayFetch('/v1/chat/completions', {
     method: 'POST', signal,
-    headers: { 'content-type': 'application/json', ...(apiKey ? { authorization: `Bearer ${apiKey}` } : {}) },
     body: JSON.stringify({
       model, messages, temperature, stream: true,
       ...(topP != null ? { top_p: topP } : {}),
       ...(maxTokens ? { max_tokens: maxTokens } : {})
     })
-  });
+  }, apiKey || '');
   if (!res.ok) {
     let msg = `HTTP ${res.status}`;
     try { const d = await res.json(); msg = d?.error?.message || msg; } catch { /* noop */ }

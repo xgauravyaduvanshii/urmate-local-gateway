@@ -139,9 +139,12 @@ sent to your own gateway URL, protected by your sync password.
 2. Paste a tunl API token once (create one at
    [urmate.tech → Dashboard → Tunnel → Settings → API Tokens](https://urmate.tech/dashboard/tunnel/settings/api-tokens);
    skip this if `TUNNEL_TOKEN` is already set in the gateway environment).
-3. Click **Start tunnel**. The first start automatically installs the
-   `@urmatetech/tunl-sdk` package into `~/.urmate-gateway/tunl/sidecar/`
-   (Node.js 20+ required) and brings up a stable public URL such as
+3. Click **Start tunnel**. Desktop builds bundle a Node.js runtime and
+   the `@urmatetech/tunl-sdk` package, so this works offline on a
+   machine with no Node.js installed (the SDK is copied into
+   `~/.urmate-gateway/tunl/sidecar/` on first start; the plain CLI
+   build instead uses Node.js 20+ from PATH and installs the SDK there
+   once). It brings up a stable public URL such as
    `https://urmate-gateway-a1b2c3.tunl.cloud`. The subdomain is generated
    once, remembered, and reused on every restart — including automatic
    restarts after a crash — so the URL never changes. You can also pick

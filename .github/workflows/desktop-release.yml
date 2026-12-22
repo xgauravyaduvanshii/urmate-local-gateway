@@ -120,6 +120,23 @@ jobs:
           cp "native/target/${{ matrix.target }}/release/ulg-helper${{ matrix.ext }}" \
              "desktop/src-tauri/binaries/ulg-helper-${{ matrix.target }}${{ matrix.ext }}"
           ls -la desktop/src-tauri/binaries
+      # Remote Link (built-in tunl tunnel) must work on a clean machine
+      # with no Node.js/npm and no network on first start:
+      #  1. bundle an official Node.js runtime as an externalBin, and
+      #  2. vendor @urmatetech/tunl-sdk into services/tunl/node_modules
+      #     so it ships as a bundle resource (the gateway copies it
+      #     into its writable config home; it never npm-installs into
+      #     the install directory, which may be read-only).
+      - name: Bundle Node.js runtime + tunl SDK (${{ matrix.target }})
+        shell: bash
+        run: |
+          bash desktop/scripts/stage-node.sh "${{ matrix.target }}" desktop/src-tauri/binaries
+          test -f "desktop/src-tauri/binaries/node-${{ matrix.target }}${{ matrix.ext }}"
+          cd services/tunl
+          npm install --omit=dev --no-audit --no-fund
+          test -f node_modules/@urmatetech/tunl-sdk/package.json
+          node -e "const v=require('./node_modules/@urmatetech/tunl-sdk/package.json').version; if(v!=='0.1.0'){console.error('unexpected tunl-sdk version '+v);process.exit(1)} console.log('vendored @urmatetech/tunl-sdk@'+v)"
+          du -sh node_modules
       - name: Desktop unit tests (Linux)
         if: runner.os == 'Linux'
         run: cargo test --manifest-path desktop/src-tauri/Cargo.toml
@@ -189,6 +206,15 @@ jobs:
             [ -e "$f" ] || continue
             mv -v "$f" "dist/Urmate-Local-Gateway-${{ matrix.target }}.app.tar.gz${f##*.app.tar.gz}"
           done
+          # Gateway self-update archive: the dashboard Update button
+          # downloads urmate-local-gateway-<tag>-<target>.tar.gz, verifies
+          # it against SHA256SUMS.txt, extracts ulg and swaps it in.
+          VERSION="${{ github.event.inputs.version || github.ref_name }}"
+          NAME="urmate-local-gateway-${VERSION}-${{ matrix.target }}"
+          mkdir -p "dist/$NAME"
+          cp "desktop/src-tauri/binaries/ulg-${{ matrix.target }}${{ matrix.ext }}" \
+             "dist/$NAME/ulg${{ matrix.ext }}"
+          (cd dist && tar -czf "$NAME.tar.gz" "$NAME" && rm -rf "$NAME")
           ls -la dist
           test -n "$(ls -A dist)" || { echo "no bundles produced"; exit 1; }
       - uses: actions/upload-artifact@v4

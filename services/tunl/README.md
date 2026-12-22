@@ -1,11 +1,20 @@
 # Built-in tunl sidecar
 
 Managed by the gateway (`crates/gateway/src/tunl.rs`) — users never run
-this by hand. The gateway embeds `tunl-sidecar.mjs` + `package.json`,
-materializes them into `~/.urmate-gateway/tunl/sidecar/`, runs
-`npm install` there on first tunnel start, and supervises the process
-(auto-restart with the same subdomain after a crash, auto-start on
-gateway boot when enabled).
+this by hand. The gateway embeds `tunl-sidecar.mjs` + `package.json`
+and materializes them into the writable runtime directory
+`~/.urmate-gateway/tunl/sidecar/` (always an absolute path). Desktop
+builds bundle a Node.js runtime (Tauri `externalBin`) and vendor this
+folder's `node_modules` as a bundle resource; the gateway copies the
+SDK into the runtime directory, so first start needs no Node.js, npm,
+or network, and nothing is ever installed into the (possibly
+read-only) install directory. Plain CLI builds fall back to Node.js
+20+ on PATH plus a one-time `npm install` in the runtime directory.
+The gateway supervises the process: transient failures auto-retry with
+backoff (same subdomain/URL), a rejected token or missing Node stops
+immediately with the real error (stdout protocol + stderr tail are
+captured into `~/.urmate-gateway/tunl/tunl.log` and the status API's
+`logTail`), and auto-start on gateway boot works when enabled.
 
 - Dependency: `@urmatetech/tunl-sdk` 0.1.0 (Node.js >= 20).
 - Verified SDK API: `startTunnel({ port, subdomain, name, cwd, localHost, log })`

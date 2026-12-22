@@ -4,7 +4,7 @@
 //! Owner: Gaurav Kumar Yadav — urmate.tech <gaurav@urmate.tech>, MIT.
 
 use axum::body::{Body, Bytes};
-use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State};
 use axum::http::{header, HeaderMap, Method, StatusCode, Uri};
 use axum::response::Response;
 use axum::middleware::{self, Next};
@@ -12,6 +12,7 @@ use axum::routing::{any, delete, get, post};
 use axum::Router;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -73,6 +74,9 @@ pub struct AppState {
     pub oauth_pending: Mutex<HashMap<String, OAuthPending>>,
     pub sessions: Mutex<Vec<Value>>,
     pub batch2: crate::batch2::Batch2State,
+    /// Auto-provisioned dashboard key (see dashboard_auth_mw): lets the
+    /// local dashboard call the data plane without a manual gateway key.
+    pub dashboard_key: Mutex<String>,
     pub museai: crate::museai::MuseAiState,
     pub geminiweb: crate::geminiweb::GeminiWebState,
     pub chatgptweb: crate::chatgptweb::ChatGptWebState,
@@ -115,6 +119,7 @@ impl AppState {
         {
             sessions.remove(0);
         }
+        let dashboard_key = load_or_create_dashboard_key(&home);
         let client = crate::upstream::proxied_client(&cfg, connect_timeout);
         let batch2 = crate::batch2::Batch2State::new(&home);
         Arc::new(AppState {
@@ -127,11 +132,16 @@ impl AppState {
             oauth_pending: Mutex::new(HashMap::new()),
             sessions: Mutex::new(sessions),
             batch2,
+            dashboard_key: Mutex::new(dashboard_key),
             museai: crate::museai::MuseAiState::default(),
             geminiweb: crate::geminiweb::GeminiWebState::default(),
             chatgptweb: crate::chatgptweb::ChatGptWebState::default(),
             claudeweb: crate::claudeweb::ClaudeWebState::default(),
         })
+    }
+
+    pub(crate) fn dashboard_key(&self) -> String {
+        self.dashboard_key.lock().expect("dashboard key lock").clone()
     }
 
     pub fn from_home() -> Result<Arc<Self>, String> {
@@ -424,7 +434,259 @@ fn resolve_single(
     Ok((provider, model, display))
 }
 
+
+// ---------- dashboard auto-key (local dashboard -> data plane) ----------
+//
+// The dashboard (Chat/Playground, Testing, model list) calls /v1/* from the
+// browser. When the user has configured gateway API keys those calls used to
+// fail with "Invalid or missing gateway API key" because the dashboard had
+// no key to send and the user should not have to paste one into their own
+// local UI. Fix: an auto-provisioned dashboard key, stored owner-only next
+// to the config, handed out by GET /api/dashboard-key and accepted on the
+// data plane — but ONLY for provably-local requests:
+//
+//   * TCP peer is loopback, AND
+//   * Host is a loopback name/address (a tunl/proxy-forwarded request keeps
+//     its public Host, so tunnel traffic does not qualify even though the
+//     sidecar connects from 127.0.0.1; DNS-rebinding hosts fail too), AND
+//   * no proxy forwarding headers (X-Forwarded-*, Forwarded, X-Real-IP, …),
+//     AND
+//   * Origin/Referer, when present, are loopback (a random website fetching
+//     http://127.0.0.1:20200/api/dashboard-key is refused), AND
+//   * Sec-Fetch-Site, when present, is same-origin/none.
+//
+// External API clients are unaffected: without a real gateway key they still
+// get 401, and a leaked dashboard key is useless off-loopback because the
+// same gate is re-checked on every request that presents it. The key grants
+// data-plane access only — never admin (/api/* management) access.
+
+pub(crate) const DASHBOARD_KEY_HEADER: &str = "x-ulg-dashboard-key";
+const DASHBOARD_AUTHED_HEADER: &str = "x-ulg-dashboard-authed";
+
+fn dashboard_key_path(home: &std::path::Path) -> PathBuf {
+    home.join("dashboard-key")
+}
+
+/// Read the persisted dashboard key, or generate + persist one (0600).
+/// Falls back to an in-memory key if the file cannot be written, so the
+/// dashboard still works for this run.
+fn load_or_create_dashboard_key(home: &std::path::Path) -> String {
+    let path = dashboard_key_path(home);
+    if let Ok(existing) = std::fs::read_to_string(&path) {
+        let existing = existing.trim().to_string();
+        if existing.len() >= 24 {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            }
+            return existing;
+        }
+    }
+    let key = format!("ulg-dash-{}", random_hex(32));
+    let _ = std::fs::create_dir_all(home);
+    if std::fs::write(&path, format!("{key}\n")).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+    key
+}
+
+/// Is this Host/authority value a loopback name or address (port optional)?
+fn authority_is_loopback(authority: &str) -> bool {
+    let authority = authority.trim();
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains('/')
+        || authority.contains('\\')
+        || authority.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return false;
+    }
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        // [::1] or [::1]:20200
+        let Some((inside, tail)) = rest.split_once(']') else { return false };
+        if !tail.is_empty()
+            && !(tail.starts_with(':')
+                && tail[1..].chars().all(|c| c.is_ascii_digit())
+                && tail.len() > 1)
+        {
+            return false;
+        }
+        inside.to_string()
+    } else if let Some((h, port)) = authority.rsplit_once(':') {
+        if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) || h.contains(':') {
+            return false;
+        }
+        h.to_string()
+    } else {
+        authority.to_string()
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if host == "localhost" || host.ends_with(".localhost") {
+        return true;
+    }
+    match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => ip_is_loopback(ip),
+        Err(_) => false,
+    }
+}
+
+fn ip_is_loopback(ip: std::net::IpAddr) -> bool {
+    if ip.is_loopback() {
+        return true;
+    }
+    // ::ffff:127.0.0.1 (IPv4-mapped) is loopback too.
+    match ip {
+        std::net::IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(|v4| v4.is_loopback())
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
+fn url_is_loopback(url: &str) -> bool {
+    let Some((scheme, rest)) = url.trim().split_once("://") else { return false };
+    if scheme != "http" && scheme != "https" {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    authority_is_loopback(authority)
+}
+
+/// Provably-local dashboard request? See the design note above. Any doubt
+/// (missing peer info, missing Host, proxy headers, foreign Origin) = false.
+pub(crate) fn is_local_dashboard_request(peer: Option<SocketAddr>, headers: &HeaderMap) -> bool {
+    let Some(peer) = peer else { return false };
+    if !ip_is_loopback(peer.ip()) {
+        return false;
+    }
+    for name in [
+        "x-forwarded-for",
+        "x-forwarded-host",
+        "x-forwarded-proto",
+        "x-forwarded-port",
+        "forwarded",
+        "x-real-ip",
+        "cf-connecting-ip",
+        "true-client-ip",
+        "x-original-forwarded-for",
+    ] {
+        if headers.contains_key(name) {
+            return false;
+        }
+    }
+    let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    if !authority_is_loopback(host) {
+        return false;
+    }
+    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        if !url_is_loopback(origin) {
+            return false;
+        }
+    }
+    if let Some(referer) = headers.get(header::REFERER).and_then(|v| v.to_str().ok()) {
+        if !url_is_loopback(referer) {
+            return false;
+        }
+    }
+    if let Some(site) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
+        if site != "same-origin" && site != "none" {
+            return false;
+        }
+    }
+    true
+}
+
+fn peer_of(req: &axum::extract::Request) -> Option<SocketAddr> {
+    req.extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|c| c.0)
+}
+
+/// GET /api/dashboard-key — loopback-only handout of the auto-provisioned
+/// dashboard key. Admin-guard exempt (the loopback gate is the guard; with
+/// admin keys set the dashboard could not load at all otherwise), but the
+/// key it returns grants data-plane access only, never admin.
+async fn api_dashboard_key(
+    State(state): State<Arc<AppState>>,
+    req: axum::extract::Request,
+) -> Response {
+    if !is_local_dashboard_request(peer_of(&req), req.headers()) {
+        return error_response(
+            403,
+            "Dashboard key is only available to the local dashboard (loopback). External clients must use a gateway API key from the API Keys page.",
+        );
+    }
+    json_response_headers(
+        200,
+        json!({
+            "key": state.dashboard_key(),
+            "header": DASHBOARD_KEY_HEADER,
+            "scope": "loopback-dashboard",
+            "note": "Auto-provisioned for the local dashboard; accepted only on loopback requests. External clients need a gateway API key.",
+        }),
+        &[("cache-control", "no-store".to_string())],
+    )
+}
+
+/// Outermost middleware: verifies a presented dashboard key
+/// (`x-ulg-dashboard-key` header, or `Authorization: Bearer <dashboard-key>`)
+/// on provably-local requests and marks the request for check_auth. Always
+/// strips client-supplied marker/key headers so neither can be spoofed or
+/// leak downstream.
+async fn dashboard_auth_mw(
+    State(state): State<Arc<AppState>>,
+    mut req: axum::extract::Request,
+    next: Next,
+) -> Response {
+    let presented = req
+        .headers()
+        .get(DASHBOARD_KEY_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            req.headers()
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")))
+                .map(|v| v.trim().to_string())
+                .filter(|v| v.starts_with("ulg-dash-"))
+        });
+    let headers = req.headers_mut();
+    headers.remove(DASHBOARD_AUTHED_HEADER);
+    headers.remove(DASHBOARD_KEY_HEADER);
+    if let Some(presented) = presented {
+        if is_local_dashboard_request(peer_of(&req), req.headers())
+            && timing_safe_eq(&state.dashboard_key(), &presented)
+        {
+            req.headers_mut().insert(
+                DASHBOARD_AUTHED_HEADER,
+                axum::http::HeaderValue::from_static("1"),
+            );
+        }
+    }
+    next.run(req).await
+}
+
 pub(crate) fn check_auth(cfg: &Config, headers: &HeaderMap) -> bool {
+    // Set only by dashboard_auth_mw after it verified the auto-provisioned
+    // dashboard key on a provably-local request; the middleware strips any
+    // client-supplied copy first, so this header cannot be spoofed.
+    if headers
+        .get(DASHBOARD_AUTHED_HEADER)
+        .and_then(|v| v.to_str().ok())
+        == Some("1")
+    {
+        return true;
+    }
     if cfg.api_keys.is_empty() {
         return true;
     }
@@ -2854,7 +3116,7 @@ async fn fallback(method: Method, uri: Uri) -> Response {
             .header(header::ACCESS_CONTROL_ALLOW_METHODS, "GET,POST,PUT,PATCH,DELETE,OPTIONS")
             .header(
                 header::ACCESS_CONTROL_ALLOW_HEADERS,
-                "authorization,content-type,x-api-key,anthropic-version",
+                "authorization,content-type,x-api-key,anthropic-version,x-ulg-dashboard-key",
             )
             .body(Body::empty())
             .expect("options");
@@ -2911,6 +3173,7 @@ async fn admin_guard(
         path.as_str(),
         "/api/version" | "/api/tags" | "/api/show" | "/api/chat" | "/api/generate"
             | "/api/oauth/callback" | "/api/pairing/verify" | "/api/remote/pair"
+            | "/api/dashboard-key"
             | "/api/remote/relay/messages" | "/api/remote/relay/poll"
     ) || path.starts_with("/api/sidecar/")
             || path == "/api/museai/cookie-sync"
@@ -2954,6 +3217,8 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .route("/api/providers/:id/test", post(test_provider))
         .route("/api/providers/:id/discover", post(test_provider))
         .route("/api/keys", get(list_keys).post(create_key).delete(delete_key_body))
+        // Loopback-only dashboard auto-key (see dashboard_auth_mw).
+        .route("/api/dashboard-key", get(api_dashboard_key))
         .route("/api/keys/:id", delete(delete_key_path))
         .route(
             "/api/settings",
@@ -3007,10 +3272,17 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .route("/api/capabilities", get(crate::mgmt::capabilities))
         // OAuth (generic, config-driven)
         .route("/api/oauth", get(crate::mgmt::oauth_list))
+        .route("/api/oauth/providers", post(crate::mgmt::oauth_create_provider))
+        .route(
+            "/api/oauth/providers/:id",
+            axum::routing::put(crate::mgmt::oauth_update_provider)
+                .delete(crate::mgmt::oauth_delete_provider),
+        )
         .route("/api/oauth/start", get(crate::mgmt::oauth_start).post(crate::mgmt::oauth_start_post))
         .route("/api/oauth/callback", get(crate::mgmt::oauth_callback))
         .route("/api/oauth/device", post(crate::mgmt::oauth_device))
         .route("/api/oauth/device/poll", post(crate::mgmt::oauth_device_poll))
+        .route("/api/oauth/disconnect", post(crate::mgmt::oauth_disconnect))
         // Batch-2 management surface
         .route("/api/catalog", get(crate::batch2::catalog))
         .route("/api/registry", get(crate::batch2::registry))
@@ -3054,6 +3326,10 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .route("/api/update", get(crate::batch2::update_status).post(crate::batch2::set_update_channel))
         .route("/api/update/apply", post(crate::batch2::update_apply))
         .route("/api/update/rollback", post(crate::batch2::update_rollback))
+        .route("/api/update/check", get(crate::batch2::update_check_handler))
+        .route("/api/update/download-apply", post(crate::batch2::update_download_apply))
+        .route("/api/update/progress", get(crate::batch2::update_progress_handler))
+        .route("/api/update/restart", post(crate::batch2::update_restart))
         .route("/api/oauth/refresh", post(crate::mgmt::oauth_refresh))
         // Built-in MuseAI (top feature): sidecar lifecycle, cookie sync,
         // voice catalog and media proxies. Cookie sync is admin-exempt and
@@ -3139,6 +3415,8 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .merge(api)
         .fallback(any(fallback))
         .layer(DefaultBodyLimit::max(MAX_BODY))
+        // Outermost: strips/verifies dashboard-key headers (see above).
+        .layer(middleware::from_fn_with_state(state.clone(), dashboard_auth_mw))
         .with_state(state)
 }
 
@@ -3176,7 +3454,7 @@ pub async fn serve(host: &str, port: u16, state: Arc<AppState>) -> Result<(), St
             }
         });
     }
-    let result = axum::serve(listener, build_app(state))
+    let result = axum::serve(listener, build_app(state).into_make_service_with_connect_info::<SocketAddr>())
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
             println!("\nShutting down…");
@@ -3220,6 +3498,68 @@ mod tests {
     }
 
     #[test]
+    fn dashboard_local_gate() {
+        let peer: SocketAddr = "127.0.0.1:51000".parse().unwrap();
+        let ext: SocketAddr = "203.0.113.9:51000".parse().unwrap();
+        let mk = |pairs: &[(&str, &str)]| {
+            let mut h = HeaderMap::new();
+            for (k, v) in pairs {
+                h.insert(
+                    axum::http::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                    v.parse().unwrap(),
+                );
+            }
+            h
+        };
+        // Genuine local dashboard.
+        assert!(is_local_dashboard_request(Some(peer),
+            &mk(&[("host", "127.0.0.1:20200"), ("origin", "http://127.0.0.1:20200"),
+                  ("sec-fetch-site", "same-origin")])));
+        assert!(is_local_dashboard_request(Some(peer),
+            &mk(&[("host", "localhost:20200")])));
+        assert!(is_local_dashboard_request(Some("[::1]:51000".parse().unwrap()),
+            &mk(&[("host", "[::1]:20200")])));
+        // External peer, even with a loopback Host spoof.
+        assert!(!is_local_dashboard_request(Some(ext),
+            &mk(&[("host", "127.0.0.1:20200")])));
+        // Tunnel/proxy-forwarded: loopback peer but public Host.
+        assert!(!is_local_dashboard_request(Some(peer),
+            &mk(&[("host", "abc123.tunl.example"), ("origin", "https://abc123.tunl.example")])));
+        // Forwarding-header spoof / proxied request.
+        assert!(!is_local_dashboard_request(Some(peer),
+            &mk(&[("host", "127.0.0.1:20200"), ("x-forwarded-for", "203.0.113.9")])));
+        assert!(!is_local_dashboard_request(Some(peer),
+            &mk(&[("host", "127.0.0.1:20200"), ("x-real-ip", "203.0.113.9")])));
+        // Cross-site fetch from a random website / DNS rebinding.
+        assert!(!is_local_dashboard_request(Some(peer),
+            &mk(&[("host", "127.0.0.1:20200"), ("origin", "https://evil.example"),
+                  ("sec-fetch-site", "cross-site")])));
+        assert!(!is_local_dashboard_request(Some(peer),
+            &mk(&[("host", "evil.example:20200")])));
+        // Missing peer info (not served with connect-info) or Host: fail closed.
+        assert!(!is_local_dashboard_request(None, &mk(&[("host", "127.0.0.1:20200")])));
+        assert!(!is_local_dashboard_request(Some(peer), &HeaderMap::new()));
+    }
+
+    #[test]
+    fn dashboard_key_provisioned_0600_and_stable() {
+        let home = std::env::temp_dir().join(format!(
+            "ulg-dash-key-test-{}-{}", std::process::id(), random_hex(6)));
+        let key = load_or_create_dashboard_key(&home);
+        assert!(key.starts_with("ulg-dash-") && key.len() >= 40);
+        // Stable across restarts (read back, not regenerated).
+        assert_eq!(load_or_create_dashboard_key(&home), key);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dashboard_key_path(&home)).unwrap()
+                .permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
     fn auth_check() {
         let mut cfg = Config::default();
         let headers = HeaderMap::new();
@@ -3231,6 +3571,11 @@ mod tests {
         assert!(check_auth(&cfg, &headers));
         let mut headers = HeaderMap::new();
         headers.insert("x-api-key", "ulg-secret".parse().unwrap());
+        assert!(check_auth(&cfg, &headers));
+        // Middleware-verified local dashboard marker (spoofed copies are
+        // stripped by dashboard_auth_mw before handlers run).
+        let mut headers = HeaderMap::new();
+        headers.insert(DASHBOARD_AUTHED_HEADER, "1".parse().unwrap());
         assert!(check_auth(&cfg, &headers));
     }
 }

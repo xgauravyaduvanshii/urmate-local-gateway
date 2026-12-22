@@ -3,9 +3,27 @@
 //! Users do not install or configure anything by hand: the gateway embeds
 //! a small Node sidecar (`services/tunl/tunl-sidecar.mjs`, bundled into
 //! this binary with `include_str!`), materializes it under
-//! `~/.urmate-gateway/tunl/sidecar/`, runs `npm install` there on first
-//! start (dependency: `@urmatetech/tunl-sdk` 0.1.0), and supervises the
-//! sidecar process exactly like the MuseAI sidecar (see `museai.rs`).
+//! `~/.urmate-gateway/tunl/sidecar/` (always an absolute, writable path —
+//! never the install/resource directory), and supervises the sidecar
+//! process exactly like the MuseAI sidecar (see `museai.rs`).
+//!
+//! Desktop builds ship everything needed, so first start works offline
+//! on a machine with no Node.js: a Node.js runtime binary sits next to
+//! the gateway executable (`node`/`node.exe`, Tauri `externalBin`) and
+//! the `@urmatetech/tunl-sdk` `node_modules` tree is bundled as a
+//! resource (`ULG_TUNL_DIR` points at it; it is *copied* into the
+//! writable runtime directory, never executed or `npm install`ed in
+//! place — the install dir may be read-only, e.g. MSI/Program Files).
+//! Plain CLI builds without the bundle fall back to `node`/`npm` on
+//! PATH and a one-time `npm install` into the runtime directory.
+//!
+//! Failure handling: the sidecar's stdout protocol *and* stderr are
+//! captured (stderr tail is kept in state, appended to `tunl.log`, and
+//! exposed as `logTail` in the status payload), so the dashboard shows
+//! the real error instead of a bare "sidecar exited (exit code: 1)".
+//! Transient failures (network, early exit) auto-retry with capped
+//! backoff; non-retryable ones (missing/rejected token, missing Node)
+//! stop immediately with an actionable message.
 //!
 //! Verified `@urmatetech/tunl-sdk@0.1.0` API (npm registry metadata +
 //! package README, checked 22 Dec 2026):
@@ -53,6 +71,13 @@ pub const SDK_PACKAGE: &str = "@urmatetech/tunl-sdk";
 pub const SDK_VERSION: &str = "0.1.0";
 const READY_TIMEOUT: Duration = Duration::from_secs(60);
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(240);
+/// Automatic retries after a transient start failure / crash, with the
+/// backoff schedule below (seconds). Manual start resets the counter.
+const MAX_RETRIES: u32 = 5;
+const RETRY_BACKOFF_SECS: [u64; 5] = [2, 5, 15, 30, 60];
+/// Sidecar exit code for "token rejected by the edge" (see the sidecar
+/// script): retrying cannot fix it, the user must paste a valid token.
+const EXIT_TOKEN_REJECTED: i32 = 3;
 
 // ---------------------------------------------------------------- config
 
@@ -64,7 +89,12 @@ pub struct TunlConfig {
 }
 
 fn tunl_dir(home: &Path) -> PathBuf {
-    home.join("tunl")
+    // Always absolute: this path is handed to the sidecar child as
+    // TUNL_CWD while the child's working directory is the sidecar
+    // runtime dir. A relative path (the old Windows fallback when HOME
+    // was unset) resolved to a different place in the child and the
+    // SDK died writing `.env.local` there (ENOENT, exit code 1).
+    crate::config::absolutize(home.join("tunl"))
 }
 fn config_path(home: &Path) -> PathBuf {
     tunl_dir(home).join("config.json")
@@ -73,15 +103,37 @@ fn log_path(home: &Path) -> PathBuf {
     tunl_dir(home).join("tunl.log")
 }
 
-/// Directory holding the materialized sidecar (script + node_modules).
-/// `ULG_TUNL_DIR` overrides it for development (used as-is, not written).
+/// Writable runtime directory holding the materialized sidecar
+/// (script + node_modules). Always under the config home — never the
+/// install/resource directory, which may be read-only.
 fn sidecar_dir(home: &Path) -> PathBuf {
-    if let Ok(d) = std::env::var("ULG_TUNL_DIR") {
-        if !d.trim().is_empty() {
-            return PathBuf::from(d);
-        }
-    }
     tunl_dir(home).join("sidecar")
+}
+
+/// Bundled sidecar resources shipped with the desktop app
+/// (`ULG_TUNL_DIR`, set by the Tauri shell to `<resources>/services/tunl`).
+/// This is a *source* to copy from (script + vendored `node_modules`),
+/// never a directory to run or `npm install` in.
+fn bundled_tunl_dir() -> Option<PathBuf> {
+    std::env::var("ULG_TUNL_DIR")
+        .ok()
+        .filter(|d| !d.trim().is_empty())
+        .map(|d| crate::config::absolutize(PathBuf::from(d.trim())))
+        .filter(|d| d.join("tunl-sidecar.mjs").is_file())
+}
+
+/// True when the desktop bundle carries the vendored SDK, so no
+/// `npm install` (and no network) is needed on first start.
+fn sdk_bundled() -> bool {
+    bundled_tunl_dir()
+        .map(|d| {
+            d.join("node_modules")
+                .join("@urmatetech")
+                .join("tunl-sdk")
+                .join("package.json")
+                .is_file()
+        })
+        .unwrap_or(false)
 }
 
 fn ensure_private_dir(dir: &Path) -> Result<(), String> {
@@ -228,6 +280,18 @@ struct TunlState {
     started_at: Option<String>,
     last_error: Option<String>,
     restarts: u32,
+    /// Consecutive failed start attempts since the last ready/manual
+    /// start; drives the retry backoff and the MAX_RETRIES cap.
+    attempts: u32,
+    /// Last stderr lines from the sidecar (redacted), newest last.
+    /// Surfaced as `logTail` so the real failure is visible in the UI.
+    stderr_tail: Vec<String>,
+    /// Exit status of the most recent sidecar process, e.g. "exit code: 1".
+    exit_status: Option<String>,
+    /// True once the stdout reader thread hit EOF for the current
+    /// child; lets start-up wait for the real error event instead of
+    /// racing it and reporting a generic "sidecar exited".
+    reader_done: bool,
     /// True while the user wants the tunnel up; the supervisor restarts
     /// a crashed sidecar (same subdomain) while this holds.
     want_running: bool,
@@ -259,11 +323,14 @@ fn child_status() -> (bool, Option<u32>) {
                 st.url = None;
                 st.tunnel_id = None;
                 st.started_at = None;
+                // Record the status only — do NOT stamp a generic
+                // last_error here. The reader thread may still deliver
+                // the sidecar's real error event a moment later, and
+                // the generic message used to win that race and hide
+                // the actual cause from the dashboard.
+                st.exit_status = Some(status.to_string());
                 if st.phase == "running" || st.phase == "starting" {
                     st.phase = if st.want_running { "restarting" } else { "stopped" }.to_string();
-                    if st.want_running && st.last_error.is_none() {
-                        st.last_error = Some(format!("tunl sidecar exited ({status})"));
-                    }
                 }
                 (false, None)
             }
@@ -276,17 +343,73 @@ fn child_status() -> (bool, Option<u32>) {
 
 // ------------------------------------------------------------- node / npm
 
-fn node_bin() -> String {
-    std::env::var("ULG_NODE").ok().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| "node".into())
-}
-fn npm_bin() -> String {
-    std::env::var("ULG_NPM").ok().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| {
-        if cfg!(windows) { "npm.cmd".into() } else { "npm".into() }
-    })
+/// Node.js binary resolution, in order:
+/// 1. `$ULG_NODE` (explicit override, set by the desktop shell),
+/// 2. a bundled runtime next to this executable (`node`/`node.exe`,
+///    shipped as a Tauri `externalBin` in desktop builds — this is
+///    what makes Remote Link work on a clean Windows machine with no
+///    Node.js installed),
+/// 3. `node` on PATH (CLI builds).
+fn resolve_node_bin() -> PathBuf {
+    if let Ok(v) = std::env::var("ULG_NODE") {
+        if !v.trim().is_empty() {
+            return crate::config::absolutize(PathBuf::from(v.trim()));
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let bundled = dir.join(if cfg!(windows) { "node.exe" } else { "node" });
+            if bundled.is_file() {
+                return bundled;
+            }
+        }
+    }
+    PathBuf::from("node")
 }
 
-fn tool_version(bin: &str) -> Option<String> {
-    let out = Command::new(bin).arg("--version").stdin(Stdio::null()).output().ok()?;
+fn node_bin() -> PathBuf {
+    static CACHE: OnceLock<PathBuf> = OnceLock::new();
+    CACHE.get_or_init(resolve_node_bin).clone()
+}
+
+/// True when the resolved Node is the bundled runtime (not PATH).
+fn node_bundled() -> bool {
+    node_bin().is_absolute()
+}
+
+fn npm_bin() -> PathBuf {
+    if let Ok(v) = std::env::var("ULG_NPM") {
+        if !v.trim().is_empty() {
+            return crate::config::absolutize(PathBuf::from(v.trim()));
+        }
+    }
+    // npm shipped beside a real Node installation (the bundled runtime
+    // is a bare binary with no npm — but bundled builds also vendor
+    // the SDK, so npm is only a CLI-build fallback).
+    let node = node_bin();
+    if let Some(dir) = node.parent() {
+        let beside = dir.join(if cfg!(windows) { "npm.cmd" } else { "npm" });
+        if beside.is_file() {
+            return beside;
+        }
+    }
+    PathBuf::from(if cfg!(windows) { "npm.cmd" } else { "npm" })
+}
+
+/// Suppress the console window Windows would otherwise flash for every
+/// child process spawned by the GUI-subsystem desktop build.
+fn no_window(cmd: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    cmd
+}
+
+fn tool_version(bin: &Path) -> Option<String> {
+    let mut cmd = Command::new(bin);
+    let out = no_window(&mut cmd).arg("--version").stdin(Stdio::null()).output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -320,34 +443,57 @@ fn node_error() -> String {
              Install a current Node.js, or point ULG_NODE at one, then try again."
         ),
         None => "Node.js was not found, so the built-in tunl tunnel cannot start. \
-                 Install Node.js 20 or newer (which includes npm), or point ULG_NODE / \
-                 ULG_NPM at your installation, then try again."
+                 Desktop builds bundle a Node.js runtime — if you are running the \
+                 plain CLI build, install Node.js 20 or newer (which includes npm) \
+                 or point ULG_NODE / ULG_NPM at your installation, then try again."
             .to_string(),
     }
 }
 
-fn installed(home: &Path) -> bool {
-    sidecar_dir(home)
-        .join("node_modules")
+fn sdk_package_json(dir: &Path) -> PathBuf {
+    dir.join("node_modules")
         .join("@urmatetech")
         .join("tunl-sdk")
         .join("package.json")
-        .is_file()
 }
 
-/// Write the embedded sidecar files into the config home (skipped when
-/// ULG_TUNL_DIR points at a developer checkout used as-is).
+fn installed(home: &Path) -> bool {
+    sdk_package_json(&sidecar_dir(home)).is_file()
+}
+
+/// Version of the SDK present in a sidecar directory, if any.
+fn installed_sdk_version(dir: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(sdk_package_json(dir)).ok()?;
+    let v: Value = serde_json::from_str(&raw).ok()?;
+    v.get("version").and_then(|x| x.as_str()).map(|s| s.to_string())
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dst).map_err(|e| format!("{}: {e}", dst.display()))?;
+    for entry in std::fs::read_dir(src).map_err(|e| format!("{}: {e}", src.display()))? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        let kind = entry.file_type().map_err(|e| e.to_string())?;
+        if kind.is_dir() {
+            copy_dir_recursive(&from, &to)?;
+        } else if kind.is_file() {
+            std::fs::copy(&from, &to)
+                .map_err(|e| format!("copy {} -> {}: {e}", from.display(), to.display()))?;
+        }
+        // Symlinks are not expected in the vendored tree; skip them
+        // rather than following links out of the bundle.
+    }
+    Ok(())
+}
+
+/// Materialize the sidecar into the writable runtime directory under
+/// the config home: embedded script + package.json, plus the vendored
+/// `node_modules` copied from the desktop bundle when present (so no
+/// npm/network is needed). The bundle/resource directory itself is
+/// never written to or executed from.
 fn materialize_sidecar(home: &Path) -> Result<PathBuf, String> {
     let dir = sidecar_dir(home);
-    if std::env::var("ULG_TUNL_DIR").map(|v| !v.trim().is_empty()).unwrap_or(false) {
-        if !dir.join("tunl-sidecar.mjs").is_file() {
-            return Err(format!(
-                "ULG_TUNL_DIR={} does not contain tunl-sidecar.mjs.",
-                dir.display()
-            ));
-        }
-        return Ok(dir);
-    }
     ensure_private_dir(&tunl_dir(home))?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     for (name, contents) in [
@@ -360,10 +506,35 @@ fn materialize_sidecar(home: &Path) -> Result<PathBuf, String> {
             std::fs::write(&path, contents).map_err(|e| e.to_string())?;
         }
     }
+    if installed_sdk_version(&dir).as_deref() != Some(SDK_VERSION) {
+        if let Some(bundled) = bundled_tunl_dir() {
+            let src_modules = bundled.join("node_modules");
+            if src_modules.is_dir() {
+                append_log(
+                    home,
+                    &format!(
+                        "Copying bundled {SDK_PACKAGE}@{SDK_VERSION} from {} into {}",
+                        bundled.display(),
+                        dir.display()
+                    ),
+                );
+                // Replace any stale/partial tree so versions never mix.
+                let dst_modules = dir.join("node_modules");
+                if dst_modules.exists() {
+                    std::fs::remove_dir_all(&dst_modules).map_err(|e| e.to_string())?;
+                }
+                copy_dir_recursive(&src_modules, &dst_modules)?;
+            }
+        }
+    }
     Ok(dir)
 }
 
 fn append_log(home: &Path, line: &str) {
+    // Serialized: stdout reader, stderr reader, supervisor and start
+    // path all log concurrently and used to interleave mid-line.
+    static LOG_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    let _guard = LOG_LOCK.get_or_init(|| Mutex::new(())).lock();
     let _ = ensure_private_dir(&tunl_dir(home));
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log_path(home)) {
         let _ = writeln!(f, "[{}] {}", now_iso(), line);
@@ -403,7 +574,8 @@ fn install_dependencies(home: &Path, dir: &Path) -> Result<(), String> {
         .open(log_path(home))
         .map_err(|e| e.to_string())?;
     let log_err = log.try_clone().map_err(|e| e.to_string())?;
-    let mut child = Command::new(npm_bin())
+    let mut cmd = Command::new(npm_bin());
+    let mut child = no_window(&mut cmd)
         .args(["install", "--omit=dev", "--no-audit", "--no-fund", "--loglevel=error"])
         .current_dir(dir)
         .env_remove("TUNNEL_TOKEN")
@@ -413,8 +585,13 @@ fn install_dependencies(home: &Path, dir: &Path) -> Result<(), String> {
         .spawn()
         .map_err(|e| {
             format!(
-                "Could not run npm to install the tunl SDK: {e}. Install Node.js 20+ \
-                 (includes npm) or set ULG_NPM, then try again."
+                "Could not run npm ({}) to install the tunl SDK into {}: {e}. \
+                 Desktop builds bundle the SDK and need no npm; for the CLI \
+                 build install Node.js 20+ (includes npm) or set ULG_NPM, \
+                 then try again. Details: {}",
+                npm_bin().display(),
+                dir.display(),
+                log_path(home).display()
             )
         })?;
     let deadline = Instant::now() + INSTALL_TIMEOUT;
@@ -477,6 +654,8 @@ fn spawn_reader(home: PathBuf, stdout: std::process::ChildStdout, token: String)
                         .map(|t| t.to_string());
                     st.phase = "running".to_string();
                     st.last_error = None;
+                    st.attempts = 0;
+                    st.exit_status = None;
                     let shown = st.url.clone().unwrap_or_default();
                     drop(st);
                     append_log(&home, &format!("Tunnel ready: {shown}"));
@@ -505,7 +684,60 @@ fn spawn_reader(home: PathBuf, stdout: std::process::ChildStdout, token: String)
                 _ => append_log(&home, &line),
             }
         }
+        // EOF: the sidecar's stdout is closed. Start-up waits on this
+        // (briefly) so a real error event is never lost to a race with
+        // the process-exit check.
+        lock().reader_done = true;
     });
+}
+
+/// Reader thread for the sidecar's stderr: every line is redacted,
+/// appended to `tunl.log`, and kept in a small in-memory tail that the
+/// status payload exposes (`logTail`). Uncaught Node exceptions and
+/// SDK diagnostics land here — previously stderr went straight to the
+/// log file and the dashboard only ever saw "exit code: 1".
+fn spawn_stderr_reader(home: PathBuf, stderr: std::process::ChildStderr, token: String) {
+    std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines() {
+            let Ok(line) = line else { break };
+            let line = redact(line.trim(), &token);
+            if line.is_empty() {
+                continue;
+            }
+            append_log(&home, &format!("[stderr] {line}"));
+            let mut st = lock();
+            st.stderr_tail.push(line.chars().take(500).collect());
+            let excess = st.stderr_tail.len().saturating_sub(20);
+            if excess > 0 {
+                st.stderr_tail.drain(..excess);
+            }
+        }
+    });
+}
+
+/// Failures the supervisor must not retry: only the user can fix them
+/// (paste a valid token, install/point at Node). Everything else —
+/// network errors, early exits, SDK fetch failures — retries with
+/// backoff up to MAX_RETRIES.
+fn is_retryable(message: &str, exit_status: Option<&str>) -> bool {
+    if exit_status
+        .map(|s| s.contains(&format!("exit code: {EXIT_TOKEN_REJECTED}")))
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    let m = message.to_lowercase();
+    ![
+        "no tunl token",
+        "token was rejected",
+        "unauthorized",
+        "node.js was not found",
+        "too old for the built-in tunl tunnel",
+        "could not run npm",
+        "subdomain must be",
+    ]
+    .iter()
+    .any(|needle| m.contains(needle))
 }
 
 /// Blocking start: install if needed, spawn, wait for the ready event.
@@ -569,25 +801,30 @@ fn start_inner(home: &Path, port: u16) -> Result<(), String> {
             st.phase = "starting".to_string();
         }
         ensure_private_dir(&tunl_dir(home))?;
-        let log = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(log_path(home))
-            .map_err(|e| e.to_string())?;
-        let mut child = Command::new(node_bin())
+        let mut cmd = Command::new(node_bin());
+        let mut child = no_window(&mut cmd)
             .arg(dir.join("tunl-sidecar.mjs"))
             .current_dir(&dir)
             .env("TUNL_PORT", port.to_string())
             .env("TUNL_SUBDOMAIN", &subdomain)
+            // Absolute (tunl_dir absolutizes): the child runs with the
+            // sidecar runtime dir as cwd, so a relative TUNL_CWD would
+            // point somewhere else entirely in the child.
             .env("TUNL_CWD", tunl_dir(home))
             // Token via child environment only — never argv or logs.
             .env("TUNNEL_TOKEN", &token)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::from(log))
+            .stderr(Stdio::piped())
             .spawn()
-            .map_err(|e| format!("Could not start the tunl sidecar with {}: {e}", node_bin()))?;
+            .map_err(|e| {
+                format!(
+                    "Could not start the tunl sidecar with {}: {e}",
+                    node_bin().display()
+                )
+            })?;
         let stdout = child.stdout.take().expect("piped stdout");
+        let stderr = child.stderr.take().expect("piped stderr");
         let stdin = child.stdin.take();
         {
             let mut st = lock();
@@ -596,11 +833,19 @@ fn start_inner(home: &Path, port: u16) -> Result<(), String> {
             st.started_at = Some(now_iso());
             st.url = None;
             st.tunnel_id = None;
+            st.reader_done = false;
+            st.exit_status = None;
         }
         spawn_reader(home.to_path_buf(), stdout, token.clone());
+        spawn_stderr_reader(home.to_path_buf(), stderr, token.clone());
         append_log(
             home,
-            &format!("Starting tunnel https://{subdomain}.tunl.cloud -> http://127.0.0.1:{port}"),
+            &format!(
+                "Starting tunnel https://{subdomain}.tunl.cloud -> http://127.0.0.1:{port} \
+                 (node: {}, sidecar: {})",
+                node_bin().display(),
+                dir.display()
+            ),
         );
         // Wait for the ready event (or an early exit / error).
         let deadline = Instant::now() + READY_TIMEOUT;
@@ -617,13 +862,41 @@ fn start_inner(home: &Path, port: u16) -> Result<(), String> {
                 }
             }
             if !child_status().0 {
+                // Grace period: let the reader threads drain the
+                // child's final stdout/stderr so the error we report
+                // is the sidecar's real message, not a generic
+                // "exited (exit code: 1)".
+                let grace_deadline = Instant::now() + Duration::from_millis(1500);
+                loop {
+                    {
+                        let st = lock();
+                        if st.reader_done || st.last_error.is_some() {
+                            break;
+                        }
+                    }
+                    if Instant::now() >= grace_deadline {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                // One last reap so exit_status is recorded.
+                let _ = child_status();
                 let st = lock();
-                return Err(st.last_error.clone().unwrap_or_else(|| {
-                    format!(
-                        "tunl sidecar exited before the tunnel was ready. See {}.",
+                if let Some(e) = &st.last_error {
+                    return Err(e.clone());
+                }
+                if let Some(line) = st.stderr_tail.last() {
+                    return Err(format!(
+                        "tunl sidecar failed ({}): {line} — full log: {}",
+                        st.exit_status.as_deref().unwrap_or("exited"),
                         log_path(home).display()
-                    )
-                }));
+                    ));
+                }
+                return Err(format!(
+                    "tunl sidecar exited before the tunnel was ready ({}). See {}.",
+                    st.exit_status.as_deref().unwrap_or("no exit status"),
+                    log_path(home).display()
+                ));
             }
             if Instant::now() >= deadline {
                 stop_child();
@@ -637,15 +910,41 @@ fn start_inner(home: &Path, port: u16) -> Result<(), String> {
         }
     })();
     if let Err(e) = &result {
-        let mut st = lock();
-        if st.phase != "running" {
-            st.phase = "error".to_string();
-        }
-        st.last_error = Some(redact(e, &token));
-        // A failed explicit start does not keep retrying in the
-        // background; crash-restart only applies once it has run.
-        if st.restarts == 0 {
-            st.want_running = false;
+        let message = redact(e, &token);
+        let (retry, attempt) = {
+            let mut st = lock();
+            if st.phase == "running" {
+                (false, st.attempts)
+            } else if is_retryable(&message, st.exit_status.as_deref())
+                && st.attempts < MAX_RETRIES
+            {
+                // Transient failure: keep want_running and let the
+                // supervisor retry with backoff (same subdomain/URL).
+                st.phase = "restarting".to_string();
+                st.want_running = true;
+                st.last_error = Some(format!(
+                    "{message} — retrying automatically (attempt {} of {MAX_RETRIES})…",
+                    st.attempts + 1
+                ));
+                (true, st.attempts)
+            } else {
+                st.phase = "error".to_string();
+                st.want_running = false;
+                st.last_error = Some(message.clone());
+                (false, st.attempts)
+            }
+        };
+        if retry {
+            append_log(
+                home,
+                &format!(
+                    "tunl start failed (attempt {} of {MAX_RETRIES}): {message}",
+                    attempt + 1
+                ),
+            );
+            ensure_supervisor(home.to_path_buf(), port);
+        } else {
+            append_log(home, &format!("tunl start failed: {message}"));
         }
     }
     result
@@ -690,6 +989,7 @@ fn stop_inner() {
         st.want_running = false;
         st.phase = "stopped".to_string();
         st.last_error = None;
+        st.attempts = 0;
     }
     stop_child();
     lock().phase = "stopped".to_string();
@@ -705,9 +1005,9 @@ fn ensure_supervisor(home: PathBuf, port: u16) {
     }
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_secs(2));
-        let (want, phase, restarts) = {
+        let (want, phase, attempts) = {
             let st = lock();
-            (st.want_running, st.phase.clone(), st.restarts)
+            (st.want_running, st.phase.clone(), st.attempts)
         };
         if !want || phase == "installing" || phase == "starting" {
             continue;
@@ -715,32 +1015,77 @@ fn ensure_supervisor(home: PathBuf, port: u16) {
         if child_status().0 {
             continue;
         }
-        // Crashed (or never came up after having run): restart, same URL.
-        let backoff = [2u64, 5, 15, 30][(restarts as usize).min(3)];
+        // Non-retryable failure after having run (e.g. the edge
+        // rejected the token right after the SDK reported ready):
+        // stop instead of looping restarts the user cannot fix by
+        // waiting.
+        {
+            let st = lock();
+            let non_retryable = st
+                .last_error
+                .as_deref()
+                .map(|e| !is_retryable(e, st.exit_status.as_deref()))
+                .unwrap_or(false);
+            if non_retryable {
+                drop(st);
+                let mut st = lock();
+                st.want_running = false;
+                st.phase = "error".to_string();
+                continue;
+            }
+        }
+        if attempts >= MAX_RETRIES {
+            let mut st = lock();
+            st.want_running = false;
+            st.phase = "error".to_string();
+            if st.last_error.is_none() {
+                st.last_error = Some(format!(
+                    "tunl tunnel kept failing after {MAX_RETRIES} retries. See {}.",
+                    log_path(&home).display()
+                ));
+            }
+            continue;
+        }
+        // Crashed, or a transient start failure: restart with capped
+        // backoff, same persisted subdomain (identical public URL).
+        let backoff = RETRY_BACKOFF_SECS[(attempts as usize).min(RETRY_BACKOFF_SECS.len() - 1)];
         {
             let mut st = lock();
             st.phase = "restarting".to_string();
             st.restarts = st.restarts.saturating_add(1);
+            st.attempts = st.attempts.saturating_add(1);
+            if st.last_error.is_none() {
+                let detail = st
+                    .stderr_tail
+                    .last()
+                    .cloned()
+                    .unwrap_or_else(|| "no error output".to_string());
+                st.last_error = Some(format!(
+                    "tunl sidecar exited ({}): {detail} — retrying automatically \
+                     (attempt {} of {MAX_RETRIES})…",
+                    st.exit_status.as_deref().unwrap_or("exited"),
+                    st.attempts
+                ));
+            }
         }
         append_log(
             &home,
-            &format!("tunl sidecar down; restarting in {backoff}s with the same subdomain."),
+            &format!(
+                "tunl sidecar down; restarting in {backoff}s with the same subdomain \
+                 (attempt {} of {MAX_RETRIES}).",
+                attempts + 1
+            ),
         );
         std::thread::sleep(Duration::from_secs(backoff));
         if !lock().want_running {
             continue;
         }
         // start_inner refuses while phase is installing/starting only;
-        // reset so the restart attempt can proceed.
+        // reset so the restart attempt can proceed. Its failure path
+        // decides retry-vs-stop (token/Node problems stop at once).
         lock().phase = "stopped".to_string();
         if let Err(e) = start_inner(&home, port) {
             append_log(&home, &format!("tunl restart failed: {e}"));
-            // Keep want_running so the supervisor retries with backoff,
-            // unless the failure is a missing token / node (user action).
-            let cfg = load_config(&home);
-            if resolve_token(&cfg).0.is_empty() || !node_available() {
-                lock().want_running = false;
-            }
         }
     });
 }
@@ -871,6 +1216,18 @@ fn status_payload(state: &AppState) -> Value {
     );
     payload["configDir"] = json!(tunl_dir(&state.home).display().to_string());
     payload["logPath"] = json!(log_path(&state.home).display().to_string());
+    // Diagnostics for the dashboard: real sidecar stderr, which Node
+    // was resolved (bundled runtime vs PATH), and retry progress.
+    let (stderr_tail, attempts) = {
+        let st = lock();
+        (st.stderr_tail.clone(), st.attempts)
+    };
+    payload["logTail"] = json!(stderr_tail);
+    payload["nodePath"] = json!(node_bin().display().to_string());
+    payload["nodeBundled"] = json!(node_bundled());
+    payload["sdkBundled"] = json!(sdk_bundled());
+    payload["retryAttempt"] = json!(attempts);
+    payload["maxRetries"] = json!(MAX_RETRIES);
     payload
 }
 
@@ -897,6 +1254,9 @@ pub async fn api_start(State(state): State<Arc<AppState>>, bytes: Bytes) -> Resp
     if let Err(e) = save_config(&state.home, &cfg) {
         return error_response(500, &e);
     }
+    // A manual start is a fresh attempt budget, even after the
+    // automatic retries were exhausted.
+    lock().attempts = 0;
     let home = state.home.clone();
     let port = gateway_port(&state);
     match tokio::task::spawn_blocking(move || start_inner(&home, port)).await {
@@ -1089,6 +1449,64 @@ mod tests {
         assert_eq!(node_major("v22.1.0"), Some(22));
         assert_eq!(node_major("20.0.0"), Some(20));
         assert_eq!(node_major("garbage"), None);
+    }
+
+    #[test]
+    fn retry_classification() {
+        // Transient: retry with backoff.
+        assert!(is_retryable("fetch failed", Some("exit code: 1")));
+        assert!(is_retryable(
+            "tunl sidecar exited before the tunnel was ready (exit code: 1)",
+            Some("exit code: 1")
+        ));
+        // User-action only: never retry.
+        assert!(!is_retryable("No tunl token yet.", None));
+        assert!(!is_retryable(
+            "The tunl token was rejected by the edge (Unauthorized).",
+            Some("exit code: 3")
+        ));
+        assert!(!is_retryable("anything", Some("exit code: 3")));
+        assert!(!is_retryable("Node.js was not found, so…", None));
+    }
+
+    #[test]
+    fn tunl_paths_are_absolute_even_for_relative_home() {
+        // Regression: Windows desktop with HOME unset produced a
+        // relative home; TUNL_CWD then resolved differently in the
+        // sidecar child and the SDK died with ENOENT (exit code 1).
+        let rel = Path::new("./.urmate-gateway");
+        assert!(tunl_dir(rel).is_absolute());
+        assert!(sidecar_dir(rel).is_absolute());
+        assert!(log_path(rel).is_absolute());
+        assert!(!tunl_dir(rel).to_string_lossy().contains("/./"));
+    }
+
+    #[test]
+    fn materialize_copies_bundled_sdk_into_writable_home() {
+        let base = std::env::temp_dir().join(format!("ulg-tunl-bundle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let bundle = base.join("resources/services/tunl");
+        let sdk = bundle.join("node_modules/@urmatetech/tunl-sdk");
+        std::fs::create_dir_all(&sdk).unwrap();
+        std::fs::write(bundle.join("tunl-sidecar.mjs"), SIDECAR_MJS).unwrap();
+        std::fs::write(
+            sdk.join("package.json"),
+            format!("{{\"name\":\"{SDK_PACKAGE}\",\"version\":\"{SDK_VERSION}\"}}"),
+        )
+        .unwrap();
+        std::fs::write(sdk.join("index.js"), "export {}").unwrap();
+        let home = base.join("home");
+        std::env::set_var("ULG_TUNL_DIR", &bundle);
+        let result = materialize_sidecar(&home);
+        std::env::remove_var("ULG_TUNL_DIR");
+        let dir = result.unwrap();
+        assert_eq!(dir, sidecar_dir(&home));
+        assert!(installed(&home), "vendored SDK must land in the runtime dir");
+        assert_eq!(installed_sdk_version(&dir).as_deref(), Some(SDK_VERSION));
+        assert!(dir.join("tunl-sidecar.mjs").is_file());
+        // The bundle itself was not written to (no runtime files added).
+        assert!(!bundle.join("package.json").exists());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

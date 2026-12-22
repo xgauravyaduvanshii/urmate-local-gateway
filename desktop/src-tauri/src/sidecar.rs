@@ -62,6 +62,7 @@ pub fn start(app: &tauri::AppHandle) -> Result<SidecarHandle, String> {
     // externalBin sidecars land next to the app executable with the
     // target triple stripped (`ulg.exe` on Windows). Log what is
     // actually there so a missing/corrupt sidecar is obvious in the log.
+    let mut bundled_node: Option<std::path::PathBuf> = None;
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             let ulg = dir.join(if cfg!(windows) { "ulg.exe" } else { "ulg" });
@@ -70,13 +71,23 @@ pub fn start(app: &tauri::AppHandle) -> Result<SidecarHandle, String> {
             } else {
                 "ulg-helper"
             });
+            // Bundled Node.js runtime (externalBin "binaries/node"):
+            // the tunl sidecar needs Node >= 20 and a clean Windows
+            // machine has none — without this, Remote Link was dead
+            // on arrival there.
+            let node = dir.join(if cfg!(windows) { "node.exe" } else { "node" });
             crate::log::line(&format!(
-                "sidecar check: {} exists={} ; {} exists={}",
+                "sidecar check: {} exists={} ; {} exists={} ; {} exists={}",
                 ulg.display(),
                 ulg.is_file(),
                 helper.display(),
-                helper.is_file()
+                helper.is_file(),
+                node.display(),
+                node.is_file()
             ));
+            if node.is_file() {
+                bundled_node = Some(node);
+            }
         }
     }
     let mut command = app
@@ -85,6 +96,22 @@ pub fn start(app: &tauri::AppHandle) -> Result<SidecarHandle, String> {
         .map_err(|e| format!("sidecar lookup failed: {e}"))?
         .args(["start", "--port", "20200"])
         .env("ULG_DESKTOP_SHELL", "1");
+    // Point the gateway at the bundled Node runtime explicitly (it
+    // also self-discovers node next to its own executable, but the
+    // env var makes the wiring obvious in the log and immune to
+    // install-layout changes). ULG_TUNL_DIR below points at the
+    // bundled sidecar + vendored SDK resources, which the gateway
+    // copies into its writable config home — it never runs or
+    // npm-installs inside the (possibly read-only) install dir.
+    if let Some(node) = &bundled_node {
+        crate::log::line(&format!("sidecar env ULG_NODE={}", node.display()));
+        command = command.env("ULG_NODE", node.to_string_lossy().into_owned());
+    } else {
+        crate::log::line(
+            "sidecar env ULG_NODE: no bundled node runtime found; \
+             gateway will fall back to node on PATH",
+        );
+    }
     // Point the gateway at bundled resources when they are shipped
     // (bundle.resources). Without these the installed gateway cannot
     // find dashboard/dist, museai/ or services/tunl next to itself and

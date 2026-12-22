@@ -25,7 +25,10 @@
     // Poll while the SDK installs / the tunnel starts or restarts, so the
     // card flips to the live URL without a manual refresh.
     const timer = setInterval(() => {
-      if (tunl?.installing || tunl?.starting || tunlBusy === 'start') loadTunl();
+      // Also poll while running: the edge can reject the token a
+      // second after the SDK reports ready, and the card must flip
+      // to the real error instead of showing a dead URL as live.
+      if (tunl?.installing || tunl?.starting || tunl?.running || tunlBusy === 'start') loadTunl();
     }, 3000);
     return () => clearInterval(timer);
   });
@@ -106,7 +109,8 @@
     <div class="row"><div><h3>Built-in tunl tunnel</h3>
       <p class="sub">One click gives this gateway a stable public HTTPS URL
         (<code>https://&lt;subdomain&gt;.tunl.cloud</code>) — nothing to install or set up by hand.
-        The first start downloads the tunl SDK automatically; restarts keep the same URL.</p></div>
+        The desktop app bundles the Node.js runtime and tunl SDK; restarts keep the same URL,
+        and transient failures retry automatically.</p></div>
       <span class="pill {tunl?.running ? '' : 'grey'} right">
         {tunl?.running ? '● Tunnel live' : tunl?.installing ? '◌ Installing SDK…'
           : tunl?.starting ? '◌ Starting…' : '○ Tunnel off'}</span></div>
@@ -117,6 +121,12 @@
     {/if}
     {#if tunl?.lastError && !tunl.running}
       <div class="banner" style="margin-top:14px">⚠ <span>{tunl.lastError}</span></div>
+    {/if}
+    {#if tunl?.logTail?.length && !tunl.running}
+      <details style="margin-top:10px">
+        <summary class="muted small" style="cursor:pointer">Tunnel log (last {tunl.logTail.length} lines{tunl.logPath ? ` · ${tunl.logPath}` : ''})</summary>
+        <pre class="muted small" style="white-space:pre-wrap;word-break:break-word;margin-top:8px">{tunl.logTail.join('\n')}</pre>
+      </details>
     {/if}
 
     {#if tunl?.running && tunl.url}
@@ -143,7 +153,7 @@
         <input id="tunl-subdomain" bind:value={tunlSubdomain} placeholder="auto-generated on first start"/>
         <p class="muted small" style="margin-top:6px">
           {tunlSubdomain ? `https://${tunlSubdomain}.tunl.cloud` : 'Leave blank and one is generated and remembered.'}
-          {#if tunl && !tunl.installed} SDK not installed yet — first start installs it automatically.{/if}</p></div>
+          {#if tunl && !tunl.installed && !tunl.sdkBundled} SDK not installed yet — first start installs it automatically.{/if}</p></div>
     </div>
 
     <div class="row" style="margin-top:14px;gap:10px">

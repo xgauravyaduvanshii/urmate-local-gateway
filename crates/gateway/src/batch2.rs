@@ -63,6 +63,7 @@ pub struct Batch2State {
     pub telemetry_last: Mutex<Option<Value>>,
     pub lab_runs: Mutex<Vec<Value>>,
     pub generation: std::sync::atomic::AtomicU64,
+    pub update_progress: Mutex<Value>,
 }
 
 fn load_json_array(path: &FsPath) -> Vec<Value> {
@@ -93,6 +94,7 @@ impl Batch2State {
             telemetry_last: Mutex::new(None),
             lab_runs: Mutex::new(Vec::new()),
             generation: std::sync::atomic::AtomicU64::new(1),
+            update_progress: Mutex::new(update_progress_default()),
         }
     }
     pub fn bump_generation(&self) -> u64 {
@@ -951,6 +953,591 @@ pub fn build_info() -> Value {
     })
 }
 
+// ------------------------------------------------ self-update (check/download/apply/restart)
+//
+// Flow: GET /api/update/check asks GitHub Releases (channel-aware) and picks
+// the asset matching this OS/arch plus its checksum asset (SHA256SUMS when
+// published, else the per-asset "<asset>.sha256"). POST
+// /api/update/download-apply runs in the background: download -> verify
+// SHA-256 (fail closed when no checksum is published) -> extract the ulg
+// binary from the archive -> atomic swap via apply_update_from_file (which
+// backs up binary+config first) -> rollback on failure. Progress is polled
+// via GET /api/update/progress. POST /api/update/restart spawns the (new)
+// binary with the original args and exits; dev builds refuse unless forced.
+// ULG_DISABLE_SELF_UPDATE=1 disables download-apply + restart.
+// ULG_UPDATE_API_BASE overrides the GitHub API base (mirrors/tests);
+// ULG_UPDATE_ALLOW_CUSTOM_URL=1 additionally allows {downloadUrl,checksumUrl,
+// target} overrides in download-apply (local mock testing only).
+
+pub const UPDATE_REPO: &str = "xgauravyaduvanshii/urmate-local-gateway";
+const UPDATE_MAX_BYTES: u64 = 500 * 1024 * 1024;
+
+pub fn update_progress_default() -> Value {
+    json!({"stage": "idle", "percent": 0, "version": Value::Null,
+           "currentVersion": VERSION, "error": Value::Null, "running": false,
+           "startedAt": Value::Null, "finishedAt": Value::Null, "result": Value::Null})
+}
+
+fn set_update_progress(state: &AppState, patch: Value) {
+    if let Ok(mut slot) = state.batch2.update_progress.lock() {
+        if let (Some(obj), Some(p)) = (slot.as_object_mut(), patch.as_object()) {
+            for (k, v) in p { obj.insert(k.clone(), v.clone()); }
+        }
+    }
+}
+fn get_update_progress(state: &AppState) -> Value {
+    state.batch2.update_progress.lock().map(|s| s.clone())
+        .unwrap_or_else(|_| update_progress_default())
+}
+
+/// "v0.3.0" / "0.3.0-beta.1" -> ([0,3,0], Some("beta.1"))
+pub fn parse_version(raw: &str) -> (Vec<u64>, Option<String>) {
+    let s = raw.trim().trim_start_matches('v').trim_start_matches('V');
+    let (core, pre) = match s.split_once('-') {
+        Some((c, p)) => (c, Some(p.to_string())),
+        None => (s, None),
+    };
+    let nums = core.split('.')
+        .map(|p| p.chars().take_while(|c| c.is_ascii_digit()).collect::<String>()
+            .parse::<u64>().unwrap_or(0))
+        .collect();
+    (nums, pre)
+}
+
+/// True when `latest` is a strictly newer version than `current`.
+pub fn version_gt(latest: &str, current: &str) -> bool {
+    let (a, a_pre) = parse_version(latest);
+    let (b, b_pre) = parse_version(current);
+    for i in 0..a.len().max(b.len()) {
+        let (x, y) = (a.get(i).copied().unwrap_or(0), b.get(i).copied().unwrap_or(0));
+        if x != y { return x > y; }
+    }
+    match (a_pre, b_pre) {
+        (None, Some(_)) => true,        // release > prerelease of same core
+        (Some(_), None) => false,
+        (Some(x), Some(y)) => x > y,
+        (None, None) => false,
+    }
+}
+
+/// Release target triple for an OS/arch pair, matching release.yml assets
+/// (urmate-local-gateway-v<ver>-<triple>.tar.gz).
+pub fn update_target_triple(os: &str, arch: &str) -> Option<&'static str> {
+    match (os, arch) {
+        ("linux", "x86_64") => Some("x86_64-unknown-linux-gnu"),
+        ("linux", "aarch64") => Some("aarch64-unknown-linux-gnu"),
+        ("macos", "aarch64") => Some("aarch64-apple-darwin"),
+        ("macos", "x86_64") => Some("x86_64-apple-darwin"),
+        ("windows", "x86_64") => Some("x86_64-pc-windows-msvc"),
+        _ => None,
+    }
+}
+
+/// Pick the release for a channel from a GitHub releases list (newest first)
+/// or a single release object (the /releases/latest shape).
+pub fn pick_release(data: &Value, channel: &str) -> Option<Value> {
+    let list: Vec<Value> = if let Some(arr) = data.as_array() {
+        arr.clone()
+    } else if data.get("tag_name").is_some() {
+        vec![data.clone()]
+    } else {
+        return None;
+    };
+    let usable: Vec<&Value> = list.iter()
+        .filter(|r| !r["draft"].as_bool().unwrap_or(false))
+        .collect();
+    match channel {
+        "nightly" => usable.iter()
+            .find(|r| r["tag_name"].as_str().unwrap_or("").to_lowercase().contains("nightly"))
+            .or_else(|| usable.first())
+            .map(|r| (*r).clone()),
+        "beta" => usable.first().map(|r| (*r).clone()),
+        _ => usable.iter()
+            .find(|r| !r["prerelease"].as_bool().unwrap_or(false))
+            .or_else(|| usable.first())
+            .map(|r| (*r).clone()),
+    }
+}
+
+fn is_checksum_name(name: &str) -> bool {
+    let n = name.to_lowercase();
+    n == "sha256sums" || n == "sha256sums.txt" || n.ends_with(".sha256") || n.ends_with(".sig")
+}
+
+/// Pick the downloadable gateway asset for this OS/arch from a release.
+/// Excludes desktop installers/companions and checksum/signature files.
+pub fn pick_update_asset(release: &Value, os: &str, arch: &str) -> Option<Value> {
+    let triple = update_target_triple(os, arch)?;
+    let assets = release["assets"].as_array()?;
+    let mut candidates: Vec<&Value> = assets.iter().filter(|a| {
+        let name = a["name"].as_str().unwrap_or("");
+        let n = name.to_lowercase();
+        n.contains(triple)
+            && !is_checksum_name(name)
+            && !n.ends_with(".app.tar.gz")
+            && !["setup", "installer", "companion", "desktop", ".dmg", ".msi",
+                 ".deb", ".rpm", ".appimage", ".pkg"]
+                .iter().any(|bad| n.contains(bad))
+    }).collect();
+    // Prefer archives (release.yml ships .tar.gz), then a raw binary.
+    candidates.sort_by_key(|a| {
+        let n = a["name"].as_str().unwrap_or("").to_lowercase();
+        if n.ends_with(".tar.gz") || n.ends_with(".tgz") { 0 }
+        else if n.ends_with(".zip") { 1 } else { 2 }
+    });
+    candidates.first().map(|a| (*a).clone())
+}
+
+/// Checksum asset for `asset_name`: a SHA256SUMS manifest when published,
+/// else the per-asset "<asset>.sha256" file release.yml attaches.
+pub fn pick_checksum_asset(release: &Value, asset_name: &str) -> Option<Value> {
+    let assets = release["assets"].as_array()?;
+    let by_name = |want: &str| assets.iter()
+        .find(|a| a["name"].as_str().unwrap_or("").eq_ignore_ascii_case(want))
+        .cloned();
+    by_name("SHA256SUMS")
+        .or_else(|| by_name("SHA256SUMS.txt"))
+        .or_else(|| by_name(&format!("{asset_name}.sha256")))
+}
+
+/// Expected hex digest for `asset_name` from SHA256SUMS / .sha256 content.
+/// Handles "hash  name", "hash *name", "./name", and a bare single hash.
+pub fn parse_sha256sums(text: &str, asset_name: &str) -> Option<String> {
+    let is_hash = |s: &str| s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit());
+    let mut bare: Option<String> = None;
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(hash) = parts.next() else { continue };
+        if !is_hash(hash) { continue; }
+        match parts.next() {
+            None => bare = Some(hash.to_lowercase()),
+            Some(name) => {
+                let name = name.trim_start_matches('*').trim_start_matches("./");
+                let base = name.rsplit('/').next().unwrap_or(name);
+                if base.eq_ignore_ascii_case(asset_name) {
+                    return Some(hash.to_lowercase());
+                }
+            }
+        }
+    }
+    bare
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String { hex_bytes(&sha256(bytes)) }
+
+/// Extract the ulg binary from a downloaded asset into `dest_dir`.
+/// .tar.gz/.tgz/.zip go through the system `tar` (bsdtar also reads zip);
+/// anything else is treated as a raw binary. Archive entries with absolute
+/// or parent-escaping paths are rejected before extraction.
+pub fn extract_update_binary(asset: &FsPath, dest_dir: &FsPath) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(dest_dir).map_err(|e| e.to_string())?;
+    let name = asset.file_name().map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let is_archive = name.ends_with(".tar.gz") || name.ends_with(".tgz")
+        || name.ends_with(".tar") || name.ends_with(".zip");
+    if !is_archive {
+        let out = dest_dir.join(if cfg!(windows) { "ulg.exe" } else { "ulg" });
+        std::fs::copy(asset, &out).map_err(|e| e.to_string())?;
+        return Ok(out);
+    }
+    let list = std::process::Command::new("tar")
+        .arg("-tf").arg(asset).output()
+        .map_err(|e| format!("cannot run tar to inspect update archive: {e}"))?;
+    if !list.status.success() {
+        return Err(format!("update archive is unreadable: {}",
+            String::from_utf8_lossy(&list.stderr).trim()));
+    }
+    for entry in String::from_utf8_lossy(&list.stdout).lines() {
+        let e = entry.trim();
+        if e.starts_with('/') || e.starts_with('\\')
+            || e.split('/').any(|seg| seg == "..") {
+            return Err(format!("update archive contains unsafe path: {e}"));
+        }
+    }
+    let extract = std::process::Command::new("tar")
+        .arg("-xf").arg(asset).arg("-C").arg(dest_dir).output()
+        .map_err(|e| format!("cannot run tar to extract update archive: {e}"))?;
+    if !extract.status.success() {
+        return Err(format!("update archive extraction failed: {}",
+            String::from_utf8_lossy(&extract.stderr).trim()));
+    }
+    fn find_binary(dir: &FsPath, depth: usize) -> Option<PathBuf> {
+        if depth > 4 { return None; }
+        let mut fallback = None;
+        for entry in std::fs::read_dir(dir).ok()?.flatten() {
+            let path = entry.path();
+            let fname = entry.file_name().to_string_lossy().to_lowercase();
+            if path.is_dir() {
+                if let Some(found) = find_binary(&path, depth + 1) { return Some(found); }
+            } else if fname == "ulg" || fname == "ulg.exe" {
+                return Some(path);
+            } else if fname.starts_with("ulg-") && !fname.contains('.') {
+                fallback = Some(path);
+            }
+        }
+        fallback
+    }
+    find_binary(dest_dir, 0)
+        .ok_or_else(|| "update archive does not contain an ulg binary".to_string())
+}
+
+fn update_api_base() -> String {
+    std::env::var("ULG_UPDATE_API_BASE").ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| format!("https://api.github.com/repos/{UPDATE_REPO}"))
+}
+
+fn self_update_disabled() -> bool {
+    std::env::var("ULG_DISABLE_SELF_UPDATE").map(|v| v == "1").unwrap_or(false)
+}
+fn custom_update_url_allowed() -> bool {
+    std::env::var("ULG_UPDATE_ALLOW_CUSTOM_URL").map(|v| v == "1").unwrap_or(false)
+}
+
+async fn fetch_release(client: &reqwest::Client, channel: &str)
+    -> Result<Option<Value>, String>
+{
+    let base = update_api_base();
+    let url = if channel == "stable" && std::env::var("ULG_UPDATE_API_BASE").is_err() {
+        format!("{base}/releases/latest")
+    } else {
+        format!("{base}/releases?per_page=20")
+    };
+    let resp = tokio::time::timeout(Duration::from_secs(15),
+        client.get(&url)
+            .header("user-agent", "ulg-update-check")
+            .header("accept", "application/vnd.github+json")
+            .send())
+        .await.map_err(|_| "update check timed out".to_string())?
+        .map_err(|e| format!("update check failed: {e}"))?;
+    let status = resp.status().as_u16();
+    if status == 404 { return Ok(None); }
+    if !(200..300).contains(&status) {
+        return Err(format!("GitHub API returned HTTP {status}"));
+    }
+    let data: Value = resp.json().await
+        .map_err(|e| format!("update check: bad GitHub response: {e}"))?;
+    Ok(pick_release(&data, channel))
+}
+
+/// Shared check payload for GET /api/update/check and download-apply.
+pub async fn update_check_value(state: &AppState, channel: &str)
+    -> Result<Value, String>
+{
+    let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
+    let base = json!({
+        "current": VERSION, "channel": channel, "repo": UPDATE_REPO,
+        "os": os, "arch": arch,
+        "target": update_target_triple(os, arch),
+        "selfUpdateDisabled": self_update_disabled(),
+    });
+    let Some(release) = fetch_release(&state.client, channel).await? else {
+        let mut out = base;
+        out["latest"] = Value::Null;
+        out["updateAvailable"] = json!(false);
+        out["note"] = json!("no GitHub releases published yet");
+        return Ok(out);
+    };
+    let latest = release["tag_name"].as_str().unwrap_or("")
+        .trim_start_matches('v').to_string();
+    let asset = pick_update_asset(&release, os, arch);
+    let checksum = asset.as_ref().and_then(|a| {
+        pick_checksum_asset(&release, a["name"].as_str().unwrap_or(""))
+    });
+    let asset_json = |a: &Value| json!({
+        "name": a["name"], "size": a["size"],
+        "url": a["browser_download_url"],
+    });
+    let mut out = base;
+    out["latest"] = json!(latest);
+    out["updateAvailable"] = json!(version_gt(&latest, VERSION));
+    out["prerelease"] = release["prerelease"].clone();
+    out["releaseUrl"] = release["html_url"].clone();
+    out["publishedAt"] = release["published_at"].clone();
+    out["asset"] = asset.as_ref().map(asset_json).unwrap_or(Value::Null);
+    out["checksumAsset"] = checksum.as_ref().map(asset_json).unwrap_or(Value::Null);
+    if asset.is_none() {
+        out["note"] = json!(format!(
+            "no release asset matches this platform ({os}/{arch})"));
+    } else if checksum.is_none() {
+        out["note"] = json!(
+            "release publishes no SHA256SUMS/.sha256 for this asset; download-apply will refuse");
+    }
+    Ok(out)
+}
+
+fn channel_from(state: &AppState, body: &Value, query: Option<&str>) -> String {
+    let pick = query.map(|s| s.to_string())
+        .or_else(|| body.get("channel").and_then(|v| v.as_str()).map(|s| s.to_string()))
+        .unwrap_or_else(|| state.with_inner(|inner| {
+            inner.cfg.update.get("channel").and_then(|v| v.as_str())
+                .unwrap_or("stable").to_string()
+        }));
+    if ["stable", "beta", "nightly"].contains(&pick.as_str()) { pick }
+    else { "stable".to_string() }
+}
+
+pub async fn update_check_handler(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let channel = channel_from(&state, &json!({}), q.get("channel").map(|s| s.as_str()));
+    match update_check_value(&state, &channel).await {
+        Ok(v) => json_response(200, v),
+        Err(e) => error_response(502, &e),
+    }
+}
+
+pub async fn update_progress_handler(State(state): State<Arc<AppState>>) -> Response {
+    json_response(200, get_update_progress(&state))
+}
+
+/// Background download -> verify -> extract -> swap, updating progress.
+/// Any failure after the swap attempt triggers a rollback to the backup
+/// apply_update_from_file just made.
+async fn run_download_apply(state: Arc<AppState>, body: Value) {
+    let fail = |state: &AppState, stage: &str, msg: String| {
+        set_update_progress(state, json!({
+            "stage": "error", "running": false, "error": msg,
+            "failedStage": stage, "finishedAt": now_iso(),
+        }));
+    };
+    set_update_progress(&state, json!({
+        "stage": "checking", "percent": 2, "running": true, "error": Value::Null,
+        "failedStage": Value::Null, "result": Value::Null,
+        "startedAt": now_iso(), "finishedAt": Value::Null, "note": Value::Null,
+        "currentVersion": VERSION,
+    }));
+    // Resolve what to download: a custom URL (mock tests, opt-in env) or the
+    // channel's latest GitHub release asset for this platform.
+    let custom = custom_update_url_allowed()
+        && body.get("downloadUrl").and_then(|v| v.as_str()).is_some();
+    let (version, asset_name, asset_url, checksum_url) = if custom {
+        let url = body["downloadUrl"].as_str().unwrap_or("").to_string();
+        let name = body.get("assetName").and_then(|v| v.as_str()).map(|s| s.to_string())
+            .unwrap_or_else(|| url.rsplit('/').next().unwrap_or("ulg-update").to_string());
+        (body.get("version").and_then(|v| v.as_str()).unwrap_or("custom").to_string(),
+         name, url,
+         body.get("checksumUrl").and_then(|v| v.as_str()).map(|s| s.to_string()))
+    } else {
+        let channel = channel_from(&state, &body, None);
+        let check = match update_check_value(&state, &channel).await {
+            Ok(v) => v,
+            Err(e) => return fail(&state, "checking", e),
+        };
+        let latest = check["latest"].as_str().unwrap_or("").to_string();
+        if latest.is_empty() || !check["updateAvailable"].as_bool().unwrap_or(false) {
+            return fail(&state, "checking", format!(
+                "no update available on channel {channel} (current v{VERSION}, latest {})",
+                if latest.is_empty() { "none".into() } else { format!("v{latest}") }));
+        }
+        let (Some(name), Some(url)) = (
+            check["asset"]["name"].as_str().map(|s| s.to_string()),
+            check["asset"]["url"].as_str().map(|s| s.to_string()),
+        ) else {
+            return fail(&state, "checking",
+                check["note"].as_str().unwrap_or("no matching release asset").to_string());
+        };
+        (latest, name, url,
+         check["checksumAsset"]["url"].as_str().map(|s| s.to_string()))
+    };
+    set_update_progress(&state, json!({"version": version, "asset": asset_name}));
+    let Some(checksum_url) = checksum_url else {
+        return fail(&state, "verifying",
+            "release publishes no SHA256SUMS/.sha256 checksum; refusing unverified update".into());
+    };
+    // Download (streamed, percent from Content-Length when known).
+    set_update_progress(&state, json!({"stage": "downloading", "percent": 5}));
+    let work = state.home.join("updates").join(format!("{}-{}", now_unix(), random_hex(3)));
+    if let Err(e) = std::fs::create_dir_all(&work) {
+        return fail(&state, "downloading", e.to_string());
+    }
+    let safe_name: String = asset_name.chars()
+        .map(|c| if c.is_ascii_alphanumeric() || "._-".contains(c) { c } else { '_' })
+        .collect();
+    let asset_path = work.join(&safe_name);
+    let download = async {
+        let mut resp = state.client.get(&asset_url)
+            .header("user-agent", "ulg-update")
+            .send().await.map_err(|e| format!("download failed: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("download failed: HTTP {}", resp.status().as_u16()));
+        }
+        let total = resp.content_length().unwrap_or(0);
+        if total > UPDATE_MAX_BYTES {
+            return Err(format!("update asset too large ({total} bytes)"));
+        }
+        let mut bytes: Vec<u8> = Vec::new();
+        while let Some(chunk) = resp.chunk().await
+            .map_err(|e| format!("download failed: {e}"))? {
+            bytes.extend_from_slice(&chunk);
+            if bytes.len() as u64 > UPDATE_MAX_BYTES {
+                return Err("update asset too large".to_string());
+            }
+            if total > 0 {
+                let pct = 5 + (bytes.len() as u64 * 60 / total) as u64;
+                set_update_progress(&state, json!({
+                    "percent": pct.min(65), "downloadedBytes": bytes.len(),
+                    "totalBytes": total,
+                }));
+            }
+        }
+        std::fs::write(&asset_path, &bytes).map_err(|e| e.to_string())?;
+        Ok::<Vec<u8>, String>(bytes)
+    }.await;
+    let bytes = match download {
+        Ok(b) => b,
+        Err(e) => return fail(&state, "downloading", e),
+    };
+    // Verify SHA-256 against the checksum asset (fail closed).
+    set_update_progress(&state, json!({"stage": "verifying", "percent": 70}));
+    let sums = match state.client.get(&checksum_url)
+        .header("user-agent", "ulg-update").send().await {
+        Ok(resp) if resp.status().is_success() => match resp.text().await {
+            Ok(t) => t,
+            Err(e) => return fail(&state, "verifying", format!("checksum download failed: {e}")),
+        },
+        Ok(resp) => return fail(&state, "verifying",
+            format!("checksum download failed: HTTP {}", resp.status().as_u16())),
+        Err(e) => return fail(&state, "verifying", format!("checksum download failed: {e}")),
+    };
+    let Some(expected) = parse_sha256sums(&sums, &asset_name) else {
+        return fail(&state, "verifying",
+            format!("checksum file has no entry for {asset_name}"));
+    };
+    let actual = sha256_hex(&bytes);
+    if !timing_safe_eq(&actual, &expected) {
+        return fail(&state, "verifying", format!(
+            "SHA-256 mismatch for {asset_name}: expected {expected}, got {actual}"));
+    }
+    set_update_progress(&state, json!({"sha256": actual, "percent": 78}));
+    // Extract + atomic swap (backup inside apply_update_from_file).
+    set_update_progress(&state, json!({"stage": "extracting", "percent": 85}));
+    let binary = match extract_update_binary(&asset_path, &work.join("extracted")) {
+        Ok(b) => b,
+        Err(e) => return fail(&state, "extracting", e),
+    };
+    set_update_progress(&state, json!({"stage": "applying", "percent": 92}));
+    let target = if custom {
+        body.get("target").and_then(|v| v.as_str()).map(PathBuf::from)
+            .unwrap_or_else(|| std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ulg")))
+    } else {
+        std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ulg"))
+    };
+    match apply_update_from_file(&state.home, &binary, &target) {
+        Ok(result) => {
+            let mut done = json!({
+                "stage": "done", "percent": 100, "running": false,
+                "finishedAt": now_iso(), "result": result,
+                "note": "Update applied. Restart the gateway to run the new binary.",
+            });
+            if body.get("restart").and_then(|v| v.as_bool()).unwrap_or(false) {
+                let force = body.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+                match spawn_restart(&state, force) {
+                    Ok(()) => { done["stage"] = json!("restarting"); }
+                    Err(e) => { done["restartError"] = json!(e); }
+                }
+            }
+            set_update_progress(&state, done);
+        }
+        Err(e) => {
+            // Swap failed partway: restore the backup it just made.
+            let rolled = rollback_update(&state.home, &target);
+            set_update_progress(&state, json!({
+                "stage": "error", "running": false, "failedStage": "applying",
+                "error": format!("apply failed: {e}"),
+                "rolledBack": rolled.is_ok(),
+                "rollbackError": rolled.err(),
+                "finishedAt": now_iso(),
+            }));
+        }
+    }
+}
+
+pub async fn update_download_apply(
+    State(state): State<Arc<AppState>>, bytes: Bytes,
+) -> Response {
+    if self_update_disabled() {
+        return error_response(403,
+            "self-update disabled (ULG_DISABLE_SELF_UPDATE=1)");
+    }
+    if get_update_progress(&state)["running"].as_bool().unwrap_or(false) {
+        return error_response(409, "an update is already in progress");
+    }
+    let body = parse_body(&bytes).unwrap_or(json!({}));
+    let state2 = state.clone();
+    tokio::spawn(async move { run_download_apply(state2, body).await });
+    json_response(202, json!({
+        "ok": true, "started": true,
+        "progress": "GET /api/update/progress",
+    }))
+}
+
+/// True for cargo dev builds (debug profile or a target/ path), where
+/// replacing/restarting the binary would fight the developer's workflow.
+pub fn is_dev_build(exe: &FsPath) -> bool {
+    if cfg!(debug_assertions) { return true; }
+    let p = exe.to_string_lossy().replace('\\', "/");
+    p.contains("/target/debug/") || p.contains("/target/release/")
+}
+
+/// Spawn the current executable with the original args (minus --open),
+/// wait for this process to release the port via ULG_RESTART_WAIT, then
+/// exit. The new process polls /healthz until the old one is gone.
+pub fn spawn_restart(state: &AppState, force: bool) -> Result<(), String> {
+    if self_update_disabled() {
+        return Err("self-update disabled (ULG_DISABLE_SELF_UPDATE=1)".into());
+    }
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    if is_dev_build(&exe) && !force {
+        return Err(format!(
+            "refusing to restart a dev build ({}) without force:true; restart manually",
+            exe.display()));
+    }
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1)
+        .filter(|a| a != "--open").collect();
+    let log_path = state.home.join("update-restart.log");
+    let log = std::fs::OpenOptions::new().create(true).append(true)
+        .open(&log_path).ok();
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.args(&args)
+        .env("ULG_RESTART_WAIT", "1")
+        .stdin(std::process::Stdio::null())
+        .stdout(log.as_ref().and_then(|f| f.try_clone().ok())
+            .map(std::process::Stdio::from).unwrap_or_else(std::process::Stdio::null))
+        .stderr(log.map(std::process::Stdio::from)
+            .unwrap_or_else(std::process::Stdio::null));
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0000_0200); // CREATE_NEW_PROCESS_GROUP
+    }
+    cmd.spawn().map_err(|e| format!("cannot spawn new gateway process: {e}"))?;
+    // Give the HTTP response time to flush, then exit and free the port.
+    tokio::spawn(async {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        std::process::exit(0);
+    });
+    Ok(())
+}
+
+pub async fn update_restart(State(state): State<Arc<AppState>>, bytes: Bytes) -> Response {
+    let body = parse_body(&bytes).unwrap_or(json!({}));
+    let force = body.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+    match spawn_restart(&state, force) {
+        Ok(()) => json_response(200, json!({
+            "ok": true, "restarting": true, "version": VERSION,
+            "note": "Gateway is restarting; poll /healthz until it answers.",
+        })),
+        Err(e) => error_response(409, &e),
+    }
+}
+
 // ------------------------------------------------ bridge handlers
 
 fn user_home_from(body: &Value) -> PathBuf {
@@ -1664,6 +2251,12 @@ pub async fn update_status(State(state): State<Arc<AppState>>) -> Response {
         json_response(200, json!({
             "version": VERSION, "channel": channel,
             "channels": ["stable", "beta", "nightly"], "backups": backups,
+            "repo": UPDATE_REPO, "os": std::env::consts::OS, "arch": std::env::consts::ARCH,
+            "target": update_target_triple(std::env::consts::OS, std::env::consts::ARCH),
+            "check": "GET /api/update/check",
+            "downloadApply": "POST /api/update/download-apply",
+            "progress": "GET /api/update/progress",
+            "restart": "POST /api/update/restart",
             "apply": "POST /api/update/apply {path: \"/local/path/to/ulg\"}",
             "rollback": "POST /api/update/rollback",
         }))
@@ -1789,6 +2382,86 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "new-binary");
         rollback_update(&root, &target).unwrap();
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "old-binary");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn update_version_compare() {
+        assert!(version_gt("v0.3.0", "0.1.0"));
+        assert!(version_gt("0.3.1", "0.3.0"));
+        assert!(!version_gt("0.3.0", "0.3.0"));
+        assert!(!version_gt("0.2.9", "0.3.0"));
+        assert!(version_gt("0.3.0", "0.3.0-beta.1"));
+        assert!(!version_gt("0.3.0-beta.1", "0.3.0"));
+        assert!(version_gt("1.0.0", "0.9.9"));
+    }
+    #[test]
+    fn update_asset_and_checksum_pick() {
+        let release = json!({"tag_name": "v0.4.0", "assets": [
+            {"name": "urmate-local-gateway-v0.4.0-aarch64-apple-darwin.tar.gz", "browser_download_url": "u1"},
+            {"name": "urmate-local-gateway-v0.4.0-x86_64-unknown-linux-gnu.tar.gz", "browser_download_url": "u2", "size": 42},
+            {"name": "urmate-local-gateway-v0.4.0-x86_64-unknown-linux-gnu.tar.gz.sha256", "browser_download_url": "u3"},
+            {"name": "Urmate-Local-Gateway-x86_64-unknown-linux-gnu-desktop.tar.gz", "browser_download_url": "u4"},
+            {"name": "SHA256SUMS", "browser_download_url": "u5"},
+        ]});
+        let asset = pick_update_asset(&release, "linux", "x86_64").unwrap();
+        assert_eq!(asset["browser_download_url"], "u2");
+        // SHA256SUMS manifest wins over the per-asset .sha256.
+        let sums = pick_checksum_asset(&release, asset["name"].as_str().unwrap()).unwrap();
+        assert_eq!(sums["browser_download_url"], "u5");
+        assert!(pick_update_asset(&release, "windows", "aarch64").is_none());
+        // Real v0.3.1 shape: desktop installers only -> no gateway asset
+        // may be picked (self-update reports "no matching asset" instead).
+        let desktop_only = json!({"tag_name": "v0.3.1", "assets": [
+            {"name": "SHA256SUMS.txt"}, {"name": "urmate-museai-cookie-sync-v3.3.0.zip"},
+            {"name": "Urmate.Local.Gateway_0.3.1_amd64.AppImage"},
+            {"name": "Urmate.Local.Gateway_0.3.1_x64-setup.exe"},
+            {"name": "UrmateGatewayCompanion-macos.zip"},
+        ]});
+        assert!(pick_update_asset(&desktop_only, "linux", "x86_64").is_none());
+        assert!(pick_update_asset(&desktop_only, "windows", "x86_64").is_none());
+        let hash = "a".repeat(64);
+        let text = format!("{hash}  ./urmate-local-gateway-v0.4.0-x86_64-unknown-linux-gnu.tar.gz\n{}  other.tar.gz\n", "b".repeat(64));
+        assert_eq!(parse_sha256sums(&text, "urmate-local-gateway-v0.4.0-x86_64-unknown-linux-gnu.tar.gz").unwrap(), hash);
+        assert_eq!(parse_sha256sums(&format!("{hash}  *file.tar.gz"), "file.tar.gz").unwrap(), hash);
+        assert_eq!(parse_sha256sums(&hash, "anything.tar.gz").unwrap(), hash);
+        assert!(parse_sha256sums("not a checksum", "x.tar.gz").is_none());
+        assert_eq!(sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
+    #[test]
+    fn update_release_channel_pick() {
+        let list = json!([
+            {"tag_name": "v0.5.0-nightly.3", "prerelease": true, "draft": false},
+            {"tag_name": "v0.4.0-beta.1", "prerelease": true, "draft": false},
+            {"tag_name": "v0.3.0", "prerelease": false, "draft": false},
+        ]);
+        assert_eq!(pick_release(&list, "stable").unwrap()["tag_name"], "v0.3.0");
+        assert_eq!(pick_release(&list, "beta").unwrap()["tag_name"], "v0.5.0-nightly.3");
+        assert_eq!(pick_release(&list, "nightly").unwrap()["tag_name"], "v0.5.0-nightly.3");
+        assert!(pick_release(&json!({"message": "Not Found"}), "stable").is_none());
+    }
+    #[test]
+    fn update_extract_archive_binary() {
+        if std::process::Command::new("tar").arg("--version").output().is_err() { return; }
+        let root = std::env::temp_dir().join(format!("ulg-update-extract-{}", random_hex(6)));
+        let pkg = root.join("urmate-local-gateway-v9.9.9-x86_64-unknown-linux-gnu");
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(pkg.join("ulg"), "new-binary-bytes").unwrap();
+        std::fs::write(pkg.join("LICENSE"), "MIT").unwrap();
+        let archive = root.join("asset.tar.gz");
+        let ok = std::process::Command::new("tar")
+            .arg("-czf").arg(&archive).arg("-C").arg(&root)
+            .arg("urmate-local-gateway-v9.9.9-x86_64-unknown-linux-gnu")
+            .status().unwrap().success();
+        assert!(ok);
+        let binary = extract_update_binary(&archive, &root.join("out")).unwrap();
+        assert_eq!(std::fs::read_to_string(&binary).unwrap(), "new-binary-bytes");
+        // Raw binary asset passes through.
+        let raw = root.join("ulg-raw");
+        std::fs::write(&raw, "raw-bytes").unwrap();
+        let out = extract_update_binary(&raw, &root.join("out2")).unwrap();
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "raw-bytes");
         let _ = std::fs::remove_dir_all(&root);
     }
     #[tokio::test]
