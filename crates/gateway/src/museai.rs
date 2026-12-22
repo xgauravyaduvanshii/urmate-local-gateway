@@ -128,6 +128,16 @@ fn write_private(path: &Path, contents: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Set the shared extension sync-password hash (one password for all
+/// four web sidecars; set from the MuseAI page, propagated here).
+pub fn set_shared_sync_password_hash(home: &Path, hash: &str) {
+    let mut s = load_settings(home);
+    if s.sync_password_hash != hash {
+        s.sync_password_hash = hash.to_string();
+        let _ = save_settings(home, &s);
+    }
+}
+
 fn cookie_configured(home: &Path) -> bool {
     if std::env::var("MUSE_COOKIE").map(|v| !v.trim().is_empty()).unwrap_or(false) {
         return true;
@@ -580,6 +590,10 @@ pub async fn api_sync_password(State(state): State<Arc<AppState>>, bytes: Bytes)
     if let Err(e) = save_settings(&state.home, &settings) {
         return error_response(500, &e);
     }
+    // One shared sync password for all four web sidecars.
+    crate::geminiweb::set_shared_sync_password_hash(&state.home, &settings.sync_password_hash);
+    crate::chatgptweb::set_shared_sync_password_hash(&state.home, &settings.sync_password_hash);
+    crate::claudeweb::set_shared_sync_password_hash(&state.home, &settings.sync_password_hash);
     json_response(200, status_payload(&state))
 }
 

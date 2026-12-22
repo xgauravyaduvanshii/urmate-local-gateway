@@ -334,11 +334,14 @@ pub fn run() {
             }
             if let Ok(dir) = app.path().resource_dir() {
                 log::line(&format!(
-                    "setup: resource_dir={} dashboard_dist={} museai={} tunl={}",
+                    "setup: resource_dir={} dashboard_dist={} museai={} geminiweb={} chatgptweb={} claudeweb={} tunl={}",
                     dir.display(),
                     dir.join("dashboard/dist/index.html").is_file()
                         || dir.join("dashboard/index.html").is_file(),
                     dir.join("museai/museai_api.py").is_file(),
+                    dir.join("geminiweb/gemini_web_api.py").is_file(),
+                    dir.join("chatgptweb/chatgpt_web_api.py").is_file(),
+                    dir.join("claudeweb/claude_web_api.py").is_file(),
                     dir.join("services/tunl/tunl-sidecar.mjs").is_file()
                         || dir.join("tunl/tunl-sidecar.mjs").is_file(),
                 ));

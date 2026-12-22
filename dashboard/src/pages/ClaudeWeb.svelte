@@ -7,7 +7,6 @@
   let status = $state(null);
   let unreachable = $state(false);
   let busy = $state('');
-  let syncPassword = $state('');
   let port = $state(8769);
   let model = $state('claude-sonnet-4');
   let chatInput = $state('');
@@ -95,14 +94,7 @@
 
   <div class="card">
     <h3>Extension cookie sync</h3>
-    <p>Set a sync password here, enter the same password + this gateway URL in the Urmate extension, open claude.ai while signed in, and enable auto-sync. Cookies go only to your gateway and are stored privately on this machine.</p>
-    <div class="row">
-      <input type="password" placeholder={status.syncPasswordSet ? 'New sync password' : 'Sync password (min 6 chars)'} bind:value={syncPassword} style="flex:1;min-width:0">
-      <button class="btn primary" disabled={busy || syncPassword.length < 6}
-        onclick={() => act('pw', async () => { await api('/api/claudeweb/sync-password', { method: 'POST', body: { password: syncPassword } }); syncPassword = ''; }, 'Sync password saved')}>
-        {status.syncPasswordSet ? 'Change password' : 'Set password'}
-      </button>
-    </div>
+    <p>One shared sync password covers MuseAI, Gemini Web, ChatGPT Web and Claude Web. Set or change it on the <b>MuseAI</b> page, enter the same password + this gateway URL in the Urmate extension, open claude.ai while signed in, and enable auto-sync. Cookies go only to your gateway and are stored privately on this machine.</p>
   </div>
 
   <div class="card">

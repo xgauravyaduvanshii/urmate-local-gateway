@@ -83,6 +83,16 @@ fn save_settings(home: &Path, s: &Settings) -> Result<(), String> {
     }).to_string())
 }
 
+/// Set the shared extension sync-password hash (one password for all
+/// four web sidecars; set from the MuseAI page, propagated here).
+pub fn set_shared_sync_password_hash(home: &Path, hash: &str) {
+    let mut s = load_settings(home);
+    if s.sync_password_hash != hash {
+        s.sync_password_hash = hash.to_string();
+        let _ = save_settings(home, &s);
+    }
+}
+
 fn config_field(home: &Path, key: &str) -> bool {
     let raw = std::fs::read_to_string(cookie_config_path(home)).unwrap_or_default();
     serde_json::from_str::<Value>(&raw).ok()
@@ -116,6 +126,7 @@ fn persist_provider(state: &AppState, port: u16, enabled: bool) {
 fn find_script(home: &Path) -> Option<PathBuf> {
     let mut candidates = Vec::new();
     if let Ok(p) = std::env::var("ULG_CHATGPTWEB_SCRIPT") { candidates.push(PathBuf::from(p)); }
+    if let Ok(d) = std::env::var("ULG_CHATGPTWEB_DIR") { candidates.push(PathBuf::from(d).join("chatgpt_web_api.py")); }
     if let Ok(cwd) = std::env::current_dir() {
         candidates.push(cwd.join("chatgptweb").join("chatgpt_web_api.py"));
     }
@@ -248,6 +259,10 @@ pub async fn api_config(State(state): State<Arc<AppState>>, bytes: Bytes) -> Res
         settings.port = p as u16;
     }
     if let Err(e) = save_settings(&state.home, &settings) { return error_response(500, &e); }
+    // One shared sync password for all four web sidecars.
+    crate::museai::set_shared_sync_password_hash(&state.home, &settings.sync_password_hash);
+    crate::geminiweb::set_shared_sync_password_hash(&state.home, &settings.sync_password_hash);
+    crate::claudeweb::set_shared_sync_password_hash(&state.home, &settings.sync_password_hash);
     if port_changed && child_status(&state).0 {
         stop_sidecar(&state);
         if let Err(e) = start_sidecar(&state, &settings) { return error_response(502, &e); }
@@ -291,7 +306,7 @@ pub async fn api_cookie_sync(State(state): State<Arc<AppState>>, bytes: Bytes) -
     };
     let mut settings = load_settings(&state.home);
     if settings.sync_password_hash.is_empty() {
-        return sync_error(403, "Cookie sync is not set up yet. Set a sync password on the ChatGPT Web page first.");
+        return sync_error(403, "Cookie sync is not set up yet. Set a sync password on the MuseAI page first.");
     }
     let password = body.get("password").and_then(|v| v.as_str()).unwrap_or("");
     if !verify_password(&settings.sync_password_hash, password) {

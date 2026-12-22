@@ -95,6 +95,9 @@
     "resources": {
       "../../dashboard/dist": "dashboard/dist",
       "../../museai": "museai",
+      "../../geminiweb": "geminiweb",
+      "../../chatgptweb": "chatgptweb",
+      "../../claudeweb": "claudeweb",
       "../../services/tunl": "services/tunl"
     }
   },
