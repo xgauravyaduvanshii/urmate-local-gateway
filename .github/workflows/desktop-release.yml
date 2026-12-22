@@ -267,13 +267,12 @@ jobs:
   publish:
     name: Publish release + latest.json
     needs: [native, desktop, macos-companion]
-    # Companion runner capacity must not block publishing installers:
-    # publish when native + all desktop targets succeeded, even if the
-    # optional companion job was cancelled/failed.
+    # macOS runner capacity must not block publishing installers that
+    # did build (Windows exe/msi is required, verified below).
     if: >-
       always() && startsWith(github.ref, 'refs/tags/') &&
       needs.native.result == 'success' &&
-      needs.desktop.result == 'success'
+      needs.desktop.result != 'skipped'
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -281,6 +280,10 @@ jobs:
         with:
           path: artifacts
           merge-multiple: true
+      - name: Require Windows installer artifact
+        run: |
+          ls -la artifacts
+          ls artifacts/*setup.exe artifacts/*.msi >/dev/null
       - name: Generate updater manifest (latest.json)
         env:
           GITHUB_REPOSITORY: ${{ github.repository }}
