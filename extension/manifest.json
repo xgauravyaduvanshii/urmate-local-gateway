@@ -1,24 +1,27 @@
 {
   "manifest_version": 3,
-  "name": "Urmate MuseAI Cookie Sync",
-  "version": "3.0.0",
-  "description": "Sync your muse.ai cookie to your Urmate Local Gateway (password-protected auto-sync), with one-click cookie copy and tunl login setup. By Gaurav Kumar Yadav, urmate.tech.",
+  "name": "Urmate Cookie Sync",
+  "version": "3.1.0",
+  "description": "Sync your muse.ai and gemini.google.com cookies to your Urmate Local Gateway (password-protected auto-sync), with one-click cookie copy and tunl login setup. By Gaurav Kumar Yadav, urmate.tech.",
   "homepage_url": "https://urmate.tech",
   "author": "Gaurav Kumar Yadav",
   "permissions": [
     "cookies",
     "tabs",
-    "storage"
+    "storage",
+    "scripting"
   ],
   "host_permissions": [
     "https://muse.ai/*",
+    "https://gemini.google.com/*",
+    "https://*.google.com/*",
     "https://*.tunl.cloud/*",
     "http://127.0.0.1:20200/*",
     "http://localhost:20200/*"
   ],
   "action": {
     "default_popup": "popup.html",
-    "default_title": "Urmate MuseAI Cookie Sync",
+    "default_title": "Urmate Cookie Sync",
     "default_icon": {
       "16": "icon-16.png",
       "32": "icon-32.png",

@@ -346,6 +346,10 @@ Urmate Rust module layout. File counts are inventory scale, not a target.
 | 13.4 | Chat page matching design mockups (sidebar, bubbles, model selector, streaming, tool calls) | `dashboard/src/pages/Playground.svelte`, `design/chat-design-*.webp` | implemented |
 | 13.5 | Provider/model Testing page (status, connection test, latency, ping results) | `dashboard/src/pages/Testing.svelte`, `design/testing-design.webp` | implemented |
 
+| 13.6 | Gemini Web built-in provider (gemini.google.com session, OpenAI+Anthropic+Responses sidecar, streaming, tool calls) | `geminiweb/gemini_web_api.py`, gateway-managed sidecar on 8767, provider after MuseAI | implemented |
+| 13.7 | Gemini cookie+XSRF sync via same Chrome extension with password | `extension/` + `POST /api/geminiweb/cookie-sync`, 0600 config | implemented |
+| 13.8 | Gemini Web dashboard page (start/stop, sync setup, test chat) | `dashboard/src/pages/GeminiWeb.svelte`, featured after MuseAI | implemented |
+
 ## Roadmap (phased, by user value)
 
 - **P0 — Rust core parity:** Chat/Responses/Messages + Gemini/Ollama inbound,

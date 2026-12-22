@@ -219,7 +219,7 @@ fn hex(bytes: &[u8]) -> String {
 const HASH_ROUNDS: u32 = 100_000;
 
 /// Stored form: `sha256$<rounds>$<salt-hex>$<hash-hex>`.
-fn hash_password(password: &str) -> String {
+pub(crate) fn hash_password(password: &str) -> String {
     let salt = random_hex(16);
     let digest = stretch(&salt, password, HASH_ROUNDS);
     format!("sha256${HASH_ROUNDS}${salt}${digest}")
@@ -235,7 +235,7 @@ fn stretch(salt: &str, password: &str, rounds: u32) -> String {
     hex(&cur)
 }
 
-fn verify_password(stored: &str, password: &str) -> bool {
+pub(crate) fn verify_password(stored: &str, password: &str) -> bool {
     let parts: Vec<&str> = stored.split('$').collect();
     if parts.len() != 4 || parts[0] != "sha256" {
         return false;

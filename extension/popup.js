@@ -94,22 +94,29 @@ document.getElementById("copyConfigBtn").addEventListener("click", () =>
 
 // --- Auto sync settings ---
 const syncStatusEl = document.getElementById("syncStatus");
+const geminiSyncStatusEl = document.getElementById("geminiSyncStatus");
 async function loadSyncSettings() {
   const s = await chrome.storage.local.get(
     ["projectUrl", "password", "autoSync", "lastSync", "lastSyncResult",
-     "tunlToken"]);
+     "lastGeminiSync", "lastGeminiSyncResult", "tunlToken"]);
   document.getElementById("projectUrl").value = s.projectUrl || "http://127.0.0.1:20200";
   document.getElementById("syncPassword").value = s.password || "";
   document.getElementById("autoSync").checked = !!s.autoSync;
   if (s.tunlToken) document.getElementById("tunlToken").value = s.tunlToken;
   syncStatusEl.textContent = s.lastSync ?
     "Last sync: " + s.lastSync + " - " + (s.lastSyncResult || "") : "";
+  geminiSyncStatusEl.textContent = s.lastGeminiSync ?
+    "Last Gemini sync: " + s.lastGeminiSync + " - " +
+      (s.lastGeminiSyncResult || "") : "";
 }
 const badgeEl = document.getElementById("syncBadge");
+const geminiBadgeEl = document.getElementById("geminiBadge");
 function refreshBadge() {
   const on = document.getElementById("autoSync").checked;
-  badgeEl.textContent = on ? "● ON" : "● OFF";
-  badgeEl.className = "badge " + (on ? "on" : "off");
+  for (const el of [badgeEl, geminiBadgeEl]) {
+    el.textContent = on ? "● ON" : "● OFF";
+    el.className = "badge " + (on ? "on" : "off");
+  }
 }
 document.getElementById("autoSync").addEventListener("change", refreshBadge);
 document.getElementById("eyeBtn").addEventListener("click", () => {
@@ -142,6 +149,45 @@ document.getElementById("syncNowBtn").addEventListener("click", async () => {
   await chrome.runtime.sendMessage({ type: "syncNow" });
   await loadSyncSettings();
   refreshBadge();
+});
+
+// --- Gemini Web sync (same gateway URL + password + auto-sync toggle) ---
+// Cookie values/names are never shown — masked count only.
+async function refreshGeminiCount() {
+  const el = document.getElementById("geminiCookieCount");
+  try {
+    const lists = await Promise.all([
+      chrome.cookies.getAll({ domain: "gemini.google.com" }),
+      chrome.cookies.getAll({ domain: "google.com" }),
+    ]);
+    const names = new Set();
+    for (const c of lists.flat()) if (c.name && c.value) names.add(c.name);
+    el.textContent = "Google cookies: " + names.size + " found";
+  } catch (e) {
+    el.textContent = "";
+  }
+}
+refreshGeminiCount();
+
+document.getElementById("openGeminiBtn").addEventListener("click", async () => {
+  const tabs = await chrome.tabs.query({ url: "https://gemini.google.com/*" });
+  if (tabs.length && tabs[0].id != null) {
+    await chrome.tabs.update(tabs[0].id, { active: true });
+    if (tabs[0].windowId != null) {
+      await chrome.windows.update(tabs[0].windowId, { focused: true });
+    }
+  } else {
+    await chrome.tabs.create({ url: "https://gemini.google.com/" });
+  }
+  window.close();
+});
+
+document.getElementById("syncGeminiBtn").addEventListener("click", async () => {
+  geminiSyncStatusEl.textContent = "Syncing Gemini...";
+  await chrome.runtime.sendMessage({ type: "syncGeminiNow" });
+  await loadSyncSettings();
+  refreshBadge();
+  refreshGeminiCount();
 });
 
 // --- Tunl login setup ---

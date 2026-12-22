@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>Urmate MuseAI Cookie Sync</title>
+<title>Urmate Cookie Sync</title>
 <link rel="stylesheet" href="popup.css">
 </head>
 <body>
@@ -11,8 +11,8 @@
     <div class="hero-row">
       <div class="logo">🍪</div>
       <div class="hero-text">
-        <h1>Urmate MuseAI Cookie Sync</h1>
-        <p>Sync your muse.ai cookie to your<br>Urmate Local Gateway in one click.</p>
+        <h1>Urmate Cookie Sync</h1>
+        <p>Sync your muse.ai + Gemini cookies to your<br>Urmate Local Gateway in one click.</p>
       </div>
     </div>
   </header>
@@ -38,7 +38,7 @@
         <h2>Auto Cookie Sync</h2>
         <span id="syncBadge" class="badge off">● OFF</span>
       </div>
-      <p class="sub">Use your gateway URL (default http://127.0.0.1:20200) and the sync password set on the gateway MuseAI page. With auto-sync ON, cookie changes are sent to your gateway automatically. Sync will not work without the password.</p>
+      <p class="sub">Use your gateway URL (default http://127.0.0.1:20200) and the sync password set on the gateway. With auto-sync ON, muse.ai and Google/Gemini cookie changes are sent to your gateway automatically. Sync will not work without the password.</p>
       <label class="field-label" for="projectUrl">Gateway URL</label>
       <div class="field"><span class="field-icon">🔗</span>
         <input id="projectUrl" type="text" placeholder="http://127.0.0.1:20200">
@@ -63,6 +63,21 @@
       <div class="sync-foot">
         <div id="syncStatus" class="sync-status"></div>
         <div id="cookieCount" class="cookie-count"></div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <span class="card-icon">✦</span>
+        <h2>Gemini Web Sync</h2>
+        <span id="geminiBadge" class="badge off">● OFF</span>
+      </div>
+      <p class="sub">Syncs your gemini.google.com / Google cookies, XSRF token and build label to <code>POST /api/geminiweb/cookie-sync</code> on the same gateway URL + password above, under the same auto-sync toggle. Keep a logged-in gemini.google.com tab open so the token/build label can be read. Values are never shown here — counts only.</p>
+      <button id="openGeminiBtn" class="btn outline">↗ Open gemini.google.com</button>
+      <button id="syncGeminiBtn" class="btn gradient">✦ Sync Gemini now</button>
+      <div class="sync-foot">
+        <div id="geminiSyncStatus" class="sync-status"></div>
+        <div id="geminiCookieCount" class="cookie-count"></div>
       </div>
     </section>
 
@@ -111,7 +126,7 @@
 
   <footer>
     <a class="madeby" href="https://github.com/xgauravyaduvanshii" target="_blank" rel="noopener noreferrer">Made by xgauravyaduvanshii</a>
-    <span class="ver">v3.0.0 · urmate.tech</span>
+    <span class="ver">v3.1.0 · urmate.tech</span>
   </footer>
   <script src="popup.js"></script>
 </body>

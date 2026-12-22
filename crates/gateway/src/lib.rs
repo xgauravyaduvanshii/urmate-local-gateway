@@ -11,6 +11,7 @@ pub mod bridges;
 pub mod config;
 pub mod features;
 pub mod mgmt;
+pub mod geminiweb;
 pub mod museai;
 pub mod presets;
 pub mod server;

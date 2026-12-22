@@ -82,6 +82,18 @@
   </div>
 </div>
 
+<div class="card" style="margin-bottom:18px;border-color:rgba(120,160,255,.45)">
+  <div class="row">
+    <div>
+      <h3>✦ Gemini Web <span class="pill pink">NEW · Top feature</span></h3>
+      <p class="sub">Built-in gemini.google.com API, managed by this gateway — your own
+        Gemini session as an OpenAI provider, no API key. Sync cookies with the extension,
+        start it once and <code>geminiweb/gemini-3.6-flash</code> routes for every client.</p>
+    </div>
+    <button class="btn primary right" onclick={() => go('geminiweb')}>Open Gemini Web →</button>
+  </div>
+</div>
+
 <div class="grid g4" style="margin-bottom:18px">
   <div class="card stat"><div class="ico">⚡</div><div class="lbl">Requests</div>
     <div class="val">{fmt(o.requests)}</div>

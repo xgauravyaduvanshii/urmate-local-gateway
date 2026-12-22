@@ -74,6 +74,7 @@ pub struct AppState {
     pub sessions: Mutex<Vec<Value>>,
     pub batch2: crate::batch2::Batch2State,
     pub museai: crate::museai::MuseAiState,
+    pub geminiweb: crate::geminiweb::GeminiWebState,
 }
 
 impl AppState {
@@ -125,6 +126,7 @@ impl AppState {
             sessions: Mutex::new(sessions),
             batch2,
             museai: crate::museai::MuseAiState::default(),
+            geminiweb: crate::geminiweb::GeminiWebState::default(),
         })
     }
 
@@ -2907,7 +2909,8 @@ async fn admin_guard(
             | "/api/oauth/callback" | "/api/pairing/verify" | "/api/remote/pair"
             | "/api/remote/relay/messages" | "/api/remote/relay/poll"
     ) || path.starts_with("/api/sidecar/")
-            || path == "/api/museai/cookie-sync";
+            || path == "/api/museai/cookie-sync"
+            || path == "/api/geminiweb/cookie-sync";
     if !exempt {
         let headers = req.headers().clone();
         let ok = state.with_inner(|inner| check_admin(&inner.cfg, &headers))
@@ -3064,6 +3067,17 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .route("/api/museai/video", post(crate::museai::api_video))
         .route("/api/museai/video/:id", get(crate::museai::api_video_poll))
         .route("/api/museai/tts", post(crate::museai::api_tts))
+        // Built-in Gemini Web (top feature alongside MuseAI).
+        .route("/api/geminiweb/status", get(crate::geminiweb::api_status))
+        .route("/api/geminiweb/start", post(crate::geminiweb::api_start))
+        .route("/api/geminiweb/stop", post(crate::geminiweb::api_stop))
+        .route("/api/geminiweb/config", post(crate::geminiweb::api_config))
+        .route("/api/geminiweb/sync-password", post(crate::geminiweb::api_sync_password))
+        .route(
+            "/api/geminiweb/cookie-sync",
+            post(crate::geminiweb::api_cookie_sync).options(crate::geminiweb::api_cookie_sync_options),
+        )
+        .route("/api/geminiweb/chat", post(crate::geminiweb::api_chat))
         // Built-in tunl tunnel (one-click public URL; see tunl.rs).
         // Admin routes like the rest of the management API.
         .route("/api/tunl/status", get(crate::tunl::api_status))

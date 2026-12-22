@@ -3,6 +3,7 @@
   import { loadAll } from './lib/api.js';
   import { t, locale, LOCALES } from './lib/i18n.js';
   import MuseAI from './pages/MuseAI.svelte';
+  import GeminiWeb from './pages/GeminiWeb.svelte';
   import Overview from './pages/Overview.svelte';
   import Providers from './pages/Providers.svelte';
   import Models from './pages/Models.svelte';
@@ -40,6 +41,7 @@
   const SECTIONS = [
     ['main', [
       ['museai', 'MuseAI', 'Built-in muse.ai — chat, image, video and 1,298 voices'],
+      ['geminiweb', 'Gemini Web', 'Built-in gemini.google.com — your session as an OpenAI provider'],
       ['overview', 'overview', 'Local gateway status and API activity at a glance'],
       ['providers', 'providers', 'Manage upstream AI providers and local endpoints'],
       ['models', 'models', 'Every model your gateway can route to'],
@@ -270,7 +272,7 @@
             onclick={() => go(id)}>
             <span class="ico" aria-hidden="true">{@html icon(id)}</span>
             <span class="nav-label">{$t(key)}</span>
-            {#if id === 'museai'}<span class="badge new">NEW</span>{:else if badge(id) != null}<span class="badge">{badge(id)}</span>{/if}
+            {#if id === 'museai' || id === 'geminiweb'}<span class="badge new">NEW</span>{:else if badge(id) != null}<span class="badge">{badge(id)}</span>{/if}
           </button>
         {/each}
       {/each}
@@ -335,6 +337,7 @@
       {/if}
       {#key page}<svelte:boundary>
         {#if page === 'museai'}<MuseAI {data} {toast} {refresh}/>
+        {:else if page === 'geminiweb'}<GeminiWeb {data} {toast} {refresh}/>
         {:else if page === 'overview'}<Overview {data} {go} {toast}/>
         {:else if page === 'providers'}<Providers {data} {toast} {refresh}/>
         {:else if page === 'models'}<Models {data} {toast} {refresh} {go}/>
