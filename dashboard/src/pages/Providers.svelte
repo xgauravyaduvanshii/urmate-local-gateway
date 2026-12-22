@@ -21,6 +21,7 @@
   let authLink = $state(null); // {id, url} fallback when the popup is blocked
   let deviceFlow = $state(null); // {providerId, name, userCode, verificationUrl, expiresAt, status, error}
   let waitTimer = null, deviceTimer = null, deviceCode = '';
+  let manualPaste = $state({}); // provider id -> pasted token/code
 
   const redirectHint = `http://127.0.0.1:${location.port || '20200'}/api/oauth/callback`;
 
@@ -77,6 +78,14 @@
       const url = r?.authUrl || '';
       if (!/^https?:\/\//.test(url)) throw new Error('Gateway returned no sign-in URL');
       authLink = { id: p.id, url };
+      if (r?.deviceCode) { // Cursor poll flow
+        deviceCode = r.deviceCode;
+        deviceFlow = { providerId: p.id, name: p.name, userCode: 'Approve in the Cursor tab',
+          verificationUrl: url, expiresAt: Date.now() + 900000,
+          status: 'Waiting for Cursor approval…', error: '' };
+        stopDevicePoll();
+        deviceTimer = setInterval(() => pollDevice(p, true), 3000);
+      }
       const win = window.open(url, '_blank', 'noopener');
       toast(win ? `Opening ${p.name} sign-in…` : 'Popup blocked — use the sign-in link in the OAuth panel');
       pollUntilConnected(p.id);
@@ -137,6 +146,18 @@
     } finally { if (!auto) busy = ''; }
   }
 
+  async function oauthManual(p) {
+    const value = (manualPaste[p.id] || '').trim();
+    if (!value) { toast('Paste the token/code first', true); return; }
+    busy = `oauth:${p.id}:manual`;
+    try {
+      await api.raw('POST', '/api/oauth/manual', { provider: p.id, value });
+      manualPaste = { ...manualPaste, [p.id]: '' };
+      stopWaiting();
+      await loadOAuth(); refresh?.();
+      toast(`${p.name} OAuth connected`);
+    } catch (e) { toast(e.message, true); } finally { busy = ''; }
+  }
   async function oauthRefresh(p) {
     busy = `oauth:${p.id}:refresh`;
     try {
@@ -393,12 +414,12 @@
 <section class="card prov-section" aria-labelledby="oauth-heading">
   <div class="prov-section-head">
     <div class="prov-title">
-      <h3 id="oauth-heading">OAuth sign-in</h3>
-      <p class="sub">One-click presets sign you in with a public-client PKCE or device-code flow —
-        no client ID or secret to paste. Presets marked <b>OWN APP</b> need your own registered
-        app's client ID (Edit the preset to add it). Tokens are stored only on this gateway and
-        never shown here. For your own app, register this redirect URI:
-        <code class="mono prov-wrap">{redirectHint}</code></p>
+      <h3 id="oauth-heading">OAuth providers</h3>
+      <p class="sub">All OAuth providers in one place. One-click presets sign you in with a
+        public-client PKCE or device-code flow — no client ID or secret to paste. Each browser
+        flow completes on that provider's <b>own callback port</b> (shown on its card).
+        Presets marked <b>OWN APP</b> need your own registered app's client ID (Edit to add it).
+        Tokens are stored only on this gateway and never shown here.</p>
     </div>
     <div class="prov-actions">
       <button class="btn sm" disabled={oauthLoading} onclick={loadOAuth}>{oauthLoading ? 'Loading…' : 'Reload'}</button>
@@ -444,6 +465,8 @@
             {#if p.authUrl}<div><dt>Authorize</dt><dd class="mono" title={p.authUrl}>{p.authUrl}</dd></div>{/if}
             <div><dt>Token</dt><dd class="mono" title={p.tokenUrl}>{p.tokenUrl}</dd></div>
             {#if p.deviceUrl}<div><dt>Device</dt><dd class="mono" title={p.deviceUrl}>{p.deviceUrl}</dd></div>{/if}
+            {#if p.callbackPort}<div><dt>Callback</dt><dd class="mono" title={p.redirectUri}>{p.redirectUri} · own port {p.callbackPort}</dd></div>{/if}
+            <div><dt>Flow</dt><dd class="mono">{p.flow}</dd></div>
             <div><dt>Client ID</dt><dd class="mono" title={p.clientId}>
               {p.clientId || (p.flow === 'openrouter-pkce' ? 'none — no client registration' : 'not set — Edit to add yours')}</dd></div>
             <div><dt>Secret</dt><dd>
@@ -490,6 +513,15 @@
             </div>
           {/if}
 
+          {#if p.flow === 'manual-token' || p.flow === 'manual-pkce'}
+            <div class="prov-actions" style="gap:8px">
+              <input class="mono" style="flex:1;min-width:180px" type="password"
+                placeholder={p.flow === 'manual-pkce' ? 'Paste final redirect URL or code…' : 'Paste token…'}
+                bind:value={manualPaste[p.id]} aria-label="Paste token for {p.name}"/>
+              <button class="btn sm" disabled={busy === `oauth:${p.id}:manual`}
+                onclick={() => oauthManual(p)}>{busy === `oauth:${p.id}:manual` ? 'Saving…' : 'Finish sign-in'}</button>
+            </div>
+          {/if}
           <div class="prov-actions prov-oauth-actions">
             {#if !p.connectable}
               <button class="btn sm primary" onclick={() => openOAuthEdit(p)}>Add your client ID</button>

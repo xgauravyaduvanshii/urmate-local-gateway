@@ -137,8 +137,21 @@ async fn oauth_presets_listed_and_own_app_gated() {
         let p = find(&list, id);
         assert_eq!(p["oneClick"], true, "{id}");
         assert_eq!(p["preferredFlow"], "device", "{id}");
-        assert_eq!(p["browserFlow"], false, "{id}");
         assert!(!p["clientId"].as_str().unwrap().is_empty(), "{id}");
+    }
+    // xAI also offers browser PKCE on its own callback port 56121.
+    let xai = find(&list, "xai-grok");
+    assert_eq!(xai["browserFlow"], true);
+    assert_eq!(xai["callbackPort"], 56121);
+    // Full reference OAuth set is listed with own callback ports.
+    for (id, port) in [("chatgpt-codex", 1455), ("anthropic", 54545),
+                       ("google-antigravity", 51121), ("command-code", 5959),
+                       ("orcarouter", 51733)] {
+        assert_eq!(find(&list, id)["callbackPort"], port, "{id}");
+    }
+    for id in ["nous", "meta-muse", "cursor", "m365-copilot", "kiro",
+               "devin", "zed", "workbuddy-ai", "dsh-account", "github-copilot"] {
+        assert_eq!(find(&list, id)["builtIn"], true, "{id}");
     }
 
     for id in ["github", "huggingface", "google-gemini", "anthropic"] {

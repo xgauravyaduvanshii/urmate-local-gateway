@@ -3288,6 +3288,7 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .route("/api/oauth/callback", get(crate::mgmt::oauth_callback))
         .route("/api/oauth/device", post(crate::mgmt::oauth_device))
         .route("/api/oauth/device/poll", post(crate::mgmt::oauth_device_poll))
+        .route("/api/oauth/manual", post(crate::mgmt::oauth_manual))
         .route("/api/oauth/disconnect", post(crate::mgmt::oauth_disconnect))
         // Batch-2 management surface
         .route("/api/catalog", get(crate::batch2::catalog))

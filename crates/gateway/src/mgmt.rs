@@ -1039,16 +1039,18 @@ fn oauth_provider_view(
         && p.client_id.is_empty();
     // Connect can start right now: a public client id is present, or
     // the flow needs none (OpenRouter).
-    let connectable = !p.client_id.is_empty() || flow == "openrouter-pkce";
+    let connectable = !p.client_id.is_empty()
+        || matches!(flow, "openrouter-pkce" | "cursor-poll" | "command-code" | "orcarouter-pkce" | "manual-token");
     let device_flow = !p.device_url.is_empty();
     // Browser PKCE is only offered where the redirect can actually be
     // registered/accepted; device-only presets (xAI/Kimi/Qwen) do not
     // pretend a browser flow works with our callback.
     let browser_flow = !p.auth_url.is_empty()
-        && matches!(
+        && (matches!(
             flow,
             "chatgpt-dynamic" | "openrouter-pkce" | "pkce" | "own-app-pkce" | "own-app-device"
-        );
+                | "cursor-poll" | "command-code" | "orcarouter-pkce" | "manual-pkce" | "manual-token"
+        ) || preset.map(|x| x.callback_port).unwrap_or(0) > 0);
     json!({
         "id": p.id, "name": p.name, "authUrl": p.auth_url,
         "tokenUrl": p.token_url, "deviceUrl": p.device_url,
@@ -1073,6 +1075,13 @@ fn oauth_provider_view(
         "oneClick": preset.map(|x| x.one_click()).unwrap_or(false) && !merged.overridden,
         "connectable": connectable,
         "refreshable": flow != "openrouter-pkce",
+        "callbackPort": preset.map(|x| x.callback_port).unwrap_or(0),
+        "callbackPath": preset.map(|x| x.callback_path).unwrap_or("/callback"),
+        "redirectUri": match preset {
+            Some(x) if x.callback_port > 0 =>
+                format!("http://127.0.0.1:{}{}", x.callback_port, x.callback_path),
+            _ => String::new(),
+        },
         "description": preset.map(|x| x.description).unwrap_or(""),
         "sourceUrl": preset.map(|x| x.source_url).unwrap_or(""),
         "setupUrl": preset.map(|x| x.setup_url).unwrap_or(""),
@@ -1411,7 +1420,8 @@ pub async fn oauth_disconnect(State(state): State<Arc<AppState>>, bytes: Bytes) 
 
 fn own_app_error(merged: &crate::presets::MergedOAuthProvider) -> Option<String> {
     if merged.provider.client_id.is_empty()
-        && merged.preset.map(|p| p.flow) != Some("openrouter-pkce")
+        && !matches!(merged.preset.map(|p| p.flow),
+            Some("openrouter-pkce" | "cursor-poll" | "command-code" | "orcarouter-pkce" | "manual-token"))
     {
         Some(format!(
             "\"{}\" needs your own registered app: create one (see the preset's setup link), then Edit it and paste its client id. No shared client id is seeded for this provider.",
@@ -1423,7 +1433,7 @@ fn own_app_error(merged: &crate::presets::MergedOAuthProvider) -> Option<String>
 }
 
 fn oauth_start_inner(
-    state: &AppState,
+    state: &Arc<AppState>,
     provider_id: &str,
     redirect_uri: &str,
 ) -> Result<Value, (u16, String)> {
@@ -1447,8 +1457,15 @@ fn oauth_start_inner(
     let port = state.with_inner(|inner| inner.cfg.settings.port);
     // Sign in with ChatGPT only accepts http://127.0.0.1:<port>/auth/callback
     // (any port, exact host/path), whatever the dashboard suggested.
-    let redirect_uri = if flow == "chatgpt-dynamic" {
+    let preset_port = merged.preset.map(|x| x.callback_port).unwrap_or(0);
+    let preset_path = merged.preset.map(|x| x.callback_path).unwrap_or("/callback");
+    let redirect_uri = if preset_port > 0 {
+        // Each provider's OAuth completes on its OWN callback port.
+        format!("http://127.0.0.1:{preset_port}{preset_path}")
+    } else if flow == "chatgpt-dynamic" {
         format!("http://127.0.0.1:{port}/auth/callback")
+    } else if flow == "manual-pkce" {
+        "https://login.microsoftonline.com/common/oauth2/nativeclient".to_string()
     } else if redirect_uri.is_empty() {
         format!("http://127.0.0.1:{port}/api/oauth/callback")
     } else {
@@ -1527,6 +1544,20 @@ fn oauth_start_inner(
             }
             url
         }
+        "cursor-poll" => format!(
+            "{}{}challenge={}&uuid={}&mode=login&redirectTarget=cli",
+            provider.auth_url, sep, enc(&challenge), enc(&state_token)),
+        "command-code" => format!(
+            "{}{}callback={}&state={}",
+            provider.auth_url, sep, enc(&redirect_uri), enc(&state_token)),
+        "orcarouter-pkce" => format!(
+            "{}{}callback_url={}&code_challenge={}&code_challenge_method=S256&state={}&app_name={}&scope=api",
+            provider.auth_url, sep, enc(&redirect_uri), enc(&challenge), enc(&state_token),
+            enc("Urmate Local Gateway")),
+        "manual-token" if provider.id == "devin" => format!(
+            "{}{}response_type=token&client_id={}&redirect_uri=show-auth-token&state={}&prompt=login&no_redirect=true",
+            provider.auth_url, sep, enc(&provider.client_id), enc(&state_token)),
+        "manual-token" => provider.auth_url.clone(),
         _ => format!(
             "{}{}response_type=code&client_id={}&redirect_uri={}&scope={}&state={}&code_challenge={}&code_challenge_method=S256",
             provider.auth_url,
@@ -1552,9 +1583,33 @@ fn oauth_start_inner(
             },
         );
     }
+    let mut auth_url = auth_url;
+    if let Some(preset) = merged.preset {
+        for (k, v) in preset.auth_params {
+            auth_url.push_str(&format!("&{}={}", enc(k), enc(v)));
+        }
+        if preset.callback_port > 0 {
+            spawn_oauth_callback_listener(state.clone(), preset.callback_port,
+                preset.callback_path.to_string(), provider.id.clone());
+        }
+    }
+    if flow == "cursor-poll" {
+        if let Ok(mut pending) = state.oauth_pending.lock() {
+            // verifier was stored under state_token above; alias for poll
+            if let Some(p) = pending.get(&state_token).map(|p| OAuthPending {
+                provider_id: p.provider_id.clone(), code_verifier: p.code_verifier.clone(),
+                redirect_uri: String::new(), created: Instant::now(),
+                client_id: String::new(), nonce: String::new(),
+            }) {
+                pending.insert(format!("cursor:{state_token}"), p);
+            }
+        }
+    }
     Ok(json!({
         "provider": provider.id,
         "authUrl": auth_url,
+        "deviceCode": if flow == "cursor-poll" { json!(state_token) } else { Value::Null },
+        "callbackPort": preset_port,
         "state": state_token,
         "redirectUri": redirect_uri,
         "codeChallengeMethod": "S256",
@@ -1653,7 +1708,7 @@ async fn oauth_token_exchange_as(
 
     // OpenRouter exchanges the code for an API key over JSON, with no
     // client id/secret at all.
-    if flow == "openrouter-pkce" {
+    if flow == "openrouter-pkce" || flow == "orcarouter-pkce" {
         let get = |key: &str| {
             form.iter()
                 .find(|(k, _)| k == key)
@@ -1697,7 +1752,7 @@ async fn oauth_token_exchange_as(
                 .to_string();
             return Err((if (200..300).contains(&status) { 502 } else { status }, message));
         };
-        let wired = wire_openrouter_provider(state, &key);
+        let wired = flow == "openrouter-pkce" && wire_openrouter_provider(state, &key);
         save_oauth_token(
             state,
             &provider.id,
@@ -1897,6 +1952,36 @@ pub async fn oauth_device(State(state): State<Arc<AppState>>, bytes: Bytes) -> R
     if let Err(e) = validate_base_url(&provider.device_url, false) {
         return error_response(403, &e);
     }
+    if merged.preset.map(|p| p.flow) == Some("kiro-device") {
+        // Kiro social device authorization is JSON, clientId kiro-cli.
+        let resp = state.client.post(&provider.device_url)
+            .header("content-type", "application/json").header("accept", "application/json")
+            .body(json!({"clientId": "kiro-cli", "loginProvider": "Google"}).to_string())
+            .send().await;
+        return match resp {
+            Ok(resp) => {
+                let status = resp.status().as_u16();
+                let text = resp.text().await.unwrap_or_default();
+                let mut data: Value = serde_json::from_str(&text).unwrap_or(json!({"raw": text}));
+                // Normalize to the dashboard's device shape.
+                if data.get("device_code").is_none() {
+                    if let Some(dc) = data.get("deviceCode").cloned() { data["device_code"] = dc; }
+                }
+                if data.get("user_code").is_none() {
+                    if let Some(uc) = data.get("userCode").cloned() { data["user_code"] = uc; }
+                }
+                if data.get("verification_uri").is_none() {
+                    if let Some(v) = data.get("verificationUriComplete")
+                        .or_else(|| data.get("verificationUri")).cloned() {
+                        data["verification_uri"] = v;
+                    }
+                }
+                data["provider"] = json!(provider.id);
+                json_response(if (200..300).contains(&status) { 200 } else { status }, data)
+            }
+            Err(e) => error_response(502, &format!("OAuth device request failed: {e}")),
+        };
+    }
     let mut form: Vec<(String, String)> = vec![("client_id".into(), provider.client_id.clone())];
     if !provider.scopes.is_empty() {
         form.push(("scope".into(), provider.scopes.join(" ")));
@@ -1982,6 +2067,78 @@ pub async fn oauth_device_poll(State(state): State<Arc<AppState>>, bytes: Bytes)
         .unwrap_or("");
     if device_code.is_empty() {
         return error_response(400, "device poll needs deviceCode");
+    }
+    // Cursor poll: deviceCode carries "<uuid>:<verifier>" from start.
+    {
+        let is_cursor = state.with_inner(|inner| {
+            crate::presets::find_oauth_provider(&inner.cfg, provider_id)
+                .and_then(|m| m.preset).map(|p| p.flow) == Some("cursor-poll")
+        });
+        if is_cursor {
+            let pending = state.oauth_pending.lock().ok()
+                .and_then(|map| map.get(&format!("cursor:{device_code}"))
+                    .map(|p| p.code_verifier.clone()));
+            let Some(verifier) = pending else {
+                return error_response(400, "Unknown or expired Cursor sign-in; start again");
+            };
+            let url = format!("https://api2.cursor.sh/auth/poll?uuid={}&verifier={}",
+                crate::util::percent_encode(device_code), crate::util::percent_encode(&verifier));
+            return match state.client.get(&url).header("accept", "application/json").send().await {
+                Ok(resp) => {
+                    let status = resp.status().as_u16();
+                    let text = resp.text().await.unwrap_or_default();
+                    let data: Value = serde_json::from_str(&text).unwrap_or(json!({}));
+                    let access = data.get("accessToken").or_else(|| data.get("access_token"))
+                        .and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    if access.is_empty() {
+                        let pending_poll = status == 404 || status == 202;
+                        return json_response(if pending_poll { 200 } else { status },
+                            json!({"ok": false, "pending": pending_poll,
+                                   "error": if pending_poll { "authorization_pending" } else { "Cursor sign-in rejected" }}));
+                    }
+                    let refresh = data.get("refreshToken").or_else(|| data.get("refresh_token"))
+                        .and_then(|v| v.as_str()).unwrap_or(&access).to_string();
+                    let _ = save_oauth_token(&state, provider_id,
+                        &json!({"access_token": access, "refresh_token": refresh, "token_type": "Bearer"}));
+                    if let Ok(mut map) = state.oauth_pending.lock() {
+                        map.remove(&format!("cursor:{device_code}"));
+                    }
+                    json_response(200, json!({"ok": true, "provider": provider_id, "connected": true}))
+                }
+                Err(e) => error_response(502, &format!("Cursor poll failed: {e}")),
+            };
+        }
+        let is_kiro = state.with_inner(|inner| {
+            crate::presets::find_oauth_provider(&inner.cfg, provider_id)
+                .and_then(|m| m.preset).map(|p| p.flow) == Some("kiro-device")
+        });
+        if is_kiro {
+            let resp = state.client
+                .post("https://prod.us-east-1.auth.desktop.kiro.dev/oauth/device/poll")
+                .header("content-type", "application/json").header("accept", "application/json")
+                .body(json!({"clientId": "kiro-cli", "deviceCode": device_code}).to_string())
+                .send().await;
+            return match resp {
+                Ok(resp) => {
+                    let status = resp.status().as_u16();
+                    let text = resp.text().await.unwrap_or_default();
+                    let data: Value = serde_json::from_str(&text).unwrap_or(json!({}));
+                    let access = data.get("accessToken").or_else(|| data.get("access_token"))
+                        .and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    if access.is_empty() {
+                        let pending_poll = status == 400 || status == 404 || status == 202;
+                        return json_response(if pending_poll { 200 } else { status },
+                            json!({"ok": false, "pending": pending_poll, "error": "authorization_pending"}));
+                    }
+                    let refresh = data.get("refreshToken").or_else(|| data.get("refresh_token"))
+                        .and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let _ = save_oauth_token(&state, provider_id,
+                        &json!({"access_token": access, "refresh_token": refresh, "token_type": "Bearer"}));
+                    json_response(200, json!({"ok": true, "provider": provider_id, "connected": true}))
+                }
+                Err(e) => error_response(502, &format!("Kiro poll failed: {e}")),
+            };
+        }
     }
     let pending_key = format!("device:{device_code}");
     let verifier = state
@@ -2075,5 +2232,184 @@ pub async fn oauth_refresh(State(state): State<Arc<AppState>>, bytes: Bytes) -> 
             json_response(200, v)
         }
         Err((status, message)) => error_response(status, &message),
+    }
+}
+
+
+/// Per-provider OAuth callback listener: each browser-flow provider
+/// completes on ITS OWN port/path (e.g. 1455/auth/callback,
+/// 54545/callback, 5959/callback, 51121/callback, 51733/callback,
+/// 56121/callback). One-shot: serves until the matching callback
+/// arrives or 15 minutes pass, then closes. Command Code POSTs JSON
+/// {apiKey,userId,state}; others GET ?code&state.
+fn spawn_oauth_callback_listener(
+    state: Arc<AppState>, port: u16, path: String, provider_id: String,
+) {
+    tokio::spawn(async move {
+        let listener = match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("oauth callback listener {provider_id} port {port}: {e}");
+                return;
+            }
+        };
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(900);
+        loop {
+            let accepted = tokio::time::timeout_at(deadline, listener.accept()).await;
+            let Ok(Ok((mut stream, _))) = accepted else { return };
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut buf = vec![0u8; 65536];
+            let n = match stream.read(&mut buf).await { Ok(n) => n, Err(_) => continue };
+            let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+            let mut parts = raw.splitn(2, "\r\n\r\n");
+            let head = parts.next().unwrap_or("").to_string();
+            let body = parts.next().unwrap_or("").to_string();
+            let request_line = head.lines().next().unwrap_or("").to_string();
+            let mut it = request_line.split_whitespace();
+            let method = it.next().unwrap_or("").to_string();
+            let target = it.next().unwrap_or("").to_string();
+            let (req_path, query) = match target.split_once('?') {
+                Some((a, b)) => (a.to_string(), b.to_string()),
+                None => (target.clone(), String::new()),
+            };
+            let cors = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\n";
+            if method == "OPTIONS" {
+                let _ = stream.write_all(format!("HTTP/1.1 204 No Content\r\n{cors}Content-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await;
+                continue;
+            }
+            if req_path != path {
+                let _ = stream.write_all(format!("HTTP/1.1 404 Not Found\r\n{cors}Content-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await;
+                continue;
+            }
+            let mut params: HashMap<String, String> = HashMap::new();
+            for pair in query.split('&') {
+                if let Some((k, v)) = pair.split_once('=') {
+                    params.insert(k.to_string(), crate::util::percent_decode(v));
+                }
+            }
+            // Command Code: POST JSON carrying the API key directly.
+            if method == "POST" {
+                if let Ok(v) = serde_json::from_str::<Value>(&body) {
+                    let st = v.get("state").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    let api_key = v.get("apiKey").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    let pending = state.oauth_pending.lock().ok()
+                        .and_then(|mut m| m.remove(&st));
+                    if pending.is_some() && !api_key.is_empty() {
+                        let _ = save_oauth_token(&state, &provider_id, &json!({
+                            "access_token": api_key, "refresh_token": api_key,
+                            "token_type": "api_key",
+                            "accountId": v.get("userId").cloned().unwrap_or(Value::Null),
+                        }));
+                        let payload = "{\"success\":true}";
+                        let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\n{cors}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}", payload.len()).as_bytes()).await;
+                        return;
+                    }
+                }
+                let payload = "{\"success\":false}";
+                let _ = stream.write_all(format!("HTTP/1.1 400 Bad Request\r\n{cors}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}", payload.len()).as_bytes()).await;
+                continue;
+            }
+            // Standard GET ?code&state — reuse the gateway callback logic
+            // by exchanging directly with the pending PKCE verifier.
+            let code = params.get("code").cloned().unwrap_or_default();
+            let st = params.get("state").cloned().unwrap_or_default();
+            let pending = state.oauth_pending.lock().ok()
+                .and_then(|mut m| m.remove(&st));
+            let html_ok = "<!doctype html><html><body style=\"font-family:sans-serif;background:#0a0a0a;color:#eee;text-align:center;padding-top:15vh\"><h2>Sign-in complete</h2><p>You can close this tab and return to Urmate Local Gateway.</p></body></html>";
+            let html_err = "<!doctype html><html><body style=\"font-family:sans-serif;background:#0a0a0a;color:#eee;text-align:center;padding-top:15vh\"><h2>Sign-in failed</h2><p>Return to Urmate Local Gateway and try again.</p></body></html>";
+            let Some(pending) = pending else {
+                let _ = stream.write_all(format!("HTTP/1.1 400 Bad Request\r\n{cors}Content-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html_err}", html_err.len()).as_bytes()).await;
+                continue;
+            };
+            if code.is_empty() {
+                let _ = stream.write_all(format!("HTTP/1.1 400 Bad Request\r\n{cors}Content-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html_err}", html_err.len()).as_bytes()).await;
+                continue;
+            }
+            let result = oauth_token_exchange_as(&state, &pending.provider_id, vec![
+                ("grant_type".into(), "authorization_code".into()),
+                ("code".into(), code),
+                ("redirect_uri".into(), pending.redirect_uri.clone()),
+                ("code_verifier".into(), pending.code_verifier.clone()),
+            ], None).await;
+            let (status, html) = if result.is_ok() { ("200 OK", html_ok) } else { ("400 Bad Request", html_err) };
+            let _ = stream.write_all(format!("HTTP/1.1 {status}\r\n{cors}Content-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}", html.len()).as_bytes()).await;
+            return;
+        }
+    });
+}
+
+/// POST /api/oauth/manual {provider, value} — finish manual flows:
+/// M365 paste of final redirect URL/code (exchanged with pending PKCE),
+/// Devin/Zed/WorkBuddy/DeepSeek paste of the shown token.
+pub async fn oauth_manual(State(state): State<Arc<AppState>>, bytes: Bytes) -> Response {
+    let body = parse_body(&bytes).unwrap_or(json!({}));
+    let provider_id = body.get("provider").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let value = body.get("value").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    if provider_id.is_empty() || value.is_empty() {
+        return error_response(400, "manual sign-in needs provider and value");
+    }
+    let merged = state.with_inner(|inner| {
+        crate::presets::find_oauth_provider(&inner.cfg, &provider_id)
+    });
+    let Some(merged) = merged else {
+        return error_response(404, &format!("OAuth provider \"{provider_id}\" is not configured"));
+    };
+    let flow = merged.preset.map(|p| p.flow).unwrap_or("");
+    if flow == "manual-pkce" {
+        // Extract code (+state) from pasted URL or bare code.
+        let mut code = value.clone();
+        let mut st = String::new();
+        if let Some((_, q)) = value.split_once('?') {
+            for pair in q.split('&') {
+                if let Some((k, v)) = pair.split_once('=') {
+                    match k {
+                        "code" => code = crate::util::percent_decode(v),
+                        "state" => st = crate::util::percent_decode(v),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let pending = state.oauth_pending.lock().ok().and_then(|mut m| {
+            if !st.is_empty() { m.remove(&st) } else {
+                let key = m.iter().find(|(_, p)| p.provider_id == provider_id)
+                    .map(|(k, _)| k.clone());
+                key.and_then(|k| m.remove(&k))
+            }
+        });
+        let Some(pending) = pending else {
+            return error_response(400, "No pending sign-in for this provider; click Connect first, then paste");
+        };
+        return match oauth_token_exchange_as(&state, &provider_id, vec![
+            ("grant_type".into(), "authorization_code".into()),
+            ("code".into(), code),
+            ("redirect_uri".into(), pending.redirect_uri.clone()),
+            ("code_verifier".into(), pending.code_verifier.clone()),
+        ], None).await {
+            Ok(v) => json_response(200, v),
+            Err((status, message)) => error_response(status, &message),
+        };
+    }
+    if flow != "manual-token" {
+        return error_response(400, "This provider does not use manual paste sign-in");
+    }
+    // Token may arrive inside a pasted URL.
+    let mut token = value.clone();
+    for key in ["token=", "access_token=", "auth_token="] {
+        if let Some(idx) = value.find(key) {
+            token = value[idx + key.len()..].split(['&', '#', ' ', '"']).next()
+                .unwrap_or("").to_string();
+            token = crate::util::percent_decode(&token);
+            break;
+        }
+    }
+    if token.len() < 8 || token.chars().any(|c| c.is_whitespace()) {
+        return error_response(400, "That does not look like a usable token");
+    }
+    match save_oauth_token(&state, &provider_id, &json!({
+        "access_token": token, "refresh_token": token, "token_type": "Bearer",
+    })) {
+        Ok(()) => json_response(200, json!({"ok": true, "provider": provider_id, "connected": true})),
+        Err(e) => error_response(500, &e),
     }
 }

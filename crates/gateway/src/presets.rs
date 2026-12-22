@@ -154,6 +154,13 @@ pub struct OAuthPreset {
     pub device_params: &'static [(&'static str, &'static str)],
     /// Extra form fields for every token request (exchange + refresh).
     pub token_params: &'static [(&'static str, &'static str)],
+    /// Provider's own loopback callback port (0 = gateway port).
+    /// Each browser-flow provider listens on ITS port, as its
+    /// registered redirect URI expects.
+    pub callback_port: u16,
+    pub callback_path: &'static str,
+    /// Extra authorize-URL query params.
+    pub auth_params: &'static [(&'static str, &'static str)],
 }
 
 impl OAuthPreset {
@@ -186,6 +193,7 @@ const fn op(
         id, name, flow, auth_url, token_url, device_url, client_id, scopes,
         description, source_url, setup_url: "", requires_own_app: false,
         device_pkce: false, device_params: &[], token_params: &[],
+        callback_port: 0, callback_path: "/callback", auth_params: &[],
     }
 }
 
@@ -214,6 +222,7 @@ pub static OAUTH_PRESETS: &[OAuthPreset] = &[
     // per-app registration program). `referrer` is xAI's requested
     // attribution so logins name this app, not Grok CLI.
     OAuthPreset {
+        callback_port: 56121,
         device_params: &[("referrer", "urmate-local-gateway")],
         ..op("xai-grok", "xAI Grok", "device",
        "https://auth.x.ai/oauth2/authorize",
@@ -273,7 +282,7 @@ pub static OAUTH_PRESETS: &[OAuthPreset] = &[
        "https://huggingface.co/docs/hub/oauth")
     },
     OAuthPreset {
-        requires_own_app: true,
+        requires_own_app: true, callback_port: 51121,
         setup_url: "https://console.cloud.google.com/apis/credentials",
         ..op("google-gemini", "Google / Gemini (your own app)", "own-app-pkce",
        "https://accounts.google.com/o/oauth2/v2/auth",
@@ -283,7 +292,7 @@ pub static OAUTH_PRESETS: &[OAuthPreset] = &[
        "https://console.cloud.google.com/apis/credentials")
     },
     OAuthPreset {
-        requires_own_app: true,
+        requires_own_app: true, callback_port: 54545,
         setup_url: "https://platform.claude.com/docs/en/manage-claude/oauth-apps/linked-billing/set-up-your-app",
         ..op("anthropic", "Anthropic Claude (your own app)", "own-app-pkce",
        "https://auth.claude.com/oauth/authorize",
@@ -292,6 +301,107 @@ pub static OAUTH_PRESETS: &[OAuthPreset] = &[
        "Optional, your own app: Anthropic prohibits reusing the Claude Code client in third-party tools, so it is not seeded. Create your own Claude Platform OAuth app (beta; exact-match HTTPS redirect URI, so register a tunnel/HTTPS callback), then Edit this preset and paste its client id.",
        "https://platform.claude.com/docs/en/manage-claude/oauth-apps/linked-billing/set-up-your-app")
     },
+    // ---- Full OAuth provider set (separate OAuth section) ----
+    // Browser flows listen on each provider's own callback port.
+    OAuthPreset { callback_port: 1455, callback_path: "/auth/callback",
+        auth_params: &[("codex_cli_simplified_flow","true"),("originator","codex_cli_rs"),("id_token_add_organizations","true")],
+        ..op("chatgpt-codex", "ChatGPT Codex", "pkce",
+       "https://auth.openai.com/oauth/authorize",
+       "https://auth.openai.com/oauth/token",
+       "https://auth.openai.com/api/accounts/deviceauth/usercode",
+       "app_EMoamEEZ73f0CkXaXp7hrann",
+       &["openid","profile","email","offline_access","api.connectors.read","api.connectors.invoke"],
+       "One click browser sign-in on callback port 1455 (/auth/callback), or device code at auth.openai.com/codex/device. Public installed-app client, PKCE, no secret.",
+       "https://auth.openai.com/codex/device") },
+    OAuthPreset { requires_own_app: true, callback_port: 54545,
+        setup_url: "https://platform.claude.com/docs/en/manage-claude/oauth-apps/linked-billing/set-up-your-app",
+        ..op("anthropic2", "Anthropic Claude (second account)", "own-app-pkce",
+       "https://claude.ai/oauth/authorize",
+       "https://api.anthropic.com/v1/oauth/token", "",
+       "", &["org:create_api_key","user:profile","user:inference"],
+       "Second Anthropic account slot, callback port 54545 (/callback). Own-app client id required (see Anthropic preset).",
+       "https://claude.ai/oauth/authorize") },
+    OAuthPreset { requires_own_app: true, callback_port: 51121,
+        setup_url: "https://console.cloud.google.com/apis/credentials",
+        ..op("google-antigravity", "Google Antigravity", "own-app-pkce",
+       "https://accounts.google.com/o/oauth2/v2/auth",
+       "https://oauth2.googleapis.com/token", "",
+       "", &["https://www.googleapis.com/auth/cloud-platform","https://www.googleapis.com/auth/userinfo.email","https://www.googleapis.com/auth/userinfo.profile","https://www.googleapis.com/auth/cclog","https://www.googleapis.com/auth/experimentsandconfigs"],
+       "Callback port 51121 (/callback). Google token exchange for this client requires a client secret, which is never shipped: register your own Google OAuth client, paste its client id and name the env var holding its secret.",
+       "https://console.cloud.google.com/apis/credentials") },
+    OAuthPreset { requires_own_app: true,
+        setup_url: "https://github.com/settings/applications/new",
+        ..op("github-copilot", "Muse (your own app)", "own-app-device",
+       "https://github.com/login/oauth/authorize",
+       "https://github.com/login/oauth/access_token",
+       "https://github.com/login/device/code",
+       "", &["read:user"],
+       "Device-code sign-in (verify at github.com/login/device), then exchange at api.github.com/copilot_internal/v2/token. Register your own GitHub app with Device Flow enabled and paste its client id; no shared editor client is seeded.",
+       "https://github.com/login/device") },
+    op("nous", "Nous Portal", "device",
+       "", "https://portal.nousresearch.com/api/oauth/token",
+       "https://portal.nousresearch.com/api/oauth/device/code",
+       "hermes-cli", &["inference:invoke"],
+       "One click device-code sign-in to Nous Portal; access token is the inference JWT for inference-api.nousresearch.com/v1.",
+       "https://portal.nousresearch.com"),
+    op("meta-muse", "Meta Muse", "device",
+       "", "https://auth.meta.com/oidc/device/token/",
+       "https://auth.meta.com/oidc/device/authorization/",
+       "1031625952748946", &[],
+       "One click device-code sign-in (verify at auth.meta.com/oauth/device). Public Muse Code client id, no secret. Needs an active Muse Code subscription.",
+       "https://dev.meta.ai"),
+    op("cursor", "Cursor", "cursor-poll",
+       "https://cursor.com/loginDeepControl",
+       "https://api2.cursor.sh/auth/poll", "",
+       "", &[],
+       "One click: opens cursor.com login (PKCE challenge + uuid), gateway polls api2.cursor.sh/auth/poll until approved. No client id or callback port.",
+       "https://cursor.com/loginDeepControl"),
+    OAuthPreset { callback_port: 5959,
+        ..op("command-code", "Command Code", "command-code",
+       "https://commandcode.ai/studio/auth/cli",
+       "https://commandcode.ai", "",
+       "", &[],
+       "One click: sign in at commandcode.ai; it POSTs your API key to this gateway on callback port 5959 (/callback).",
+       "https://commandcode.ai") },
+    OAuthPreset { callback_port: 51733,
+        ..op("orcarouter", "OrcaRouter", "orcarouter-pkce",
+       "https://www.orcarouter.ai/auth",
+       "https://www.orcarouter.ai/api/v1/auth/keys", "",
+       "", &["api"],
+       "One click PKCE sign-in on callback port 51733 (/callback); returns an API key for api.orcarouter.ai. No client id or secret.",
+       "https://www.orcarouter.ai") },
+    op("m365-copilot", "Microsoft 365 Copilot", "manual-pkce",
+       "https://login.microsoftonline.com/organizations/oauth2/v2.0/authorize",
+       "https://login.microsoftonline.com/organizations/oauth2/v2.0/token", "",
+       "c0ab8ce9-e9a0-42e7-b064-33d422df41f1",
+       &["openid","profile","offline_access","https://substrate.office.com/sydney/M365Chat.Read","https://substrate.office.com/sydney/sydney.readwrite"],
+       "Browser sign-in with the public native client; Microsoft redirects to its nativeclient page — paste that final URL/code back here to finish. PKCE, no secret, no local port.",
+       "https://login.microsoftonline.com"),
+    op("kiro", "Kiro", "kiro-device",
+       "", "https://prod.us-east-1.auth.desktop.kiro.dev/oauth/device/poll",
+       "https://prod.us-east-1.auth.desktop.kiro.dev/oauth/device/authorization",
+       "kiro-cli", &[],
+       "One click device sign-in (Google/GitHub) via Kiro desktop auth; no client secret. AWS IAM Identity Center variant registers its own public client at sign-in.",
+       "https://kiro.dev"),
+    op("devin", "Devin / Windsurf", "manual-token",
+       "https://windsurf.com/windsurf/signin",
+       "https://windsurf.com", "",
+       "3GUryQ7ldAeKEuD2obYnppsnmj58eP5u", &[],
+       "Opens Windsurf sign-in (public client, show-auth-token page); paste the on-screen auth token here to finish.",
+       "https://windsurf.com"),
+    op("zed", "Zed", "manual-token",
+       "https://zed.dev", "https://zed.dev", "", "", &[],
+       "Zed native-app login uses an encrypted local callback (random port, RSA). Paste your Zed access token here, or sign in with the Zed app first.",
+       "https://zed.dev"),
+    op("workbuddy-ai", "WorkBuddy AI", "manual-token",
+       "https://www.codebuddy.ai", "https://www.codebuddy.ai", "", "", &[],
+       "Sign in at codebuddy.ai, then paste your WorkBuddy/CodeBuddy token here.",
+       "https://www.codebuddy.ai"),
+    op("dsh-account", "DeepSeek Harness", "manual-token",
+       "https://platform.deepseek.com", "https://platform.deepseek.com", "", "", &[],
+       "Sign in to DeepSeek Harness / platform.deepseek.com, then paste your account token here. Inference: api.deepseek.com/anthropic.",
+       "https://platform.deepseek.com"),
+
 ];
 
 pub fn get_oauth_preset(id: &str) -> Option<&'static OAuthPreset> {
@@ -391,7 +501,8 @@ mod tests {
                 assert!(preset.client_id.is_empty(), "{}", preset.id);
                 assert!(!preset.setup_url.is_empty(), "{}", preset.id);
                 assert!(!preset.one_click(), "{}", preset.id);
-            } else if preset.id != "openrouter" {
+            } else if !matches!(preset.flow,
+                "openrouter-pkce" | "cursor-poll" | "command-code" | "orcarouter-pkce" | "manual-token") {
                 // One-click presets carry a public client id (OpenRouter
                 // genuinely has none).
                 assert!(!preset.client_id.is_empty(), "{}", preset.id);
@@ -409,6 +520,20 @@ mod tests {
         assert_eq!(get_oauth_preset("chatgpt").unwrap().client_id, "dynamic_agent_client");
         assert!(get_oauth_preset("openrouter").unwrap().client_id.is_empty());
         assert!(get_oauth_preset("qwen-code").unwrap().device_pkce);
+        // Every reference OAuth provider is present, browser flows on
+        // their own callback ports.
+        for id in ["chatgpt","chatgpt-codex","anthropic","anthropic2","google-antigravity",
+                   "github-copilot","xai-grok","kimi-code","nous","meta-muse","cursor",
+                   "command-code","orcarouter","m365-copilot","kiro","devin","zed",
+                   "workbuddy-ai","dsh-account"] {
+            assert!(get_oauth_preset(id).is_some(), "missing oauth {id}");
+        }
+        assert_eq!(get_oauth_preset("chatgpt-codex").unwrap().callback_port, 1455);
+        assert_eq!(get_oauth_preset("anthropic").unwrap().callback_port, 54545);
+        assert_eq!(get_oauth_preset("google-antigravity").unwrap().callback_port, 51121);
+        assert_eq!(get_oauth_preset("command-code").unwrap().callback_port, 5959);
+        assert_eq!(get_oauth_preset("orcarouter").unwrap().callback_port, 51733);
+        assert_eq!(get_oauth_preset("xai-grok").unwrap().callback_port, 56121);
     }
 
     #[test]
