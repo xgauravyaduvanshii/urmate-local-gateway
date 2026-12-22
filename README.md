@@ -115,8 +115,8 @@ install/reload the extension, sign in at claude.ai, enable auto-sync, press
 
 ## Download
 
-[![Download Chrome Extension](https://img.shields.io/badge/Download-Chrome%20Extension-ff2e88?style=for-the-badge&logo=googlechrome&logoColor=white)](https://github.com/xgauravyaduvanshii/urmate-local-gateway/releases/download/v0.3.0/urmate-museai-cookie-sync-v3.3.0.zip)
-[![Download Desktop App](https://img.shields.io/badge/Download-Desktop%20App%20%28Windows%20%2F%20macOS%20%2F%20Linux%29-ff1e1e?style=for-the-badge)](https://github.com/xgauravyaduvanshii/urmate-local-gateway/releases/tag/v0.3.0)
+[![Download Chrome Extension](https://img.shields.io/badge/Download-Chrome%20Extension-ff2e88?style=for-the-badge&logo=googlechrome&logoColor=white)](https://github.com/xgauravyaduvanshii/urmate-local-gateway/releases/latest)
+[![Download Desktop App](https://img.shields.io/badge/Download-Desktop%20App%20%28Windows%20%2F%20macOS%20%2F%20Linux%29-ff1e1e?style=for-the-badge)](https://github.com/xgauravyaduvanshii/urmate-local-gateway/releases/latest)
 [![GitHub Release](https://img.shields.io/github/v/release/xgauravyaduvanshii/urmate-local-gateway?style=for-the-badge&color=ff2e88)](https://github.com/xgauravyaduvanshii/urmate-local-gateway/releases)
 
 ### Install the Chrome extension (MuseAI + Gemini + ChatGPT + Claude cookie sync)
@@ -189,7 +189,7 @@ TUNL_SUBDOMAIN=my-gateway ./scripts/tunl-atomic-restart.sh status
 
 </details>
 
-Desktop installers (unsigned) for Windows (.msi/.exe), macOS (.dmg + menu-bar companion) and Linux (.AppImage/.deb/.rpm) are on the [releases page](https://github.com/xgauravyaduvanshii/urmate-local-gateway/releases/tag/v0.3.0).
+Desktop installers (unsigned) for Windows (.msi/.exe), macOS (.dmg + menu-bar companion) and Linux (.AppImage/.deb/.rpm) are on the [releases page](https://github.com/xgauravyaduvanshii/urmate-local-gateway/releases/latest).
 
 ## Quick start
 ```bash

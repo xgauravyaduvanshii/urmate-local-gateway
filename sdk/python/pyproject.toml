@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "urmate-local-gateway-sdk"
-version = "0.3.0"
+version = "0.3.6"
 description = "Python SDK for Urmate Local Gateway — local AI gateway & universal LLM proxy (127.0.0.1:20200)"
 readme = "README.md"
 license = { text = "MIT" }
