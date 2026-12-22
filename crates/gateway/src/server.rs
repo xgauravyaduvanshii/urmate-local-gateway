@@ -1967,6 +1967,46 @@ fn probe_provider(existing: &Provider, body: &Value) -> Provider {
 
 // ---------- route handlers ----------
 
+/// POST /api/open-external — { url } (admin only). Opens a sign-in URL
+/// in the system default browser. The desktop webview blocks
+/// window.open popups, so OAuth Connect goes through here instead:
+/// the gateway runs on the user's own machine, so it can launch the
+/// OS opener. https only (http allowed for loopback), no shell.
+async fn api_open_external(bytes: Bytes) -> Response {
+    let body = match parse_body(&bytes) {
+        Ok(b) => b,
+        Err(e) => return error_response(e.status, &e.message),
+    };
+    let url = body.get("url").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let ok_scheme = url.starts_with("https://")
+        || url.starts_with("http://127.0.0.1")
+        || url.starts_with("http://localhost");
+    if !ok_scheme || url.chars().any(|c| c.is_whitespace() || c.is_control() || c == '"') {
+        return error_response(400, "Only https sign-in URLs can be opened.");
+    }
+    let spawned = if cfg!(target_os = "windows") {
+        std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", url])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+    } else if cfg!(target_os = "macos") {
+        std::process::Command::new("open").arg(url)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+    } else {
+        std::process::Command::new("xdg-open").arg(url)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+    };
+    match spawned {
+        Ok(_) => json_response(200, json!({"ok": true})),
+        Err(e) => error_response(502, &format!("Could not open the system browser: {e}")),
+    }
+}
+
 async fn healthz(State(state): State<Arc<AppState>>) -> Response {
     state.with_inner(|inner| json_response(200, status_payload(&state, inner)))
 }
@@ -3285,6 +3325,7 @@ pub fn build_app(state: Arc<AppState>) -> Router {
                 .delete(crate::mgmt::oauth_delete_provider),
         )
         .route("/api/oauth/start", get(crate::mgmt::oauth_start).post(crate::mgmt::oauth_start_post))
+        .route("/api/open-external", post(api_open_external))
         .route("/api/oauth/callback", get(crate::mgmt::oauth_callback))
         .route("/api/oauth/device", post(crate::mgmt::oauth_device))
         .route("/api/oauth/device/poll", post(crate::mgmt::oauth_device_poll))

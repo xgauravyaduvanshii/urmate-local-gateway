@@ -63,6 +63,18 @@
     }, 3000);
   }
 
+  // Open sign-in in the system default browser via the gateway
+  // (the desktop webview blocks window.open popups). Falls back to
+  // window.open, and the panel sign-in link always remains.
+  async function openExternal(url) {
+    try {
+      await api.raw('POST', '/api/open-external', { url });
+      return true;
+    } catch {
+      return !!window.open(url, '_blank', 'noopener');
+    }
+  }
+
   async function oauthConnect(p) {
     busy = `oauth:${p.id}:connect`;
     try {
@@ -86,8 +98,8 @@
         stopDevicePoll();
         deviceTimer = setInterval(() => pollDevice(p, true), 3000);
       }
-      const win = window.open(url, '_blank', 'noopener');
-      toast(win ? `Opening ${p.name} sign-in…` : 'Popup blocked — use the sign-in link in the OAuth panel');
+      const opened = await openExternal(url);
+      toast(opened ? `Opening ${p.name} sign-in in your browser…` : 'Could not open a browser — use the sign-in link in the OAuth panel');
       pollUntilConnected(p.id);
     } catch (e) { toast(e.message, true); } finally { busy = ''; }
   }
@@ -114,7 +126,7 @@
         status: 'Waiting for you to enter the code…', error: ''
       };
       stopDevicePoll();
-      if (deviceFlow.verificationUrl) window.open(deviceFlow.verificationUrl, '_blank', 'noopener');
+      if (deviceFlow.verificationUrl) await openExternal(deviceFlow.verificationUrl);
       deviceTimer = setInterval(() => pollDevice(p, true), intervalSec * 1000);
     } catch (e) { toast(e.message, true); } finally { busy = ''; }
   }

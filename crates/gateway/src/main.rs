@@ -437,15 +437,22 @@ fn listen_addr(cli: &Cli) -> (String, u16, String) {
 }
 
 fn open_browser(url: &str) {
-    let opener = if cfg!(target_os = "macos") {
-        "open"
-    } else if cfg!(target_os = "windows") {
-        "start"
+    let mut cmd = if cfg!(target_os = "windows") {
+        // `start` is a cmd builtin, not an executable; rundll32 opens
+        // the default browser without shell-quoting the URL.
+        let mut c = std::process::Command::new("rundll32");
+        c.args(["url.dll,FileProtocolHandler", url]);
+        c
+    } else if cfg!(target_os = "macos") {
+        let mut c = std::process::Command::new("open");
+        c.arg(url);
+        c
     } else {
-        "xdg-open"
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(url);
+        c
     };
-    let _ = std::process::Command::new(opener)
-        .arg(url)
+    let _ = cmd
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn();
