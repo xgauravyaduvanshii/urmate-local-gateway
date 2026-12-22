@@ -612,7 +612,10 @@ class Client:
              **ua_headers(self.cfg["user_agent"]),
              "Content-Type": "application/json", "Accept": "application/json",
              "Accept-Language": "en-US,en;q=0.9",
-             "Origin": BASE, "Referer": BASE + "/"}
+             "Origin": BASE, "Referer": BASE + "/",
+             "anthropic-client-platform": "web_claude_ai",
+             "anthropic-client-version": "1.0.0",
+             "x-app-locale": "en-US"}
         h.update(extra or {})
         return h
     def _http_error(self, code):

@@ -23,6 +23,12 @@
 //! Internal Codex subcommands (login, help, update, …) pass straight
 //! through without starting the gateway.
 //!
+//! Hooks: this integration generates no Codex hooks. A user's own
+//! `[[hooks.UserPromptSubmit]]` / `[[hooks.Stop]]` tables in config.toml
+//! (and `hooks.json`, which is never touched) are preserved verbatim
+//! across connect/reload/disconnect and surfaced in status, so a
+//! "hook failed (exit 1)" report points at the hook command itself.
+//!
 //! Owner: Gaurav Kumar Yadav — urmate.tech <gaurav@urmate.tech>, MIT.
 
 use axum::body::Bytes;
@@ -781,8 +787,10 @@ fn build_restored(existing: &str, previous: &PreviousRoot) -> String {
     out
 }
 
-/// Profile file content. Unmanaged single-line root keys from a previous
-/// `urmate` profile are carried over (the original is backed up anyway).
+/// Profile file content. Everything unmanaged from a previous `urmate`
+/// profile is carried over — root keys AND tables (a `[hooks]` /
+/// `[[hooks.Stop]]` table the user put in the profile must survive a
+/// reconnect, not silently vanish; the original is backed up anyway).
 fn build_profile(
     existing: Option<&str>,
     model: &str,
@@ -795,25 +803,111 @@ fn build_profile(
         root_block(model, catalog)
     );
     if let Some(old) = existing {
-        let carried: Vec<&str> = old
+        let carried = strip_owned(old);
+        let carried: Vec<&str> = carried
             .lines()
-            .take_while(|line| table_header(line).is_none())
-            .filter(|line| match assignment(line) {
-                Some((segments, _)) => {
-                    !(segments.len() == 1 && OWNED_ROOT_KEYS.contains(&segments[0].as_str()))
-                }
-                None => false,
+            .filter(|line| {
+                let trimmed = line.trim();
+                trimmed != MARKER
+                    && !trimmed.starts_with("# Urmate Local Gateway profile")
+                    && trimmed != "# Kept from your previous urmate profile:"
             })
             .collect();
-        if !carried.is_empty() {
+        let carried = carried.join("\n");
+        let carried = carried.trim_matches('\n');
+        if !carried.trim().is_empty() {
             out.push_str("# Kept from your previous urmate profile:\n");
-            out.push_str(&carried.join("\n"));
+            out.push_str(carried);
             out.push('\n');
         }
     }
     out.push('\n');
     out.push_str(&provider_table(origin, auth_enabled));
     out
+}
+
+/// Existing user Codex hooks, for status/diagnosis only. This integration
+/// never generates, edits or removes hooks: `[[hooks.<Event>]]` /
+/// `[hooks.<Event>]` tables and a root `hooks = {…}` in config.toml are
+/// preserved verbatim by connect/reload/disconnect, and `hooks.json`
+/// next to the config is never touched. When Codex reports e.g.
+/// "UserPromptSubmit hook failed" (exit 1), the failing command is the
+/// user's own hook — surfacing what exists is how that gets found.
+pub fn detect_hooks(config: &str, codex_home: &Path) -> Value {
+    let mut events: Vec<String> = Vec::new();
+    let mut config_hooks = false;
+    let mut in_root = true;
+    let mut multiline: Option<&str> = None;
+    for line in config.lines() {
+        if let Some(delim) = multiline {
+            if line.contains(delim) {
+                multiline = None;
+            }
+            continue;
+        }
+        let trimmed = line.trim_start();
+        // Array-of-tables: [[hooks.UserPromptSubmit]] /
+        // [[hooks.UserPromptSubmit.hooks]]
+        if let Some(inner) = trimmed
+            .strip_prefix("[[")
+            .and_then(|rest| rest.split("]]").next())
+        {
+            in_root = false;
+            let segments: Vec<&str> = inner.split('.').map(|s| s.trim()).collect();
+            if segments.len() >= 2 && segments[0] == "hooks" {
+                config_hooks = true;
+                let event = segments[1].trim_matches(|c| c == '"' || c == '\'');
+                if !event.is_empty() && !events.iter().any(|e| e == event) {
+                    events.push(event.to_string());
+                }
+            }
+            continue;
+        }
+        if let Some(segments) = table_header(line) {
+            in_root = false;
+            if segments.len() >= 2 && segments[0] == "hooks" {
+                config_hooks = true;
+                if !events.iter().any(|e| e == &segments[1]) {
+                    events.push(segments[1].clone());
+                }
+            }
+            continue;
+        }
+        if in_root {
+            if let Some((segments, _)) = assignment(line) {
+                if segments.len() == 1 && segments[0] == "hooks" {
+                    config_hooks = true;
+                }
+            }
+        }
+        for delim in ["\"\"\"", "'''"] {
+            if line.matches(delim).count() % 2 == 1 {
+                multiline = Some(delim);
+            }
+        }
+    }
+    let hooks_json_path = codex_home.join("hooks.json");
+    let mut hooks_json = false;
+    if let Ok(raw) = std::fs::read_to_string(&hooks_json_path) {
+        hooks_json = true;
+        if let Ok(value) = serde_json::from_str::<Value>(&raw) {
+            if let Some(map) = value.get("hooks").and_then(|h| h.as_object()) {
+                for event in map.keys() {
+                    if !events.iter().any(|e| e == event) {
+                        events.push(event.clone());
+                    }
+                }
+            }
+        }
+    }
+    json!({
+        "present": config_hooks || hooks_json,
+        "events": events,
+        "configHooks": config_hooks,
+        "hooksJson": hooks_json,
+        "hooksJsonPath": hooks_json_path.display().to_string(),
+        "managedByGateway": false,
+    })
 }
 
 // ------------------------------------------------------------- file IO
@@ -1044,6 +1138,19 @@ fn sh_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
+/// PowerShell single-quoted literal: an apostrophe in a Windows path
+/// (e.g. `C:\Users\O'Brien\...`) must be doubled or the generated
+/// `codex.ps1` is a parse error and every launch exits 1.
+fn ps_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+/// Literal text inside a generated `.cmd` file: `%` starts a variable
+/// expansion in batch files, so a path containing it must be doubled.
+fn cmd_literal(value: &str) -> String {
+    value.replace('%', "%%")
+}
+
 fn gateway_exe() -> String {
     std::env::current_exe()
         .map(|p| p.display().to_string())
@@ -1062,10 +1169,14 @@ pub fn unix_shim_script(real: &Path, origin: &str, port: u16, auth_enabled: bool
     };
     format!(
         r#"#!/bin/sh
-# {SHIM_MARKER} v1 — installed by Urmate Local Gateway (dashboard: Clients -> Codex).
+# {SHIM_MARKER} v2 — installed by Urmate Local Gateway (dashboard: Clients -> Codex).
 # urmate-real-codex: {real}
 # Remove with: ulg codex shim uninstall   (bypass once with ULG_CODEX_SHIM_BYPASS=1)
 REAL_CODEX={real_q}
+if [ ! -x "$REAL_CODEX" ]; then
+  echo "urmate: real Codex not found at $REAL_CODEX; reinstall Codex, then run: ulg codex shim install" >&2
+  exit 127
+fi
 if [ -n "$ULG_CODEX_SHIM_ACTIVE" ] || [ -n "$ULG_CODEX_SHIM_BYPASS" ]; then
   exec "$REAL_CODEX" "$@"
 fi
@@ -1090,9 +1201,12 @@ case "$sub" in
     exec "$REAL_CODEX" "$@" ;;
 esac
 # Make sure the gateway is up; start it detached when it is not.
-if ! curl -fsS -m 2 {origin_q}/healthz >/dev/null 2>&1; then
-  mkdir -p "$HOME/.urmate-gateway" 2>/dev/null
-  nohup {exe_q} start --port {port} >>"$HOME/.urmate-gateway/codex-shim.log" 2>&1 &
+# Fail open: no curl, no HOME, gateway down or slow — Codex still
+# launches (its own hooks must never inherit a shim failure).
+if command -v curl >/dev/null 2>&1 && ! curl -fsS -m 2 {origin_q}/healthz >/dev/null 2>&1; then
+  log_dir="${{HOME:-/tmp}}/.urmate-gateway"
+  mkdir -p "$log_dir" 2>/dev/null || log_dir=/tmp
+  nohup {exe_q} start --port {port} >>"$log_dir/codex-shim.log" 2>&1 &
   i=0
   while [ "$i" -lt 25 ]; do
     curl -fsS -m 1 {origin_q}/healthz >/dev/null 2>&1 && break
@@ -1112,20 +1226,73 @@ exec "$REAL_CODEX" "$@"
 }
 
 /// Windows CMD wrapper (same contract as the Unix shim).
+///
+/// Fail-open rules learned the hard way: no `goto` inside a parenthesised
+/// `for` block (cmd.exe misparses it), no `timeout` (it errors with
+/// "Input redirection is not supported" when stdin is redirected, as it
+/// is for Codex hook processes, leaving ERRORLEVEL=1), `call` the real
+/// Codex (npm installs `codex.cmd`; invoking it without `call` transfers
+/// control and never returns, so a hook script that shells out to
+/// `codex` loses its own exit path), and always launch Codex even when
+/// the gateway never comes up.
 pub fn windows_shim_script(real: &Path, origin: &str, port: u16, auth_enabled: bool) -> String {
     let key_line = if auth_enabled {
         format!("rem Gateway auth is on: set {ENV_KEY}=<your gateway key> before running codex.")
     } else {
         format!("if not defined {ENV_KEY} set \"{ENV_KEY}=ulg-local\"")
     };
-    format!(
-        "@echo off\r\nrem {SHIM_MARKER} v1 - installed by Urmate Local Gateway (dashboard: Clients - Codex).\r\nrem urmate-real-codex: {real}\r\nrem Remove with: ulg codex shim uninstall\r\nset \"REAL_CODEX={real}\"\r\nif defined ULG_CODEX_SHIM_ACTIVE goto run\r\nif defined ULG_CODEX_SHIM_BYPASS goto run\r\nset \"ULG_CODEX_SHIM_ACTIVE=1\"\r\n{key_line}\r\ncurl -fsS -m 2 {origin}/healthz >nul 2>&1\r\nif not errorlevel 1 goto run\r\nstart \"\" /b \"{exe}\" start --port {port} >nul 2>&1\r\nrem brief wait for the gateway to answer\r\nfor /l %%i in (1,1,25) do (curl -fsS -m 1 {origin}/healthz >nul 2>&1 && goto run & timeout /t 1 /nobreak >nul)\r\necho urmate: gateway did not come up at {origin}; launching Codex anyway. 1>&2\r\n:run\r\n\"%REAL_CODEX%\" %*\r\nexit /b %ERRORLEVEL%\r\n",
-        real = real.display(),
-        exe = gateway_exe(),
-    )
+    let lines = [
+        "@echo off".to_string(),
+        format!("rem {SHIM_MARKER} v2 - installed by Urmate Local Gateway (dashboard: Clients - Codex)."),
+        format!("rem urmate-real-codex: {}", real.display()),
+        "rem Remove with: ulg codex shim uninstall".to_string(),
+        // A caller with delayed expansion on (cmd /V:ON) must not expand
+        // `!...!` sequences inside paths below.
+        "setlocal DisableDelayedExpansion".to_string(),
+        format!("set \"REAL_CODEX={}\"", cmd_literal(&real.display().to_string())),
+        "if exist \"%REAL_CODEX%\" goto have_codex".to_string(),
+        "echo urmate: real Codex not found at \"%REAL_CODEX%\"; reinstall Codex, then run: ulg codex shim install 1>&2".to_string(),
+        "exit /b 127".to_string(),
+        ":have_codex".to_string(),
+        "if defined ULG_CODEX_SHIM_ACTIVE goto run".to_string(),
+        "if defined ULG_CODEX_SHIM_BYPASS goto run".to_string(),
+        "set \"ULG_CODEX_SHIM_ACTIVE=1\"".to_string(),
+        key_line,
+        format!("curl -fsS -m 2 \"{origin}/healthz\" >nul 2>&1"),
+        "if not errorlevel 1 goto run".to_string(),
+        format!(
+            "start \"\" /b \"{}\" start --port {port} >nul 2>&1",
+            cmd_literal(&gateway_exe())
+        ),
+        "rem brief wait (~5s) for the gateway to answer; ping is the sleep".to_string(),
+        "set /a ULG_TRIES=0".to_string(),
+        ":ulg_wait".to_string(),
+        "set /a ULG_TRIES+=1".to_string(),
+        format!("curl -fsS -m 1 \"{origin}/healthz\" >nul 2>&1"),
+        "if not errorlevel 1 goto run".to_string(),
+        "if %ULG_TRIES% GEQ 10 goto ulg_giveup".to_string(),
+        "ping -n 2 127.0.0.1 >nul 2>&1".to_string(),
+        "goto ulg_wait".to_string(),
+        ":ulg_giveup".to_string(),
+        format!("echo urmate: gateway did not come up at {origin}; launching Codex anyway. 1>&2"),
+        ":run".to_string(),
+        "call \"%REAL_CODEX%\" %*".to_string(),
+        "set \"ULG_EXIT=%ERRORLEVEL%\"".to_string(),
+        // %ULG_EXIT% expands before endlocal runs (whole line is parsed
+        // first), so Codex's real exit code survives the setlocal scope.
+        "endlocal & exit /b %ULG_EXIT%".to_string(),
+    ];
+    lines.join("\r\n") + "\r\n"
 }
 
 /// PowerShell companion wrapper for shells that prefer `codex.ps1`.
+///
+/// Fail-open: a profile with `$ErrorActionPreference = 'Stop'`, a gateway
+/// that is down, or a stale gateway exe path must never abort the launch
+/// with exit 1 before real Codex runs — Codex surfaces that as hook /
+/// session failures. Paths are single-quote-escaped (apostrophes in
+/// `C:\Users\O'Brien\...`), and a `$null` `$LASTEXITCODE` (real Codex
+/// was a `.ps1` that set none) exits 0, not an error.
 pub fn powershell_shim_script(real: &Path, origin: &str, port: u16, auth_enabled: bool) -> String {
     let key_line = if auth_enabled {
         format!("# Gateway auth is on: $env:{ENV_KEY} = '<your gateway key>' before running codex.")
@@ -1133,9 +1300,33 @@ pub fn powershell_shim_script(real: &Path, origin: &str, port: u16, auth_enabled
         format!("if (-not $env:{ENV_KEY}) {{ $env:{ENV_KEY} = 'ulg-local' }}")
     };
     format!(
-        "# {SHIM_MARKER} v1 - installed by Urmate Local Gateway.\n# urmate-real-codex: {real}\n$RealCodex = '{real}'\nif (-not $env:ULG_CODEX_SHIM_ACTIVE -and -not $env:ULG_CODEX_SHIM_BYPASS) {{\n  $env:ULG_CODEX_SHIM_ACTIVE = '1'\n  {key_line}\n  try {{ Invoke-WebRequest -UseBasicParsing -TimeoutSec 2 '{origin}/healthz' | Out-Null }}\n  catch {{\n    Start-Process -WindowStyle Hidden -FilePath '{exe}' -ArgumentList 'start','--port','{port}'\n    for ($i = 0; $i -lt 25; $i++) {{\n      Start-Sleep -Milliseconds 200\n      try {{ Invoke-WebRequest -UseBasicParsing -TimeoutSec 1 '{origin}/healthz' | Out-Null; break }} catch {{}}\n    }}\n  }}\n}}\n& $RealCodex @args\nexit $LASTEXITCODE\n",
+        "# {SHIM_MARKER} v2 - installed by Urmate Local Gateway.\n\
+         # urmate-real-codex: {real}\n\
+         $ErrorActionPreference = 'Continue'\n\
+         $RealCodex = {real_q}\n\
+         if (-not (Test-Path -LiteralPath $RealCodex)) {{\n\
+         \x20 Write-Host \"urmate: real Codex not found at $RealCodex; reinstall Codex, then run: ulg codex shim install\"\n\
+         \x20 exit 127\n\
+         }}\n\
+         if (-not $env:ULG_CODEX_SHIM_ACTIVE -and -not $env:ULG_CODEX_SHIM_BYPASS) {{\n\
+         \x20 $env:ULG_CODEX_SHIM_ACTIVE = '1'\n\
+         \x20 {key_line}\n\
+         \x20 try {{ Invoke-WebRequest -UseBasicParsing -TimeoutSec 2 '{origin}/healthz' | Out-Null }}\n\
+         \x20 catch {{\n\
+         \x20   try {{ Start-Process -WindowStyle Hidden -FilePath {exe_q} -ArgumentList 'start','--port','{port}' }} catch {{}}\n\
+         \x20   for ($i = 0; $i -lt 25; $i++) {{\n\
+         \x20     Start-Sleep -Milliseconds 200\n\
+         \x20     try {{ Invoke-WebRequest -UseBasicParsing -TimeoutSec 1 '{origin}/healthz' | Out-Null; break }} catch {{}}\n\
+         \x20   }}\n\
+         \x20 }}\n\
+         }}\n\
+         & $RealCodex @args\n\
+         $UlgExit = $LASTEXITCODE\n\
+         if ($null -eq $UlgExit) {{ $UlgExit = 0 }}\n\
+         exit $UlgExit\n",
         real = real.display(),
-        exe = gateway_exe(),
+        real_q = ps_quote(&real.display().to_string()),
+        exe_q = ps_quote(&gateway_exe()),
     )
 }
 
@@ -1443,6 +1634,26 @@ pub fn status(cfg: &Config, gateway_home: &Path, opts: &CodexOptions) -> Value {
             "No real Codex binary found on PATH. Install Codex (npm i -g @openai/codex) before using the shim.".into(),
         );
     }
+    let hooks = detect_hooks(&config_content, &paths.codex_home);
+    if hooks["present"].as_bool() == Some(true) {
+        let events = hooks["events"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|e| e.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+        warnings.push(format!(
+            "Existing Codex hooks detected{} — Urmate does not generate or modify hooks; connect preserves them verbatim. If Codex reports a hook failed (exit 1), that hook command itself is failing: check its interpreter/path (Windows paths need quoting) or make it fail-open by ending it with exit 0.",
+            if events.is_empty() {
+                String::new()
+            } else {
+                format!(" ({events})")
+            }
+        ));
+    }
     json!({
         "ok": true,
         "state": state,
@@ -1472,6 +1683,7 @@ pub fn status(cfg: &Config, gateway_home: &Path, opts: &CodexOptions) -> Value {
         "connectedAt": journal.get("connectedAt").cloned().unwrap_or(Value::Null),
         "backupDir": journal.get("backupDir").cloned().unwrap_or(Value::Null),
         "shim": shim,
+        "hooks": hooks,
         "commands": commands(cfg, opts, &default_model),
         "note": "Restart Codex (or start a new session) after connecting or reloading models so it loads the catalog.",
     })
@@ -2108,5 +2320,165 @@ mod tests {
             assert!(script.contains("/opt/codex/bin/codex"));
             assert!(!script.contains("ulg-local"), "auth-on shim must not fake a key");
         }
+    }
+
+    #[test]
+    fn shim_templates_fail_open_on_windows_paths() {
+        // Apostrophe + spaces + % in a Windows profile path: the exact
+        // shape that used to make codex.ps1 a parse error (exit 1) and
+        // codex.cmd expand a bogus variable.
+        let real = Path::new(r"C:\Users\O'Brien %USER%\AppData\Roaming\npm\codex.cmd");
+        let cmd = windows_shim_script(real, "http://127.0.0.1:20200", 20200, false);
+        assert!(cmd.contains(r#"set "REAL_CODEX=C:\Users\O'Brien %%USER%%\AppData\Roaming\npm\codex.cmd""#), "{cmd}");
+        // npm's codex.cmd must be `call`ed or control never returns to
+        // the caller (e.g. a hook script that shells out to `codex`).
+        assert!(cmd.contains("call \"%REAL_CODEX%\" %*"), "{cmd}");
+        assert!(cmd.contains("endlocal & exit /b %ULG_EXIT%"), "{cmd}");
+        // No goto-in-for-block, no `timeout` (errors under redirected
+        // stdin, as in hook processes, leaving ERRORLEVEL=1).
+        assert!(!cmd.contains("timeout /t"), "{cmd}");
+        assert!(!cmd.contains("for /l"), "{cmd}");
+        assert!(cmd.contains("\r\n"), "cmd files need CRLF: {cmd:?}");
+
+        let ps = powershell_shim_script(real, "http://127.0.0.1:20200", 20200, false);
+        assert!(
+            ps.contains(r"$RealCodex = 'C:\Users\O''Brien %USER%\AppData\Roaming\npm\codex.cmd'"),
+            "{ps}"
+        );
+        // Gateway down / stale exe / EAP=Stop profile must not abort the
+        // launch before real Codex runs.
+        assert!(ps.contains("$ErrorActionPreference = 'Continue'"), "{ps}");
+        assert!(ps.contains("try { Start-Process"), "{ps}");
+        assert!(ps.contains("if ($null -eq $UlgExit) { $UlgExit = 0 }"), "{ps}");
+
+        let unix = unix_shim_script(
+            Path::new("/home/o'brien/.local/bin/codex"),
+            "http://127.0.0.1:20200",
+            20200,
+            false,
+        );
+        assert!(unix.contains("command -v curl"), "{unix}");
+        assert!(unix.contains("launching Codex anyway"), "{unix}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_shim_launches_codex_when_gateway_down() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_root("shimdown");
+        let real = root.join("codex-real");
+        std::fs::write(&real, "#!/bin/sh\necho real-ran \"$@\"\nexit 7\n").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let shim = root.join("codex");
+        // Port 1: nothing answers /healthz, gateway start cannot fix it.
+        std::fs::write(
+            &shim,
+            unix_shim_script(&real, "http://127.0.0.1:1", 1, false),
+        )
+        .unwrap();
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let out = std::process::Command::new(&shim)
+            .args(["exec", "hi"])
+            .env("HOME", &root)
+            .env_remove("ULG_CODEX_SHIM_ACTIVE")
+            .env_remove("ULG_CODEX_SHIM_BYPASS")
+            .output()
+            .unwrap();
+        // Fail open: Codex still launches and ITS exit code propagates,
+        // the shim never substitutes a failure of its own (exit 1).
+        assert_eq!(out.status.code(), Some(7), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("real-ran exec hi"));
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("launching Codex anyway"),
+            "{out:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn user_hooks_survive_connect_reload_disconnect() {
+        let root = temp_root("hooks");
+        let home = root.join("home");
+        let gw = root.join("gw");
+        std::fs::create_dir_all(home.join(".codex")).unwrap();
+        // Realistic user hooks: array-of-tables, Windows + POSIX command
+        // paths, `=` and braces inside command strings, CRLF endings.
+        let hooks_toml = concat!(
+            "[features]\r\n",
+            "hooks = true\r\n",
+            "\r\n",
+            "[[hooks.UserPromptSubmit]]\r\n",
+            "[[hooks.UserPromptSubmit.hooks]]\r\n",
+            "type = \"command\"\r\n",
+            "command = 'python \"C:\\Users\\Gaurav\\.codex\\hooks\\prompt.py\" --mode=fast {json}'\r\n",
+            "timeout = 5\r\n",
+            "\r\n",
+            "[[hooks.Stop]]\r\n",
+            "[[hooks.Stop.hooks]]\r\n",
+            "type = \"command\"\r\n",
+            "command = \"bash ~/.codex/hooks/stop.sh || exit 0\"\r\n",
+        );
+        let original = format!("model = \"gpt-5\"\nmodel_provider = \"openai\"\n\n{hooks_toml}");
+        std::fs::write(home.join(".codex/config.toml"), &original).unwrap();
+        let hooks_json = "{\n  \"hooks\": {\n    \"SessionStart\": [{\"hooks\": [{\"type\": \"command\", \"command\": \"echo hi\"}]}]\n  }\n}\n";
+        std::fs::write(home.join(".codex/hooks.json"), hooks_json).unwrap();
+        // Hooks a user put in a previous urmate profile survive too.
+        std::fs::write(
+            home.join(".codex/urmate.config.toml"),
+            "model = \"old/model\"\n\n[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ntype = \"command\"\ncommand = \"echo profile-stop\"\n",
+        )
+        .unwrap();
+
+        let cfg = cfg_with_models();
+        let opts = opts_for(&root);
+        let connected = connect(&cfg, &gw, &opts).unwrap();
+        assert_eq!(connected["hooks"]["present"], true, "{connected}");
+        assert_eq!(connected["hooks"]["managedByGateway"], false);
+        let events: Vec<&str> = connected["hooks"]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e.as_str())
+            .collect();
+        assert!(events.contains(&"UserPromptSubmit"), "{events:?}");
+        assert!(events.contains(&"Stop"), "{events:?}");
+        assert!(events.contains(&"SessionStart"), "{events:?}");
+
+        for round in 0..2 {
+            if round == 1 {
+                reload_models(&cfg, &gw, &opts).unwrap();
+            }
+            let config = std::fs::read_to_string(home.join(".codex/config.toml")).unwrap();
+            assert!(config.contains("[[hooks.UserPromptSubmit]]"), "{config}");
+            assert!(config.contains("[[hooks.Stop]]"), "{config}");
+            assert!(
+                config.contains(
+                    r#"command = 'python "C:\Users\Gaurav\.codex\hooks\prompt.py" --mode=fast {json}'"#
+                ),
+                "{config}"
+            );
+            assert!(config.contains("command = \"bash ~/.codex/hooks/stop.sh || exit 0\""));
+            assert!(config.contains("hooks = true"));
+            // hooks.json is never touched, byte for byte.
+            assert_eq!(
+                std::fs::read_to_string(home.join(".codex/hooks.json")).unwrap(),
+                hooks_json
+            );
+            let profile =
+                std::fs::read_to_string(home.join(".codex/urmate.config.toml")).unwrap();
+            assert!(profile.contains("command = \"echo profile-stop\""), "{profile}");
+            assert_eq!(profile.matches("[model_providers.urmate]").count(), 1);
+        }
+
+        disconnect(&cfg, &gw, &opts).unwrap();
+        let restored = std::fs::read_to_string(home.join(".codex/config.toml")).unwrap();
+        assert!(restored.contains("[[hooks.UserPromptSubmit]]"), "{restored}");
+        assert!(restored.contains("[[hooks.Stop]]"), "{restored}");
+        assert!(restored.contains("model_provider = \"openai\""), "{restored}");
+        assert_eq!(
+            std::fs::read_to_string(home.join(".codex/hooks.json")).unwrap(),
+            hooks_json
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

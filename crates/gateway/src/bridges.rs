@@ -61,6 +61,14 @@ fn bridge(
 /// including providers whose own dialect is Anthropic or Gemini, with
 /// tool calls translated in both directions.
 pub fn codex_config(ctx: &BridgeContext, wire_api: &str) -> String {
+    // Responses wire API also speaks WebSocket mode: Codex upgrades
+    // GET {base_url}/responses. The gateway serves that upgrade, so
+    // advertise it (chat wire API has no WebSocket transport).
+    let ws_lines = if wire_api == "responses" {
+        "requires_openai_auth = false\nsupports_websockets = true\n"
+    } else {
+        ""
+    };
     format!(
         r#"# Urmate Local Gateway — Codex provider (wire_api = "{wire_api}")
 # Paste into ~/.codex/config.toml, then: export ULG_API_KEY="{key}"
@@ -72,10 +80,11 @@ name = "Urmate Local Gateway"
 base_url = "{v1}"
 env_key = "ULG_API_KEY"
 wire_api = "{wire_api}"
-"#,
+{ws_lines}"#,
         key = ctx.key_placeholder(),
         model = ctx.model,
         v1 = ctx.v1(),
+        ws_lines = ws_lines,
     )
 }
 

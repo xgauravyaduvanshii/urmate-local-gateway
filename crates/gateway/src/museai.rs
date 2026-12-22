@@ -442,6 +442,54 @@ fn stop_sidecar(state: &AppState) {
     *state.museai.started_at.lock().expect("museai lock") = None;
 }
 
+/// Auto-start the sidecar on gateway boot when MuseAI was left enabled.
+///
+/// `api_start` persists the provider as enabled in the gateway config,
+/// so after a gateway restart `museai/museai-chat` was still listed and
+/// routed to — but nothing restarted the sidecar child, so every
+/// request (e.g. Codex's HTTPS fallback after a failed WebSocket
+/// upgrade) died with connection-refused 502s recorded in usage.
+/// Mirrors `tunl::maybe_auto_start`; a no-op unless enabled.
+pub fn maybe_auto_start(state: &Arc<AppState>) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static DONE: AtomicBool = AtomicBool::new(false);
+    if DONE.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let settings = load_settings(&state.home);
+    if !settings.enabled || child_status(state).0 {
+        return;
+    }
+    // An externally started sidecar already listening on the port is
+    // fine as-is; spawning ours would only collide with it.
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], settings.port));
+    if std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(300)).is_ok() {
+        persist_provider(state, settings.port, true);
+        return;
+    }
+    let state = state.clone();
+    std::thread::spawn(move || match start_sidecar(&state, &settings) {
+        Ok(()) => {
+            persist_provider(&state, settings.port, true);
+            println!("[museai] Sidecar auto-started on port {}", settings.port);
+        }
+        Err(e) => {
+            // Do not leave an enabled provider pointing at a dead
+            // sidecar: its models would keep routing into 502s.
+            // Starting MuseAI from the dashboard re-enables it.
+            persist_provider(&state, settings.port, false);
+            state.with_inner(|inner| {
+                inner.usage.log(
+                    "error",
+                    &format!("MuseAI sidecar auto-start failed, provider disabled: {e}"),
+                    json!({}),
+                )
+            });
+            eprintln!("[museai] auto-start failed, provider disabled: {e}");
+        }
+    });
+}
+
 fn status_payload(state: &AppState) -> Value {
     let settings = load_settings(&state.home);
     let (running, pid) = child_status(state);

@@ -1754,7 +1754,7 @@ async fn doctor(cli: &Cli, as_json: bool) -> Result<(), String> {
     } else {
         "no outbound proxy configured (HTTP_PROXY/HTTPS_PROXY/ALL_PROXY or config proxy)".into()
     });
-    check("websocket", true, "GET /v1/responses/ws (axum ws)".into());
+    check("websocket", true, "GET /v1/responses WebSocket upgrade (axum ws)".into());
     check("build", true, format!("v{} {} {}",
         env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH));
     let all_ok = checks.iter().all(|c| c["ok"].as_bool().unwrap_or(false));

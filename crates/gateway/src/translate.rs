@@ -2094,11 +2094,21 @@ impl ClientStreamWriter {
         let mut obj = json!({
             "id": self.id, "object": "response", "created_at": self.created,
             "status": status, "model": self.model, "output": output,
-            "output_text": self.text
+            "output_text": self.text,
+            // Standard Responses fields strict clients (Codex) deserialize;
+            // omitting them is tolerated by some parsers, not all.
+            "parallel_tool_calls": true, "tool_choice": "auto", "tools": [],
+            "metadata": {}, "temperature": null, "top_p": null,
+            "reasoning": null, "text": {"format": {"type": "text"}},
+            "truncation": "disabled", "max_output_tokens": null,
+            "previous_response_id": null, "instructions": null,
+            "error": null, "incomplete_details": null, "service_tier": "default"
         });
         if let Some(u) = usage {
             obj["usage"] = json!({"input_tokens":u.prompt_tokens,
-                "output_tokens":u.completion_tokens,"total_tokens":u.total_tokens});
+                "output_tokens":u.completion_tokens,"total_tokens":u.total_tokens,
+                "input_tokens_details":{"cached_tokens":0},
+                "output_tokens_details":{"reasoning_tokens":0}});
         }
         obj
     }
@@ -2518,9 +2528,14 @@ impl ClientStreamWriter {
             ClientFormat::Responses => {
                 let seq = self.seq;
                 self.seq += 1;
+                // Responses stream error events carry code/message/param at
+                // top level; Codex reads those to decide retry vs fail.
+                // Keep the nested error object for other clients.
                 vec![Self::frame(
                     Some("error"),
-                    &json!({"type":"error","sequence_number":seq,"error":{"message":message}}),
+                    &json!({"type":"error","sequence_number":seq,
+                        "code":"server_error","message":message,"param":null,
+                        "error":{"message":message,"type":"api_error","code":"server_error"}}),
                 )]
             }
             ClientFormat::Chat => vec![

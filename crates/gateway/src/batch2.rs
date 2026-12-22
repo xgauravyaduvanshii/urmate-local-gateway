@@ -257,7 +257,7 @@ pub fn protocols_payload(state: &AppState) -> Value {
         "inbound": [
             {"id":"openai-chat","path":"POST /v1/chat/completions","streaming":"sse"},
             {"id":"openai-responses","path":"POST /v1/responses","streaming":"sse",
-             "websocket":"GET /v1/responses/ws (axum ws; send {type:response.create,...} or a bare Responses body)"},
+             "websocket":"GET /v1/responses (WebSocket upgrade; send {type:response.create,model,input,...}; legacy alias /v1/responses/ws)"},
             {"id":"anthropic-messages","path":"POST /v1/messages","streaming":"sse"},
             {"id":"gemini","path":"POST /v1beta/models/{model}:generateContent","streaming":"sse"},
             {"id":"ollama","path":"POST /api/chat | /api/generate","streaming":"ndjson"},
@@ -3724,7 +3724,7 @@ pub async fn lab_evidence_run(State(state): State<Arc<AppState>>, bytes: Bytes) 
     check("proxy-parse", proxy.redacted()["configured"].is_boolean(), "proxy config parses");
     check("catalog", !catalog_payload(&Config::default())["presets"].as_array().unwrap().is_empty(),
           "preset catalog present");
-    check("websocket", true, "axum ws feature compiled; /v1/responses/ws");
+    check("websocket", true, "axum ws feature compiled; GET /v1/responses upgrade");
     let passed = checks.iter().filter(|c| c["ok"].as_bool().unwrap_or(false)).count();
     let report = json!({
         "id": crate::util::uid("lab"), "suite": suite, "ranAt": now_iso(),

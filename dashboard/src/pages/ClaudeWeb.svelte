@@ -166,7 +166,7 @@
 
   <div class="card">
     <h3>Extension cookie sync</h3>
-    <p>One shared sync password covers MuseAI, Gemini Web, ChatGPT Web and Claude Web. Set or change it on the <b>MuseAI</b> page, enter the same password + this gateway URL in the Urmate extension, open claude.ai while signed in, and enable auto-sync. Cookies go only to your gateway and are stored privately on this machine.</p>
+    <p>One shared sync password covers MuseAI, Gemini Web, ChatGPT Web and Claude Web. Set or change it on the <b>MuseAI</b> page, enter the same password + this gateway URL in the Urmate extension, open claude.ai while signed in, and enable auto-sync. <b>After updating, reload the extension (v3.6.1+) at chrome://extensions, open claude.ai, then Sync Claude now</b> — this sends cf_clearance + your browser User-Agent, both required to avoid HTTP 403. Cookies go only to your gateway and are stored privately on this machine.</p>
   </div>
 
   <WebAccounts provider="claudeweb" name="Claude Web" {toast}/>

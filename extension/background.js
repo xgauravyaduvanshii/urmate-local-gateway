@@ -389,8 +389,15 @@ async function syncClaudeNow(reason, force) {
       "fail: no claude.ai cookie (log in at claude.ai first)");
     return;
   }
-  cookies.sort((a, b) => a.name.localeCompare(b.name));
-  const cookie = cookies.map((c) => c.name + "=" + c.value).join("; ");
+  const byName = new Map();
+  for (const c of cookies) {
+    const score = (c.domain.startsWith(".") ? 2 : 0) + (c.path || "/").length / 100;
+    if (!byName.has(c.name) || score > byName.get(c.name).score)
+      byName.set(c.name, { c, score });
+  }
+  const unique = [...byName.values()].map((x) => x.c)
+    .sort((a, b) => a.name.localeCompare(b.name));
+  const cookie = unique.map((c) => c.name + "=" + c.value).join("; ");
   try {
     const base = normalizeBase(s.projectUrl);
     const r = await postJson(base, "/api/claudeweb/cookie-sync", {
@@ -403,7 +410,8 @@ async function syncClaudeNow(reason, force) {
       userAgent: (typeof navigator !== "undefined" && navigator.userAgent) || "",
     });
     await recordStatus("lastClaude", r.ok
-      ? "ok (" + reason + ", " + cookies.length + " cookies)"
+      ? "ok (" + reason + ", " + unique.length + " cookies" +
+        (byName.has("cf_clearance") ? ", cf_clearance yes" : ", cf_clearance NO - open claude.ai and reload extension") + ", UA synced)"
       : syncFailure(r));
   } catch (e) {
     await recordStatus("lastClaude",

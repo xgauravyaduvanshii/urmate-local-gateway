@@ -777,7 +777,7 @@ pub(crate) fn status_payload(state: &AppState, inner: &Inner) -> Value {
         "adminAuthEnabled": !inner.cfg.admin_keys.is_empty(),
         "combos": inner.cfg.combos.len(),
         "generation": state.batch2.generation(),
-        "websocket": "/v1/responses/ws",
+        "websocket": "/v1/responses",
         "ready": inner.cfg.providers.iter().any(|p| p.enabled),
         "time": now_iso(),
     })
@@ -2880,16 +2880,51 @@ async fn images_generations(State(state): State<Arc<AppState>>, headers: HeaderM
     relay_handler(state, "images", headers, bytes).await
 }
 
-/// WebSocket Responses transport (1.16, axum `ws` feature compiled in).
-/// Protocol: connect to /v1/responses/ws (gateway auth as usual), send
-/// {"type":"response.create","response":{...Responses body...}} or a bare
-/// Responses body; the server streams Responses events back as JSON text
-/// frames (same event payloads as SSE `data:` lines), ending with
-/// response.completed / response.failed. {"type":"ping"} -> {"type":"pong"}.
+/// WebSocket Responses transport (axum `ws` feature compiled in).
+///
+/// Canonical endpoint is the Responses path itself: Codex (with
+/// `supports_websockets = true`, which our own Codex connect writes) and
+/// the OpenAI SDKs upgrade `GET /v1/responses` to a WebSocket — there is
+/// no `/ws` suffix in the protocol. Serving only `/v1/responses/ws` made
+/// that upgrade hit the POST-only route and fail with 405, after which
+/// Codex retried, fell back to HTTPS POST, and surfaced whatever upstream
+/// error that produced. `/v1/responses/ws` stays as a legacy alias.
+///
+/// Client frames (OpenAI Responses WebSocket mode):
+/// `{"type":"response.create", ...Responses body fields at top level...}`
+/// — flattened, NOT nested under `"response"` (the nested form and a bare
+/// Responses body are still accepted for older gateway clients).
+/// `generate:false` is a prewarm: no model call, no usage recorded; the
+/// returned response id can be chained via `previous_response_id`, and
+/// later turns may send only incremental `input` items with
+/// `previous_response_id` (connection-local cache reconstructs the full
+/// input; a full-history resend is detected and used as-is).
+/// Server frames are the same event payloads as SSE `data:` lines
+/// (response.created … response.completed / response.failed), with
+/// `stream_id` echoed when the client sent one. No greeting frame is
+/// sent on the canonical path (Codex's event parser does not expect
+/// one); the legacy alias keeps its `session.created` greeting.
 async fn responses_ws(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     ws: Option<axum::extract::ws::WebSocketUpgrade>,
+) -> Response {
+    responses_ws_inner(state, headers, ws, false).await
+}
+
+async fn responses_ws_legacy(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    ws: Option<axum::extract::ws::WebSocketUpgrade>,
+) -> Response {
+    responses_ws_inner(state, headers, ws, true).await
+}
+
+async fn responses_ws_inner(
+    state: Arc<AppState>,
+    headers: HeaderMap,
+    ws: Option<axum::extract::ws::WebSocketUpgrade>,
+    legacy: bool,
 ) -> Response {
     let authed = state.with_inner(|inner| check_auth(&inner.cfg, &headers));
     if !authed {
@@ -2898,103 +2933,471 @@ async fn responses_ws(
     }
     let Some(ws) = ws else {
         return json_response(426, json!({"error": {
-            "message": "WebSocket upgrade required. Connect with a WebSocket client and send {\"type\":\"response.create\",\"response\":{...}}, or use POST /v1/responses with stream=true.",
-            "type": "invalid_request_error", "code": 426,
+            "message": "WebSocket upgrade required. Connect a WebSocket client to ws://<host>/v1/responses and send {\"type\":\"response.create\",\"model\":...,\"input\":[...]}, or use POST /v1/responses with stream=true.",
+            "type": "invalid_request_error", "code": "upgrade_required",
             "errorCode": "upgrade_required",
             "fallback": {"method": "POST", "path": "/v1/responses", "stream": true}}}));
     };
-    ws.on_upgrade(move |socket| handle_responses_socket(state, headers, socket))
+    // Codex sends the whole conversation (tools, history, images) in one
+    // response.create frame; axum/tungstenite's default 16 MiB frame cap
+    // would drop the socket on large turns.
+    ws.max_message_size(64 * 1024 * 1024)
+        .max_frame_size(64 * 1024 * 1024)
+        .on_upgrade(move |socket| handle_responses_socket(state, headers, socket, legacy))
+}
+
+/// One normalized client turn from a WebSocket text frame.
+struct WsTurn {
+    /// Responses request body (transport fields stripped, stream forced).
+    body: Value,
+    stream_id: Option<String>,
+    generate: bool,
+    previous_response_id: Option<String>,
+}
+
+/// Normalize a client frame into a turn. `Ok(None)` = frame handled
+/// elsewhere / ignorable (ping, cancel, unknown future event types —
+/// ignoring those is safer than erroring a Codex turn).
+fn normalize_ws_frame(frame: Value) -> Result<Option<WsTurn>, String> {
+    let Some(obj) = frame.as_object() else {
+        return Err("frame is not a JSON object".into());
+    };
+    let frame_type = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    let mut body = match frame_type {
+        // Flattened protocol form: body fields sit next to "type".
+        "response.create" => match obj.get("response") {
+            // Legacy gateway form: {"type":"response.create","response":{...}}
+            Some(nested) if nested.is_object() && !obj.contains_key("model") && !obj.contains_key("input") => {
+                nested.clone()
+            }
+            _ => frame.clone(),
+        },
+        // Bare Responses body (no envelope).
+        "" if obj.contains_key("model") || obj.contains_key("input") => frame.clone(),
+        _ => return Ok(None),
+    };
+    let stream_id = body
+        .get("stream_id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    let generate = body.get("generate").and_then(|v| v.as_bool()).unwrap_or(true);
+    let previous_response_id = body
+        .get("previous_response_id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    if let Some(map) = body.as_object_mut() {
+        // Transport/envelope fields must not leak into the request body
+        // (an upstream Responses provider rejects `generate`, and
+        // `previous_response_id` is resolved against the local cache —
+        // our response ids are gateway-local, unknown upstream).
+        for key in ["type", "stream_id", "generate", "previous_response_id", "background"] {
+            map.remove(key);
+        }
+        map.insert("stream".into(), json!(true));
+    }
+    Ok(Some(WsTurn { body, stream_id, generate, previous_response_id }))
+}
+
+/// Normalize a Responses `input` value to an item array.
+fn ws_input_items(body: &Value) -> Vec<Value> {
+    match body.get("input") {
+        Some(Value::Array(items)) => items.clone(),
+        Some(Value::String(text)) if !text.is_empty() => vec![json!({
+            "type": "message", "role": "user",
+            "content": [{"type": "input_text", "text": text}]})],
+        _ => Vec::new(),
+    }
+}
+
+/// A completed/prewarmed turn kept for `previous_response_id` chaining.
+struct WsCachedTurn {
+    /// Full request body; `input` = merged input + this turn's output.
+    body: Value,
+    /// Length of the merged input before this turn's output was appended,
+    /// so a full-history resend that omits output items is still
+    /// recognized as a resend instead of being duplicated.
+    base_input_len: usize,
+}
+
+/// Resolve a turn against the connection cache: merge incremental input
+/// onto the previous turn, inherit omitted fields (model/instructions/
+/// tools), and strip nothing else. Returns the body to execute, or an
+/// error frame payload when `previous_response_id` is unknown and the
+/// input is clearly only the new items (client should resend in full,
+/// e.g. via the HTTPS fallback).
+fn resolve_ws_turn(
+    cache: &[(String, WsCachedTurn)],
+    turn: &WsTurn,
+) -> Result<Value, Value> {
+    let Some(prev_id) = &turn.previous_response_id else {
+        return Ok(turn.body.clone());
+    };
+    let Some((_, prev)) = cache.iter().rev().find(|(id, _)| id == prev_id) else {
+        let items = ws_input_items(&turn.body);
+        let looks_full = items.len() > 1
+            && items.iter().any(|i| {
+                matches!(
+                    i.get("type").and_then(|v| v.as_str()),
+                    Some("function_call") | Some("reasoning")
+                ) || i.get("role").and_then(|v| v.as_str()) == Some("assistant")
+            });
+        if looks_full {
+            // Full history resent alongside a stale id: just run it.
+            return Ok(turn.body.clone());
+        }
+        return Err(ws_error_frame(
+            400,
+            "previous_response_not_found",
+            &format!(
+                "previous_response_id \"{prev_id}\" is not in this connection's cache; \
+                 resend the full input or reconnect"
+            ),
+            turn.body.get("model").and_then(|v| v.as_str()).unwrap_or(""),
+            turn.stream_id.as_deref(),
+        ));
+    };
+    let prev_items = ws_input_items(&prev.body);
+    let new_items = ws_input_items(&turn.body);
+    let is_resend = (!prev_items.is_empty()
+        && new_items.len() >= prev_items.len()
+        && new_items[..prev_items.len()] == prev_items[..])
+        || (prev.base_input_len > 0
+            && new_items.len() > prev.base_input_len
+            && new_items[..prev.base_input_len] == prev_items[..prev.base_input_len]);
+    let merged = if is_resend {
+        new_items
+    } else {
+        let mut all = prev_items;
+        all.extend(new_items);
+        all
+    };
+    // Previous body as the base so omitted fields inherit; the new turn
+    // overrides whatever it actually sent.
+    let mut body = prev.body.clone();
+    if let (Some(dst), Some(src)) = (body.as_object_mut(), turn.body.as_object()) {
+        for (k, v) in src {
+            if k != "input" {
+                dst.insert(k.clone(), v.clone());
+            }
+        }
+        dst.insert("input".into(), Value::Array(merged));
+        dst.insert("stream".into(), json!(true));
+    }
+    Ok(body)
+}
+
+/// Terminal error frame in the shape Codex parses: `response.failed`
+/// with `response.error.{code,message}`, plus top-level `error`/`status`
+/// for other clients. (The old shape nested the whole HTTP error body
+/// under `error`, which Codex could not read a message from.)
+fn ws_error_frame(
+    status: u16,
+    code: &str,
+    message: &str,
+    model: &str,
+    stream_id: Option<&str>,
+) -> Value {
+    let mut frame = json!({
+        "type": "response.failed",
+        "status": status,
+        "sequence_number": 0,
+        "response": {
+            "id": crate::util::uid("resp"),
+            "object": "response",
+            "created_at": crate::util::now_unix(),
+            "status": "failed",
+            "model": model,
+            "output": [],
+            "error": {"code": code, "message": message},
+            "incomplete_details": null,
+        },
+        "error": {"message": message, "type": crate::features::error_type(status), "code": code},
+    });
+    if let Some(sid) = stream_id {
+        frame["stream_id"] = json!(sid);
+    }
+    frame
+}
+
+/// Synthetic created+completed pair for a `generate:false` prewarm.
+/// No upstream call is made and no usage is recorded.
+fn ws_prewarm_frames(model: &str, stream_id: Option<&str>) -> (String, Vec<Value>) {
+    let id = crate::util::uid("resp");
+    let response = json!({
+        "id": id,
+        "object": "response",
+        "created_at": crate::util::now_unix(),
+        "status": "completed",
+        "model": model,
+        "output": [],
+        "output_text": "",
+        "parallel_tool_calls": true,
+        "tool_choice": "auto",
+        "tools": [],
+        "error": null,
+        "incomplete_details": null,
+        "usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0,
+                  "input_tokens_details": {"cached_tokens": 0},
+                  "output_tokens_details": {"reasoning_tokens": 0}},
+    });
+    let mut frames = Vec::new();
+    for (seq, event) in [(0, "response.created"), (1, "response.completed")] {
+        let mut frame = json!({"type": event, "sequence_number": seq, "response": response});
+        if let Some(sid) = stream_id {
+            frame["stream_id"] = json!(sid);
+        }
+        frames.push(frame);
+    }
+    (id, frames)
 }
 
 async fn handle_responses_socket(
     state: Arc<AppState>,
     headers: HeaderMap,
-    mut socket: axum::extract::ws::WebSocket,
+    socket: axum::extract::ws::WebSocket,
+    legacy: bool,
 ) {
     use axum::extract::ws::Message as WsMessage;
-    use futures_util::StreamExt;
-    let _ = socket.send(WsMessage::Text(json!({
-        "type": "session.created", "session": {"id": crate::util::uid("ws"),
-        "transport": "websocket", "path": "/v1/responses/ws"}}).to_string())).await;
-    while let Some(Ok(message)) = socket.recv().await {
-        match message {
-            WsMessage::Ping(data) => {
-                let _ = socket.send(WsMessage::Pong(data)).await;
+    use futures_util::{SinkExt, StreamExt};
+    // Split + reader task: client pings must be answered (and queued
+    // turns buffered) while a slow upstream turn is still streaming —
+    // polling recv only between turns starves keepalives for minutes
+    // on museai-class upstreams and Codex drops the socket.
+    let (mut sink, mut stream) = socket.split();
+    let (in_tx, mut in_rx) = tokio::sync::mpsc::unbounded_channel::<WsMessage>();
+    tokio::spawn(async move {
+        while let Some(Ok(message)) = stream.next().await {
+            if in_tx.send(message).is_err() {
+                break;
             }
-            WsMessage::Close(_) => break,
-            WsMessage::Text(text) => {
-                let Ok(mut body) = serde_json::from_str::<Value>(&text) else {
-                    let _ = socket.send(WsMessage::Text(json!({
-                        "type": "error", "error": {"message": "frame is not valid JSON",
-                        "code": "invalid_request"}}).to_string())).await;
-                    continue;
-                };
-                if body.get("type").and_then(|v| v.as_str()) == Some("ping") {
-                    let _ = socket.send(WsMessage::Text(json!({"type": "pong"}).to_string())).await;
-                    continue;
-                }
-                if body.get("type").and_then(|v| v.as_str()) == Some("response.create") {
-                    body = body.get("response").cloned().unwrap_or(json!({}));
-                }
-                body["stream"] = json!(true);
-                let bytes = Bytes::from(body.to_string());
-                let response = handle_completion_ex(
-                    state.clone(), ClientFormat::Responses, headers.clone(),
-                    bytes, None, Some(true)).await;
-                let status = response.status().as_u16();
-                let is_sse = response.headers().get(header::CONTENT_TYPE)
-                    .and_then(|v| v.to_str().ok())
-                    .map(|v| v.contains("text/event-stream")).unwrap_or(false);
-                let (_parts, resp_body) = response.into_parts();
-                if !is_sse {
-                    let collected = axum::body::to_bytes(resp_body, MAX_BODY).await
-                        .unwrap_or_default();
-                    let payload: Value = serde_json::from_slice(&collected)
-                        .unwrap_or_else(|_| json!({"type": "error", "status": status}));
-                    let frame = if payload.get("type").is_some() {
-                        payload
-                    } else {
-                        json!({"type": "response.failed", "status": status, "error": payload})
-                    };
-                    if socket.send(WsMessage::Text(frame.to_string())).await.is_err() {
-                        break;
+        }
+    });
+    if legacy {
+        let _ = sink.send(WsMessage::Text(json!({
+            "type": "session.created", "session": {"id": crate::util::uid("ws"),
+            "transport": "websocket", "path": "/v1/responses/ws"}}).to_string())).await;
+    }
+    let mut cache: Vec<(String, WsCachedTurn)> = Vec::new();
+    let mut pending: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+    let mut next_ping = tokio::time::Instant::now() + Duration::from_secs(30);
+    'outer: loop {
+        let text = if let Some(text) = pending.pop_front() {
+            text
+        } else {
+            loop {
+                tokio::select! {
+                    message = in_rx.recv() => match message {
+                        Some(WsMessage::Text(text)) => break text,
+                        Some(WsMessage::Binary(data)) => {
+                            match String::from_utf8(data) {
+                                Ok(text) => break text,
+                                Err(_) => continue,
+                            }
+                        }
+                        Some(WsMessage::Ping(data)) => {
+                            if sink.send(WsMessage::Pong(data)).await.is_err() { return; }
+                        }
+                        Some(WsMessage::Close(_)) | None => return,
+                        _ => {}
+                    },
+                    _ = tokio::time::sleep_until(next_ping) => {
+                        next_ping = tokio::time::Instant::now() + Duration::from_secs(30);
+                        if sink.send(WsMessage::Ping(Vec::new())).await.is_err() { return; }
                     }
-                    continue;
                 }
-                // Stream SSE frames -> WS JSON text frames.
-                let mut stream = resp_body.into_data_stream();
-                let mut buffer = String::new();
-                let mut closed = false;
-                while let Some(chunk) = stream.next().await {
-                    let Ok(chunk) = chunk else { break };
+            }
+        };
+        let frame: Value = match serde_json::from_str(&text) {
+            Ok(v) => v,
+            Err(_) => {
+                let err = ws_error_frame(400, "invalid_request", "frame is not valid JSON", "", None);
+                if sink.send(WsMessage::Text(err.to_string())).await.is_err() {
+                    return;
+                }
+                continue;
+            }
+        };
+        if frame.get("type").and_then(|v| v.as_str()) == Some("ping") {
+            if sink.send(WsMessage::Text(json!({"type": "pong"}).to_string())).await.is_err() {
+                return;
+            }
+            continue;
+        }
+        let turn = match normalize_ws_frame(frame) {
+            Ok(Some(turn)) => turn,
+            Ok(None) => continue,
+            Err(message) => {
+                let err = ws_error_frame(400, "invalid_request", &message, "", None);
+                if sink.send(WsMessage::Text(err.to_string())).await.is_err() {
+                    return;
+                }
+                continue;
+            }
+        };
+        let model = turn.body.get("model").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let body = match resolve_ws_turn(&cache, &turn) {
+            Ok(body) => body,
+            Err(err_frame) => {
+                if sink.send(WsMessage::Text(err_frame.to_string())).await.is_err() {
+                    return;
+                }
+                continue;
+            }
+        };
+        if !turn.generate {
+            // Prewarm: remember the request state, hand back an id to
+            // chain from, never touch the upstream or usage log.
+            let (id, frames) = ws_prewarm_frames(&model, turn.stream_id.as_deref());
+            let base_input_len = ws_input_items(&body).len();
+            cache.push((id, WsCachedTurn { body, base_input_len }));
+            if cache.len() > 16 {
+                cache.remove(0);
+            }
+            for frame in frames {
+                if sink.send(WsMessage::Text(frame.to_string())).await.is_err() {
+                    return;
+                }
+            }
+            continue;
+        }
+        let base_input_len = ws_input_items(&body).len();
+        let bytes = Bytes::from(body.to_string());
+        let response = handle_completion_ex(
+            state.clone(), ClientFormat::Responses, headers.clone(),
+            bytes, None, Some(true)).await;
+        let status = response.status().as_u16();
+        let is_sse = response.headers().get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.contains("text/event-stream")).unwrap_or(false);
+        let (_parts, resp_body) = response.into_parts();
+        if !is_sse {
+            let collected = axum::body::to_bytes(resp_body, MAX_BODY).await
+                .unwrap_or_default();
+            let payload: Value = serde_json::from_slice(&collected)
+                .unwrap_or_else(|_| json!({}));
+            let frame = if status == 200 && payload.get("object").and_then(|v| v.as_str()) == Some("response") {
+                let mut f = json!({"type": "response.completed", "sequence_number": 0,
+                                   "response": payload});
+                if let Some(sid) = &turn.stream_id {
+                    f["stream_id"] = json!(sid);
+                }
+                f
+            } else {
+                let message = payload.get("error").and_then(|e| e.get("message"))
+                    .and_then(|v| v.as_str())
+                    .or_else(|| payload.get("message").and_then(|v| v.as_str()))
+                    .unwrap_or("upstream request failed")
+                    .to_string();
+                ws_error_frame(
+                    status,
+                    crate::features::error_code(status, &message),
+                    &message,
+                    &model,
+                    turn.stream_id.as_deref(),
+                )
+            };
+            if sink.send(WsMessage::Text(frame.to_string())).await.is_err() {
+                return;
+            }
+            continue;
+        }
+        // Stream SSE frames -> WS JSON text frames, answering pings and
+        // buffering further turns meanwhile.
+        let mut data_stream = resp_body.into_data_stream();
+        let mut buffer = String::new();
+        let mut completed: Option<(String, Vec<Value>)> = None;
+        'stream: loop {
+            tokio::select! {
+                chunk = data_stream.next() => {
+                    let Some(chunk) = chunk else { break 'stream };
+                    let Ok(chunk) = chunk else { break 'stream };
                     buffer.push_str(&String::from_utf8_lossy(&chunk));
                     while let Some(end) = buffer.find("\n\n") {
                         let block: String = buffer.drain(..end + 2).collect();
                         for line in block.lines() {
-                            if let Some(data) = line.strip_prefix("data:") {
-                                let data = data.trim();
-                                if data == "[DONE]" || data.is_empty() {
-                                    continue;
+                            let Some(data) = line.strip_prefix("data:") else { continue };
+                            let data = data.trim();
+                            if data == "[DONE]" || data.is_empty() {
+                                continue;
+                            }
+                            let mut out = data.to_string();
+                            if let Ok(mut event) = serde_json::from_str::<Value>(data) {
+                                if let Some(sid) = &turn.stream_id {
+                                    event["stream_id"] = json!(sid);
+                                    out = event.to_string();
                                 }
-                                if socket.send(WsMessage::Text(data.to_string())).await.is_err() {
-                                    closed = true;
-                                    break;
+                                if matches!(
+                                    event.get("type").and_then(|v| v.as_str()),
+                                    Some("response.completed") | Some("response.incomplete")
+                                ) {
+                                    if let Some(resp) = event.get("response") {
+                                        if let Some(id) = resp.get("id").and_then(|v| v.as_str()) {
+                                            let output = resp.get("output")
+                                                .and_then(|v| v.as_array()).cloned()
+                                                .unwrap_or_default();
+                                            completed = Some((id.to_string(), output));
+                                        }
+                                    }
                                 }
                             }
-                        }
-                        if closed {
-                            break;
+                            if sink.send(WsMessage::Text(out)).await.is_err() {
+                                return;
+                            }
                         }
                     }
-                    if closed {
-                        break;
+                },
+                message = in_rx.recv() => match message {
+                    Some(WsMessage::Ping(data)) => {
+                        if sink.send(WsMessage::Pong(data)).await.is_err() { return; }
                     }
-                }
-                if closed {
-                    break;
+                    Some(WsMessage::Text(text)) => {
+                        let is_cancel = serde_json::from_str::<Value>(&text).ok()
+                            .and_then(|v| v.get("type").and_then(|t| t.as_str()).map(|t| t.to_string()))
+                            .map(|t| t == "response.cancel" || t == "response.interrupt")
+                            .unwrap_or(false);
+                        if is_cancel {
+                            let mut frame = json!({
+                                "type": "response.cancelled", "sequence_number": 0,
+                                "response": {"id": crate::util::uid("resp"),
+                                    "object": "response",
+                                    "created_at": crate::util::now_unix(),
+                                    "status": "cancelled", "model": model, "output": [],
+                                    "error": null, "incomplete_details": null}});
+                            if let Some(sid) = &turn.stream_id {
+                                frame["stream_id"] = json!(sid);
+                            }
+                            let _ = sink.send(WsMessage::Text(frame.to_string())).await;
+                            continue 'outer;
+                        }
+                        pending.push_back(text);
+                    }
+                    Some(WsMessage::Binary(data)) => {
+                        if let Ok(text) = String::from_utf8(data) {
+                            pending.push_back(text);
+                        }
+                    }
+                    Some(WsMessage::Close(_)) | None => return,
+                    _ => {}
+                },
+                _ = tokio::time::sleep_until(next_ping) => {
+                    next_ping = tokio::time::Instant::now() + Duration::from_secs(30);
+                    if sink.send(WsMessage::Ping(Vec::new())).await.is_err() { return; }
                 }
             }
-            _ => {}
+        }
+        if let Some((id, output)) = completed {
+            let mut stored = body.clone();
+            let mut items = ws_input_items(&stored);
+            items.extend(output);
+            if let Some(map) = stored.as_object_mut() {
+                map.insert("input".into(), Value::Array(items));
+            }
+            cache.push((id, WsCachedTurn { body: stored, base_input_len }));
+            if cache.len() > 16 {
+                cache.remove(0);
+            }
         }
     }
 }
@@ -3302,6 +3705,9 @@ async fn admin_guard(
 pub fn build_app(state: Arc<AppState>) -> Router {
     // Built-in tunl tunnel: auto-start on gateway boot if configured.
     crate::tunl::maybe_auto_start(&state);
+    // Built-in MuseAI sidecar: restart on boot if left enabled, else its
+    // persisted provider routes into a dead port (502 per request).
+    crate::museai::maybe_auto_start(&state);
     let api = Router::new()
         .route("/api/overview", get(api_overview))
         .route("/api/status", get(api_status))
@@ -3561,8 +3967,10 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .route("/ready", get(readyz))
         .route("/v1/models", get(v1_models))
         .route("/v1/chat/completions", post(chat_completions))
-        .route("/v1/responses", post(responses_api))
-        .route("/v1/responses/ws", get(responses_ws))
+        // POST = Responses API; GET = WebSocket upgrade on the same path
+        // (that is where Codex/OpenAI SDKs connect — see responses_ws).
+        .route("/v1/responses", post(responses_api).get(responses_ws))
+        .route("/v1/responses/ws", get(responses_ws_legacy))
         .route("/v1/messages", post(messages_api))
         .route("/v1/embeddings", post(embeddings))
         .route("/v1/images/generations", post(images_generations))
@@ -3734,4 +4142,310 @@ mod tests {
         headers.insert(DASHBOARD_AUTHED_HEADER, "1".parse().unwrap());
         assert!(check_auth(&cfg, &headers));
     }
+    #[test]
+    fn ws_frame_normalization_codex_shape() {
+        // Codex flattened form: body fields next to "type".
+        let turn = normalize_ws_frame(json!({
+            "type": "response.create", "model": "museai/museai-chat",
+            "instructions": "sys",
+            "input": [{"type": "message", "role": "user",
+                       "content": [{"type": "input_text", "text": "hi"}]}],
+            "tools": [], "generate": false, "stream_id": "lane-1",
+            "previous_response_id": null
+        })).unwrap().unwrap();
+        assert!(!turn.generate);
+        assert_eq!(turn.stream_id.as_deref(), Some("lane-1"));
+        assert_eq!(turn.previous_response_id, None);
+        assert_eq!(turn.body["model"], "museai/museai-chat");
+        assert_eq!(turn.body["stream"], true);
+        for stripped in ["type", "generate", "stream_id", "previous_response_id"] {
+            assert!(turn.body.get(stripped).is_none(), "{stripped} leaked");
+        }
+        // Legacy nested form and bare body still work.
+        let nested = normalize_ws_frame(json!({
+            "type": "response.create",
+            "response": {"model": "m", "input": "hello"}
+        })).unwrap().unwrap();
+        assert_eq!(nested.body["model"], "m");
+        assert!(nested.generate);
+        let bare = normalize_ws_frame(json!({"model": "m", "input": "hello"}))
+            .unwrap().unwrap();
+        assert_eq!(bare.body["input"], "hello");
+        // Unknown/ping/cancel frames are ignorable, not errors.
+        assert!(normalize_ws_frame(json!({"type": "ping"})).unwrap().is_none());
+        assert!(normalize_ws_frame(json!({"type": "response.cancel"})).unwrap().is_none());
+    }
+
+    #[test]
+    fn ws_previous_response_chaining() {
+        let user = |text: &str| json!({"type": "message", "role": "user",
+            "content": [{"type": "input_text", "text": text}]});
+        let cached_body = json!({
+            "model": "museai/museai-chat", "instructions": "sys", "stream": true,
+            "input": [user("first"),
+                      {"type": "function_call", "id": "fc_1", "call_id": "call_1",
+                       "name": "exec", "arguments": "{}"}]
+        });
+        let cache = vec![("resp_prev".to_string(), WsCachedTurn {
+            body: cached_body, base_input_len: 1,
+        })];
+        // Incremental turn: only the tool output is sent.
+        let turn = normalize_ws_frame(json!({
+            "type": "response.create", "previous_response_id": "resp_prev",
+            "input": [{"type": "function_call_output", "call_id": "call_1",
+                       "output": "done"}]
+        })).unwrap().unwrap();
+        let merged = resolve_ws_turn(&cache, &turn).unwrap();
+        assert_eq!(merged["model"], "museai/museai-chat"); // inherited
+        assert_eq!(merged["instructions"], "sys"); // inherited
+        assert_eq!(merged["input"].as_array().unwrap().len(), 3);
+        assert_eq!(merged["input"][2]["type"], "function_call_output");
+        // Full-history resend must not be duplicated.
+        let turn = normalize_ws_frame(json!({
+            "type": "response.create", "model": "museai/museai-chat",
+            "previous_response_id": "resp_prev",
+            "input": [user("first"),
+                      {"type": "function_call", "id": "fc_1", "call_id": "call_1",
+                       "name": "exec", "arguments": "{}"},
+                      {"type": "function_call_output", "call_id": "call_1",
+                       "output": "done"}]
+        })).unwrap().unwrap();
+        let merged = resolve_ws_turn(&cache, &turn).unwrap();
+        assert_eq!(merged["input"].as_array().unwrap().len(), 3);
+        // Unknown id + incremental-only input: typed error for fallback.
+        let turn = normalize_ws_frame(json!({
+            "type": "response.create", "model": "m",
+            "previous_response_id": "resp_gone",
+            "input": [{"type": "function_call_output", "call_id": "c", "output": "x"}]
+        })).unwrap().unwrap();
+        let err = resolve_ws_turn(&cache, &turn).unwrap_err();
+        assert_eq!(err["type"], "response.failed");
+        assert_eq!(err["response"]["error"]["code"], "previous_response_not_found");
+        // Unknown id + full history: run as-is.
+        let turn = normalize_ws_frame(json!({
+            "type": "response.create", "model": "m",
+            "previous_response_id": "resp_gone",
+            "input": [user("first"),
+                      {"type": "message", "role": "assistant",
+                       "content": [{"type": "output_text", "text": "hi"}]},
+                      user("again")]
+        })).unwrap().unwrap();
+        assert!(resolve_ws_turn(&cache, &turn).is_ok());
+    }
+
+    #[test]
+    fn ws_prewarm_and_error_frame_shapes() {
+        let (id, frames) = ws_prewarm_frames("museai/museai-chat", Some("lane-1"));
+        assert!(id.starts_with("resp_"));
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0]["type"], "response.created");
+        assert_eq!(frames[1]["type"], "response.completed");
+        assert_eq!(frames[1]["response"]["id"], id);
+        assert_eq!(frames[1]["response"]["output"].as_array().unwrap().len(), 0);
+        assert_eq!(frames[1]["stream_id"], "lane-1");
+        let err = ws_error_frame(502, "upstream_error", "sidecar down", "m", None);
+        assert_eq!(err["type"], "response.failed");
+        assert_eq!(err["status"], 502);
+        assert_eq!(err["response"]["status"], "failed");
+        assert_eq!(err["response"]["error"]["message"], "sidecar down");
+        assert_eq!(err["error"]["code"], "upstream_error");
+    }
+
+    /// End-to-end over a real socket: WS upgrade on GET /v1/responses
+    /// (the Codex path that used to 405), generate:false prewarm, then a
+    /// chained incremental turn against a mock chat upstream.
+    #[tokio::test]
+    async fn ws_responses_upgrade_prewarm_and_turn() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // Mock upstream (openai-chat SSE).
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = upstream.local_addr().unwrap().port();
+        let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = upstream.accept().await else { break };
+                let seen = seen2.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end = loop {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 { return; }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let len: usize = headers.lines()
+                        .find_map(|l| l.to_lowercase().strip_prefix("content-length:")
+                            .and_then(|v| v.trim().parse().ok()))
+                        .unwrap_or(0);
+                    while buf.len() < header_end + len {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 { break; }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    seen.lock().unwrap().push(
+                        String::from_utf8_lossy(&buf[header_end..]).to_string());
+                    let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"hello from mock\"}}]}\n\n\
+                               data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2,\"total_tokens\":5}}\n\n\
+                               data: [DONE]\n\n";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        sse.len(), sse);
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let home = std::env::temp_dir().join(format!(
+            "ulg-ws-test-{}-{}", std::process::id(), random_hex(6)));
+        std::fs::create_dir_all(&home).unwrap();
+        let mut cfg = Config::default();
+        cfg.providers.push(normalize_provider(&json!({
+            "id": "mock", "name": "Mock", "adapter": "openai-chat",
+            "baseUrl": format!("http://127.0.0.1:{upstream_port}/v1"),
+            "models": ["mock-model"], "allowLocal": true}), None).unwrap());
+        let state = AppState::new(home.clone(), cfg);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener,
+                build_app(state).into_make_service_with_connect_info::<SocketAddr>()).await;
+        });
+
+        // Plain GET (no upgrade) is 426 with a fallback hint, not 405.
+        let mut sock = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        sock.write_all(b"GET /v1/responses HTTP/1.1\r\nhost: 127.0.0.1\r\nconnection: close\r\n\r\n")
+            .await.unwrap();
+        let mut raw = Vec::new();
+        sock.read_to_end(&mut raw).await.unwrap();
+        let raw = String::from_utf8_lossy(&raw);
+        assert!(raw.starts_with("HTTP/1.1 426"), "{raw}");
+
+        // WebSocket upgrade on the canonical path.
+        let mut sock = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        sock.write_all(format!(
+            "GET /v1/responses HTTP/1.1\r\nhost: 127.0.0.1:{port}\r\n\
+             upgrade: websocket\r\nconnection: Upgrade\r\n\
+             sec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             sec-websocket-version: 13\r\n\r\n").as_bytes()).await.unwrap();
+        let mut buf: Vec<u8> = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let header_end = loop {
+            let n = sock.read(&mut tmp).await.unwrap();
+            assert!(n > 0, "socket closed during upgrade");
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+        assert!(headers.starts_with("HTTP/1.1 101"), "{headers}");
+        let mut rest = buf.split_off(header_end);
+
+        async fn send_text(sock: &mut tokio::net::TcpStream, text: &str) {
+            use tokio::io::AsyncWriteExt;
+            let payload = text.as_bytes();
+            let mask = [0x12u8, 0x34, 0x56, 0x78];
+            let mut frame = vec![0x81u8];
+            if payload.len() < 126 {
+                frame.push(0x80 | payload.len() as u8);
+            } else {
+                frame.push(0x80 | 126);
+                frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+            }
+            frame.extend_from_slice(&mask);
+            frame.extend(payload.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
+            sock.write_all(&frame).await.unwrap();
+        }
+        async fn read_frame(
+            sock: &mut tokio::net::TcpStream,
+            rest: &mut Vec<u8>,
+        ) -> Option<Value> {
+            use tokio::io::AsyncReadExt;
+            loop {
+                if rest.len() >= 2 {
+                    let opcode = rest[0] & 0x0f;
+                    let mut len = (rest[1] & 0x7f) as usize;
+                    let mut off = 2;
+                    if len == 126 && rest.len() >= 4 {
+                        len = u16::from_be_bytes([rest[2], rest[3]]) as usize;
+                        off = 4;
+                    } else if len == 127 && rest.len() >= 10 {
+                        len = u64::from_be_bytes(rest[2..10].try_into().unwrap()) as usize;
+                        off = 10;
+                    }
+                    if len < 126 || rest.len() >= off {
+                        if rest.len() >= off + len {
+                            let payload = rest[off..off + len].to_vec();
+                            rest.drain(..off + len);
+                            if opcode == 8 {
+                                return None;
+                            }
+                            if opcode == 9 || opcode == 10 {
+                                continue;
+                            }
+                            return serde_json::from_slice(&payload).ok();
+                        }
+                    }
+                }
+                let mut tmp = [0u8; 8192];
+                let n = sock.read(&mut tmp).await.unwrap_or(0);
+                if n == 0 {
+                    return None;
+                }
+                rest.extend_from_slice(&tmp[..n]);
+            }
+        }
+
+        // Prewarm (generate:false): created+completed, no upstream call.
+        send_text(&mut sock, &json!({
+            "type": "response.create", "model": "mock/mock-model",
+            "instructions": "sys", "generate": false,
+            "input": [{"type": "message", "role": "user",
+                       "content": [{"type": "input_text", "text": "prewarm context"}]}]
+        }).to_string()).await;
+        let created = read_frame(&mut sock, &mut rest).await.unwrap();
+        assert_eq!(created["type"], "response.created", "{created}");
+        let completed = read_frame(&mut sock, &mut rest).await.unwrap();
+        assert_eq!(completed["type"], "response.completed", "{completed}");
+        let prewarm_id = completed["response"]["id"].as_str().unwrap().to_string();
+        assert!(seen.lock().unwrap().is_empty(), "prewarm must not call upstream");
+
+        // Chained incremental turn (Codex shape).
+        send_text(&mut sock, &json!({
+            "type": "response.create", "model": "mock/mock-model",
+            "previous_response_id": prewarm_id,
+            "input": [{"type": "message", "role": "user",
+                       "content": [{"type": "input_text", "text": "real question"}]}]
+        }).to_string()).await;
+        let mut types = Vec::new();
+        let mut delta_text = String::new();
+        loop {
+            let event = tokio::time::timeout(
+                Duration::from_secs(10), read_frame(&mut sock, &mut rest))
+                .await.expect("timed out waiting for WS event")
+                .expect("socket closed mid-turn");
+            let ty = event["type"].as_str().unwrap_or("").to_string();
+            if ty == "response.output_text.delta" {
+                delta_text.push_str(event["delta"].as_str().unwrap_or(""));
+            }
+            types.push(ty.clone());
+            if ty == "response.completed" || ty == "response.failed" {
+                assert_eq!(ty, "response.completed", "{event}");
+                break;
+            }
+        }
+        assert_eq!(types.first().map(|s| s.as_str()), Some("response.created"));
+        assert_eq!(delta_text, "hello from mock");
+        // Upstream saw prewarm context merged with the incremental input.
+        let bodies = seen.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 1);
+        assert!(bodies[0].contains("prewarm context"), "{}", bodies[0]);
+        assert!(bodies[0].contains("real question"), "{}", bodies[0]);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
 }
