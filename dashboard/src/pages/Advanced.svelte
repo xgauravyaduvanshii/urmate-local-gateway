@@ -11,7 +11,7 @@
       loadEndpoint('/api/advanced', demoAdvanced),
       loadEndpoint('/api/plugins', demoPlugins)
     ]);
-    cfg = a.data.advanced || a.data; plugins = asList(p.data, 'plugins');
+    cfg = { timeoutMs: 120000, retries: 2, concurrency: 32, cacheTtlSeconds: 300, cacheEnabled: true, ...(a.data.advanced || a.data), flags: { streamingUsage: true, toolCallRepair: true, strictModelNames: false, experimentalResponsesWs: false, ...((a.data.advanced || a.data).flags || {}) } }; plugins = asList(p.data, 'plugins');
     demo = a.demo || data.demo; loading = false;
     raw = JSON.stringify(cfg, null, 2);
   });

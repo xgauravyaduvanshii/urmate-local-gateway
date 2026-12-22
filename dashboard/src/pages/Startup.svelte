@@ -8,7 +8,10 @@
   let cfg = $state(null), demo = $state(true), loading = $state(true), busy = $state('');
   onMount(async () => {
     const r = await loadEndpoint('/api/startup', demoStartup);
-    cfg = r.data; demo = r.demo || data.demo; loading = false;
+    cfg = { launchAtLogin: false, startMinimized: true, openDashboardOnStart: false, restartOnCrash: true, checkUpdates: true, ...r.data,
+      bind: r.data.bind || { host: r.data.host || '127.0.0.1', port: r.data.port || 20200 },
+      service: r.data.service || { installed: !!r.data.systemdUnitInstalled, running: !!r.data.running, since: null } };
+    demo = r.demo || data.demo; loading = false;
   });
   async function save(patch, label) {
     Object.assign(cfg, patch);

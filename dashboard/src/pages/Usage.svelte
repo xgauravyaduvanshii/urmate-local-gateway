@@ -23,7 +23,8 @@
   onMount(load);
   const totals = $derived(usage?.totals || usage || {});
   const series = $derived((usage?.series || []).map((d) => ({ ...d, label: d.label || (d.date || '').slice(5) })));
-  const rows = $derived((usage?.[breakdown] || []).map((r) => ({
+  const breakdownList = $derived(Array.isArray(usage?.[breakdown]) ? usage[breakdown] : Object.entries(usage?.[breakdown] || {}).map(([id, v]) => ({ id, ...v })));
+  const rows = $derived(breakdownList.map((r) => ({
     id: r.id, value: metric === 'totalTokens' ? r.totalTokens : metric === 'errors' ? r.errors : r.requests,
     sub: `${fmtNum(r.requests)} req · ${fmtCompact(r.totalTokens)} tokens · ${fmtNum(r.errors || 0)} errors${r.costUsd != null ? ` · ${fmtMoney(r.costUsd)}` : ''}`
   })).sort((a, b) => b.value - a.value));

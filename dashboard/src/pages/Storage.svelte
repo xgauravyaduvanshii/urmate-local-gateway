@@ -9,7 +9,9 @@
   let store = $state(null), demo = $state(true), loading = $state(true), busy = $state('');
   onMount(async () => {
     const r = await loadEndpoint('/api/storage', demoStorage);
-    store = r.data; demo = r.demo || data.demo; loading = false;
+    store = { freeBytes: 0, retention: { logDays: 30, sessionDays: 30, cacheMaxMb: 512, autoCleanup: true }, ...r.data,
+      categories: r.data.categories || (r.data.files || []).map((f) => ({ id: f.name, label: f.name, bytes: f.bytes, items: 1, path: r.data.gatewayHome || '' })) };
+    demo = r.demo || data.demo; loading = false;
   });
   const rows = $derived((store?.categories || []).map((c) => ({
     id: c.id, label: c.label, value: c.bytes,

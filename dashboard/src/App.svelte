@@ -211,7 +211,7 @@
       {#if data.demo}
         <div class="banner" role="status">⚠ <span><b>{$t('demoData')}</b> — the gateway API is unreachable from here, so sample data is shown and changes stay in this tab. Start the gateway and hit ↻ for live data.</span></div>
       {/if}
-      <svelte:boundary>
+      {#key page}<svelte:boundary>
         {#if page === 'museai'}<MuseAI {data} {toast} {refresh}/>
         {:else if page === 'overview'}<Overview {data} {go} {toast}/>
         {:else if page === 'providers'}<Providers {data} {toast} {refresh}/>
@@ -256,7 +256,7 @@
             </div>
           </div>
         {/snippet}
-      </svelte:boundary>
+      </svelte:boundary>{/key}
       <p class="muted small" style="text-align:center;margin-top:36px">
         Urmate Local Gateway · by Gaurav Kumar Yadav · <a href="https://urmate.tech" target="_blank" rel="noreferrer">urmate.tech</a> · {$t('runsLocally')}
       </p>
