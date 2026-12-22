@@ -84,7 +84,7 @@ fn save_settings(home: &Path, s: &Settings) -> Result<(), String> {
 }
 
 /// Set the shared extension sync-password hash (one password for all
-/// four web sidecars; set from the MuseAI page, propagated here).
+/// five web sidecars; set from the MuseAI page, propagated here).
 pub fn set_shared_sync_password_hash(home: &Path, hash: &str) {
     // Never wipe a stored hash with an empty one (a sidecar whose
     // password was never set must not clear the shared password).
@@ -265,12 +265,13 @@ pub async fn api_config(State(state): State<Arc<AppState>>, bytes: Bytes) -> Res
         settings.port = p as u16;
     }
     if let Err(e) = save_settings(&state.home, &settings) { return error_response(500, &e); }
-    // One shared sync password for all four web sidecars. Only
+    // One shared sync password for all five web sidecars. Only
     // propagate a set hash: an empty one would wipe the others.
     if !settings.sync_password_hash.is_empty() {
         crate::museai::set_shared_sync_password_hash(&state.home, &settings.sync_password_hash);
         crate::geminiweb::set_shared_sync_password_hash(&state.home, &settings.sync_password_hash);
         crate::chatgptweb::set_shared_sync_password_hash(&state.home, &settings.sync_password_hash);
+        crate::grokweb::set_shared_sync_password_hash(&state.home, &settings.sync_password_hash);
     }
     if port_changed && child_status(&state).0 {
         stop_sidecar(&state);
@@ -291,10 +292,11 @@ pub async fn api_sync_password(State(state): State<Arc<AppState>>, bytes: Bytes)
     let mut settings = load_settings(&state.home);
     settings.sync_password_hash = hash_password(password);
     if let Err(e) = save_settings(&state.home, &settings) { return error_response(500, &e); }
-    // One shared sync password for all four web sidecars.
+    // One shared sync password for all five web sidecars.
     crate::museai::set_shared_sync_password_hash(&state.home, &settings.sync_password_hash);
     crate::geminiweb::set_shared_sync_password_hash(&state.home, &settings.sync_password_hash);
     crate::chatgptweb::set_shared_sync_password_hash(&state.home, &settings.sync_password_hash);
+    crate::grokweb::set_shared_sync_password_hash(&state.home, &settings.sync_password_hash);
     json_response(200, status_payload(&state))
 }
 
@@ -317,6 +319,36 @@ pub async fn api_cookie_sync(State(state): State<Arc<AppState>>, bytes: Bytes) -
     let body: Value = match serde_json::from_slice(&bytes) {
         Ok(v) => v, Err(_) => return sync_error(400, "Request body is not valid JSON."),
     };
+    // Multi-account: a label (or an extra account's own password)
+    // routes this sync into that account's isolated config; the
+    // shared password keeps syncing the default account below.
+    {
+        let password = body.get("password").and_then(|v| v.as_str()).unwrap_or("");
+        let cookie = body.get("cookie").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let label = body.get("accountLabel").and_then(|v| v.as_str()).unwrap_or("");
+        if let Some(spec) = crate::webaccounts::spec("claudeweb") {
+            match crate::webaccounts::resolve_sync_target(
+                &state.home, spec, password, label) {
+                crate::webaccounts::SyncTarget::Account(account) => {
+                    if cookie.is_empty() || cookie.len() > 65_536 {
+                        return sync_error(400, "Cookie is missing or unreasonably large.");
+                    }
+                    return match crate::webaccounts::write_account_cookie(
+                        &state.home, spec, &account, &body, cookie) {
+                        Ok(synced_at) => json_response(200, json!({"ok": true,
+                            "syncedAt": synced_at, "account": account.label,
+                            "running": child_status(&state).0})),
+                        Err(e) => sync_error(500, &format!(
+                            "Could not save the synced cookie: {e}")),
+                    };
+                }
+                crate::webaccounts::SyncTarget::Rejected(status, message) => {
+                    return sync_error(status, &message);
+                }
+                crate::webaccounts::SyncTarget::Default => {}
+            }
+        }
+    }
     let mut settings = load_settings(&state.home);
     if settings.sync_password_hash.is_empty() {
         // Fall back to the shared MuseAI hash (the password is set on

@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Urmate Cookie Sync",
-  "version": "3.4.0",
-  "description": "Sync your muse.ai, gemini.google.com, chatgpt.com and claude.ai cookies to your Urmate Local Gateway (password-protected auto-sync). By Gaurav Kumar Yadav, urmate.tech.",
+  "version": "3.5.0",
+  "description": "Sync your muse.ai, gemini.google.com, chatgpt.com, claude.ai and grok.com cookies to your Urmate Local Gateway (password-protected auto-sync, multi-account labels). By Gaurav Kumar Yadav, urmate.tech.",
   "homepage_url": "https://urmate.tech",
   "author": "Gaurav Kumar Yadav",
   "permissions": [
@@ -16,6 +16,7 @@
     "https://gemini.google.com/*",
     "https://chatgpt.com/*",
     "https://claude.ai/*",
+    "https://grok.com/*",
     "https://*.google.com/*",
     "https://*.tunl.cloud/*",
     "http://127.0.0.1:20200/*",

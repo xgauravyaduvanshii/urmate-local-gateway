@@ -17,24 +17,299 @@ events of type "completion" carrying text deltas, and the chat is
 DELETEd afterwards so the account history stays clean.
 
 claude.ai sits behind Cloudflare bot checks: plain urllib requests are
-often challenged (HTTP 403). When the optional `curl_cffi` package is
-installed it is used with Chrome TLS impersonation, which passes those
-checks far more reliably (`pip install curl_cffi`). Without it the
-sidecar still works via urllib and reports a clear, actionable error
-when Cloudflare blocks a request. An optional proxy (config "proxy" or
-CLAUDEWEB_PROXY / HTTPS_PROXY) is honoured by both transports.
+often challenged (HTTP 403). The `curl_cffi` package is therefore used
+with Chrome TLS impersonation, which passes those checks far more
+reliably. It is NOT assumed to be installed (a clean Windows machine
+has no curl_cffi, which used to mean a bare HTTP 403): on first start
+the sidecar auto-installs it, consent-free and local-only, into a
+private vendor directory — from wheels bundled beside this script
+(`wheels/`, staged into the desktop installer) when present, otherwise
+from PyPI — via `pip install --target <vendor dir> curl_cffi`. Nothing
+is installed system-wide. The install runs in a background thread so
+the sidecar binds its port immediately (the gateway kills a sidecar
+that does not listen within 8s); the first chat request waits for the
+install to finish instead of falling back to urllib and hitting
+Cloudflare. If the install fails (e.g. no network) the sidecar still
+works via urllib and reports a clear, actionable error. Set
+CLAUDEWEB_NO_AUTO_INSTALL=1 to opt out. An optional proxy (config
+"proxy" or CLAUDEWEB_PROXY / HTTPS_PROXY) is honoured by both
+transports and by the pip install.
 
 Owner: Gaurav Kumar Yadav — urmate.tech, MIT.
 """
 from __future__ import annotations
-import argparse, json, os, re, time, urllib.error, urllib.request, uuid
+import argparse, importlib, json, os, re, shutil, subprocess, sys
+import threading, time, urllib.error, urllib.request, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-try:  # Optional: Chrome TLS impersonation for Cloudflare checks.
-    from curl_cffi import requests as _curl_requests
-except Exception:  # pragma: no cover - depends on environment
-    _curl_requests = None
+# --- curl_cffi transport bootstrap -------------------------------------
+# State is reported on /health as counts/status only (never paths,
+# never pip output, which could echo a proxy URL).
+_CURL_LOCK = threading.Lock()
+_curl_requests = None          # curl_cffi.requests module, once loaded
+_curl_state = "missing"        # available|missing|installing|failed|disabled
+_curl_source = "none"          # system|vendor|bundled-wheels|pypi|none
+_curl_detail = ""              # short status category, e.g. "pip-exit-1"
+_curl_thread = None
+_curl_attempted = False        # one auto-install attempt per process
+
+def _env_seconds(name, default, lo, hi):
+    try:
+        return max(lo, min(hi, float(os.environ.get(name, default))))
+    except (TypeError, ValueError):
+        return float(default)
+
+def _script_dir():
+    return Path(__file__).resolve().parent
+
+def _vendor_candidates():
+    """Private dirs curl_cffi may live in / be installed into, in order.
+
+    CLAUDEWEB_VENDOR_DIR wins. Next the config dir's ``vendor/`` (the
+    gateway sets CLAUDEWEB_CONFIG under ~/.urmate-gateway/claudeweb/,
+    which is user-writable and survives app updates — the install dir
+    may be read-only, e.g. a signed macOS bundle). Last, ``vendor/``
+    beside this script, which is where a standalone run installs.
+    """
+    out = []
+    env_dir = os.environ.get("CLAUDEWEB_VENDOR_DIR", "").strip()
+    if env_dir:
+        out.append(Path(env_dir))
+    config = os.environ.get("CLAUDEWEB_CONFIG", "").strip()
+    if config:
+        out.append(Path(config).expanduser().parent / "vendor")
+    out.append(_script_dir() / "vendor")
+    seen, unique = set(), []
+    for p in out:
+        key = str(p)
+        if key not in seen:
+            seen.add(key); unique.append(p)
+    return unique
+
+def _bundled_wheels():
+    """(dir, wheel_count) for wheels staged beside the script, else
+    (None, 0). CLAUDEWEB_WHEELS_DIR overrides the location."""
+    env_dir = os.environ.get("CLAUDEWEB_WHEELS_DIR", "").strip()
+    wheels = Path(env_dir) if env_dir else _script_dir() / "wheels"
+    try:
+        count = sum(1 for _ in wheels.glob("*.whl")) if wheels.is_dir() else 0
+    except OSError:
+        count = 0
+    return (wheels, count) if count else (None, 0)
+
+def _purge_curl_modules():
+    for name in [n for n in sys.modules
+                 if n == "curl_cffi" or n.startswith("curl_cffi.")]:
+        sys.modules.pop(name, None)
+
+def _import_curl():
+    """curl_cffi.requests or None; purges partial imports on failure."""
+    try:
+        from curl_cffi import requests as module
+        return module
+    except Exception:
+        _purge_curl_modules()
+        return None
+
+def _try_existing_curl():
+    """Import curl_cffi from the system or a previous vendor install.
+    Import-time only: never installs (importing this module, e.g. in
+    tests, must not touch the network or disk)."""
+    global _curl_requests, _curl_state, _curl_source
+    module = _import_curl()
+    if module is not None:
+        _curl_requests, _curl_state, _curl_source = module, "available", "system"
+        return True
+    for candidate in _vendor_candidates():
+        if not (candidate / "curl_cffi").is_dir():
+            continue
+        sys.path.insert(0, str(candidate))
+        importlib.invalidate_caches()
+        module = _import_curl()
+        if module is not None:
+            _curl_requests = module
+            _curl_state, _curl_source = "available", "vendor"
+            return True
+        # Wrong-platform/stale vendor copy: do not let it shadow a
+        # fresh install into another candidate dir.
+        try: sys.path.remove(str(candidate))
+        except ValueError: pass
+    return False
+
+def _writable_dir(path):
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+        probe = path / ".write-probe"
+        probe.write_text("ok")
+        probe.unlink()
+        return True
+    except OSError:
+        return False
+
+def _pip_env():
+    env = dict(os.environ)
+    env["PIP_DISABLE_PIP_VERSION_CHECK"] = "1"
+    env["PIP_NO_INPUT"] = "1"
+    # A configured proxy may be the only way out; hand it to pip via
+    # the environment (not argv, where it would show in process lists).
+    try:
+        proxy = load_config().get("proxy", "")
+    except Exception:
+        proxy = ""
+    if proxy and not (env.get("HTTPS_PROXY") or env.get("https_proxy")):
+        env["HTTPS_PROXY"] = env["https_proxy"] = proxy
+    return env
+
+def _run_pip(args, runner, timeout):
+    """Run one pip command; return (ok, status_category). Raw pip
+    output is deliberately discarded — it can echo index/proxy URLs."""
+    cmd = [sys.executable, "-m", "pip"] + args
+    try:
+        result = runner(cmd, capture_output=True, text=True,
+                        timeout=timeout, env=_pip_env())
+    except subprocess.TimeoutExpired:
+        return False, "timeout"
+    except OSError:
+        return False, "spawn-error"
+    if result.returncode == 0:
+        return True, "ok"
+    output = (getattr(result, "stderr", "") or "") + \
+             (getattr(result, "stdout", "") or "")
+    if "No module named pip" in output:
+        return False, "no-pip"
+    return False, f"pip-exit-{result.returncode}"
+
+def _pip_install(target, wheels_dir, runner, timeout):
+    """pip install --target <target> curl_cffi (offline from
+    wheels_dir when given). Bootstraps pip via ensurepip once if the
+    interpreter has none. Returns (ok, status_category)."""
+    args = ["install", "--target", str(target), "--no-input",
+            "--disable-pip-version-check"]
+    if wheels_dir is not None:
+        args += ["--no-index", "--find-links", str(wheels_dir)]
+    args.append(os.environ.get("CLAUDEWEB_CURL_SPEC", "curl_cffi"))
+    ok, detail = _run_pip(args, runner, timeout)
+    if ok or detail != "no-pip":
+        return ok, detail
+    # Interpreter without pip (some Windows installs): bootstrap it
+    # into the user site, then retry the install exactly once.
+    try:
+        boot = runner([sys.executable, "-m", "ensurepip", "--upgrade"],
+                      capture_output=True, text=True,
+                      timeout=timeout, env=_pip_env())
+    except (subprocess.TimeoutExpired, OSError):
+        return False, "no-pip"
+    if boot.returncode != 0:
+        return False, "no-pip"
+    return _run_pip(args, runner, timeout)
+
+def _default_importer(target):
+    sys.path.insert(0, str(target))
+    importlib.invalidate_caches()
+    module = _import_curl()
+    if module is None:
+        try: sys.path.remove(str(target))
+        except ValueError: pass
+    return module
+
+def _install_worker(runner, importer, candidates, wheels):
+    global _curl_requests, _curl_state, _curl_source, _curl_detail
+    started = time.time()
+    timeout = _env_seconds("CLAUDEWEB_CURL_INSTALL_TIMEOUT", 180, 10, 900)
+    wheels_dir, wheel_count = wheels
+    target = next((c for c in candidates if _writable_dir(c)), None)
+    if target is None:
+        with _CURL_LOCK:
+            _curl_state, _curl_detail = "failed", "no-writable-vendor-dir"
+        print("[claudeweb] curl_cffi auto-install failed: "
+              "no writable vendor dir; using urllib fallback", flush=True)
+        return
+    attempts = []
+    if wheels_dir is not None:
+        attempts.append(("bundled-wheels", wheels_dir))
+    attempts.append(("pypi", None))
+    detail = "unknown"
+    for source, source_wheels in attempts:
+        print(f"[claudeweb] curl_cffi missing; installing into local "
+              f"vendor dir from {source}"
+              + (f" ({wheel_count} bundled wheels)" if source_wheels else "")
+              + " ...", flush=True)
+        ok, detail = _pip_install(target, source_wheels, runner, timeout)
+        if not ok:
+            print(f"[claudeweb] curl_cffi install from {source} failed "
+                  f"({detail})", flush=True)
+            continue
+        module = importer(target)
+        if module is not None:
+            with _CURL_LOCK:
+                _curl_requests = module
+                _curl_state, _curl_source, _curl_detail = \
+                    "available", source, "ok"
+            print(f"[claudeweb] curl_cffi ready via {source} "
+                  f"({time.time() - started:.0f}s); Chrome impersonation on",
+                  flush=True)
+            return
+        detail = "import-failed"
+        print("[claudeweb] curl_cffi installed but import failed; "
+              "removing partial vendor copy", flush=True)
+        # A broken/partial copy must not shadow the next attempt or a
+        # future start. Only known package dirs inside our target.
+        for name in ("curl_cffi",):
+            shutil.rmtree(target / name, ignore_errors=True)
+        for dist_info in target.glob("curl_cffi-*.dist-info"):
+            shutil.rmtree(dist_info, ignore_errors=True)
+    with _CURL_LOCK:
+        _curl_state, _curl_detail = "failed", detail
+    print(f"[claudeweb] curl_cffi auto-install failed ({detail}); "
+          f"using urllib fallback — claude.ai may return HTTP 403. "
+          f"Check network/proxy and restart the sidecar to retry, or "
+          f"install manually: pip install curl_cffi", flush=True)
+
+def ensure_curl_cffi(wait_seconds=0, runner=None, importer=None,
+                     candidates=None, wheels=None):
+    """Make sure the impersonation transport is loaded.
+
+    Starts the one-per-process background auto-install if curl_cffi is
+    missing, then waits up to ``wait_seconds`` for it. Returns True
+    when curl_cffi is usable. Never raises.
+    """
+    global _curl_state, _curl_detail, _curl_thread, _curl_attempted
+    if _curl_requests is not None:
+        return True
+    if os.environ.get("CLAUDEWEB_NO_AUTO_INSTALL", "").strip() in \
+            ("1", "true", "yes"):
+        with _CURL_LOCK:
+            if _curl_requests is None:
+                _curl_state, _curl_detail = "disabled", "opted-out"
+        return False
+    with _CURL_LOCK:
+        if _curl_requests is not None:
+            return True
+        if _curl_thread is None and not _curl_attempted:
+            _curl_attempted = True
+            _curl_state, _curl_detail = "installing", ""
+            _curl_thread = threading.Thread(
+                target=_install_worker,
+                args=(runner or subprocess.run,
+                      importer or _default_importer,
+                      candidates if candidates is not None
+                      else _vendor_candidates(),
+                      wheels if wheels is not None else _bundled_wheels()),
+                name="claudeweb-curl-install", daemon=True)
+            _curl_thread.start()
+        thread = _curl_thread
+    if thread is not None and wait_seconds > 0:
+        thread.join(wait_seconds)
+    return _curl_requests is not None
+
+def curl_status():
+    """Health-report view: status/source categories only."""
+    return {"curl_cffi_available": _curl_requests is not None,
+            "curl_cffi_status": _curl_state,
+            "curl_cffi_source": _curl_source}
+
+_try_existing_curl()
 
 PORT = int(os.environ.get("CLAUDEWEB_PORT", "8769"))
 
@@ -158,9 +433,30 @@ BASE = "https://claude.ai"
 UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
 CLOUDFLARE_HINT = ("claude.ai blocked the request (Cloudflare check or expired "
-                   "session). Install the optional impersonation transport "
-                   "with `pip install curl_cffi`, re-sync claude.ai cookies "
-                   "via the extension, and/or set a proxy (CLAUDEWEB_PROXY).")
+                   "session). Re-sync claude.ai cookies via the extension "
+                   "and/or set a proxy (CLAUDEWEB_PROXY).")
+
+def cloudflare_hint():
+    """Actionable 401/403 hint matching the transport state."""
+    if _curl_requests is not None:
+        return CLOUDFLARE_HINT
+    if _curl_state == "installing":
+        return ("claude.ai blocked the request (Cloudflare check). The "
+                "Chrome-impersonation transport (curl_cffi) is still "
+                "auto-installing locally; retry in a minute. " +
+                CLOUDFLARE_HINT)
+    if _curl_state == "disabled":
+        return ("claude.ai blocked the request (Cloudflare check) and the "
+                "curl_cffi auto-install is disabled "
+                "(CLAUDEWEB_NO_AUTO_INSTALL). Install it manually with "
+                "`pip install curl_cffi` or unset that variable and "
+                "restart the sidecar. " + CLOUDFLARE_HINT)
+    return ("claude.ai blocked the request (Cloudflare check) and the "
+            "Chrome-impersonation transport (curl_cffi) is unavailable: "
+            f"its local auto-install failed ({_curl_detail or _curl_state}), "
+            "usually no network/proxy access to PyPI. Check the "
+            "connection and restart the sidecar to retry, or install "
+            "manually with `pip install curl_cffi`. " + CLOUDFLARE_HINT)
 
 class ApiError(Exception):
     def __init__(self, status, message, code="claude_web_error"):
@@ -281,7 +577,7 @@ class Client:
         return h
     def _http_error(self, code):
         if code in (401, 403):
-            raise ApiError(code, f"claude.ai returned HTTP {code}. {CLOUDFLARE_HINT}",
+            raise ApiError(code, f"claude.ai returned HTTP {code}. {cloudflare_hint()}",
                            "claude_session_blocked")
         raise ApiError(502 if code >= 500 else code,
                        f"claude.ai returned HTTP {code}. Session may be "
@@ -289,6 +585,9 @@ class Client:
     def _req(self, method, path, body=None, headers=None, stream=False):
         url = BASE + path
         h = self._headers(headers)
+        if _curl_requests is None:
+            ensure_curl_cffi(wait_seconds=_env_seconds(
+                "CLAUDEWEB_CURL_WAIT_SECONDS", 120, 0, 600))
         if _curl_requests is not None:
             try:
                 raw = _curl_requests.request(
@@ -320,7 +619,7 @@ class Client:
             self._http_error(e.code)
         except Exception as e:
             raise ApiError(502, f"Could not reach claude.ai: {e}. "
-                                f"{CLOUDFLARE_HINT}")
+                                f"{cloudflare_hint()}")
     def org_id(self):
         if not self.cfg["cookie"]:
             raise ApiError(401, "Claude cookie is not configured. Sync "
@@ -405,7 +704,7 @@ class Handler(BaseHTTPRequestHandler):
                 "ok": True, "feature": "claudeweb",
                 "cookie_configured": bool(cfg["cookie"]),
                 "proxy_configured": bool(cfg["proxy"]),
-                "curl_cffi_available": _curl_requests is not None,
+                **curl_status(),
                 "default_model": DEFAULT_MODEL,
                 "models": MODELS})
         if self.path.rstrip("/") in ("/v1/models", "/models"):
@@ -502,5 +801,10 @@ if __name__ == "__main__":
     ap.add_argument("--port", type=int, default=PORT)
     ap.add_argument("--host", default="127.0.0.1")
     a = ap.parse_args()
-    print(f"Claude Web sidecar on http://{a.host}:{a.port}", flush=True)
-    ThreadingHTTPServer((a.host, a.port), Handler).serve_forever()
+    server = ThreadingHTTPServer((a.host, a.port), Handler)
+    print(f"Claude Web sidecar on http://{a.host}:{a.port} "
+          f"(curl_cffi: {_curl_state}/{_curl_source})", flush=True)
+    # Bind first, install in the background: the gateway kills a
+    # sidecar that does not listen within 8s, and pip takes longer.
+    ensure_curl_cffi()
+    server.serve_forever()

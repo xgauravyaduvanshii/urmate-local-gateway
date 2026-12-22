@@ -703,6 +703,11 @@ pub fn model_capability(provider: &Provider, model: &str, cap: &str) -> bool {
     if let Some(v) = provider.capabilities.get(cap).and_then(|v| v.as_bool()) {
         return v;
     }
+    if provider.adapter == "freemodels" {
+        // FreeModels upstream is text-only with no native tools: the
+        // gateway emulates tool calls by prompt (see translate.rs).
+        return matches!(cap, "tools" | "structuredOutput");
+    }
     let m = model.to_lowercase();
     match cap {
         "vision" => ["gpt-4o", "gpt-4.1", "gpt-5", "claude-3", "claude-sonnet-4", "claude-opus-4",
@@ -787,7 +792,8 @@ pub fn is_free_model(provider: &Provider, model: &str) -> bool {
     let m = model.to_lowercase();
     m.ends_with(":free") || m.contains("-free")
         || matches!(provider.preset_id.as_deref(), Some("ollama") | Some("lm-studio") | Some("llama-cpp")
-                    | Some("localai") | Some("jan") | Some("gpt4all") | Some("museai-local"))
+                    | Some("localai") | Some("jan") | Some("gpt4all") | Some("museai-local") | Some("fmodels"))
+        || provider.adapter == "freemodels"
         || provider.base_url.contains("127.0.0.1") || provider.base_url.contains("localhost")
 }
 
@@ -802,6 +808,7 @@ pub fn auth_style(provider: &Provider) -> String {
     if base.contains("aiplatform.googleapis.com") || preset == "vertex" { return "vertex-bearer".into(); }
     if base.contains("bedrock") || preset.starts_with("bedrock") { return "bedrock-bearer".into(); }
     match provider.adapter.as_str() {
+        "freemodels" => "none".into(),
         "anthropic" => "x-api-key".into(),
         "gemini" => "goog-api-key".into(),
         "acp" => "none".into(),

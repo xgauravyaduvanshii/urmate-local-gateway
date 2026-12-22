@@ -40,8 +40,10 @@ STREAM_GENERATE_PATH = (
 MAX_REQUEST_BYTES = 10 * 1024 * 1024
 USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+    "(KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
 )
+# Client hints matching USER_AGENT, as the real web client sends them.
+SEC_CH_UA = '"Chromium";v="140", "Google Chrome";v="140", "Not-A.Brand";v="99"'
 
 
 # ---------------------------------------------------------------------------
@@ -94,25 +96,37 @@ class UpstreamError(GeminiWebError):
 
 RE_SYNC_HINT = (
     "Re-sync your gemini.google.com session with the Urmate extension "
-    "(open gemini.google.com while signed in so the cookie, XSRF token "
-    "and build label are captured together), or refresh \"cookie\", "
-    "\"xsrf_token\" and \"gemini_bl\" in config.json, then retry."
+    "(open gemini.google.com while signed in so the cookie, XSRF token, "
+    "build label, session id and auth_user account index are captured "
+    "together from the same tab), or refresh \"cookie\", \"xsrf_token\", "
+    "\"gemini_bl\" and \"auth_user\" in config.json, then retry. "
+    "GET /diagnostics on this sidecar shows cookie names/counts and "
+    "which session pieces are present (never values)."
 )
 
 
 class SessionExpiredError(GeminiWebError):
-    """Upstream rejected the session even after an XSRF/bl refresh."""
+    """Upstream rejected the session even after token/account retries."""
 
     status = 401
     error_type = "authentication_error"
     code = "session_expired"
 
-    def __init__(self, upstream_status: int) -> None:
+    def __init__(self, upstream_status: int,
+                 auth_users_tried: Sequence[str] = ()) -> None:
+        tried = ""
+        if auth_users_tried:
+            labels = ", ".join(
+                label if label else "default" for label in auth_users_tried)
+            tried = (f" Auth account index/indices tried: {labels} "
+                     f"(each with freshly fetched XSRF/build-label/"
+                     f"session-id).")
         super().__init__(
             f"Gemini web rejected the synced session (HTTP "
             f"{upstream_status}) even after refreshing the XSRF token "
-            f"and build label once. The cookie is most likely expired "
-            f"or belongs to a different Google account than auth_user. "
+            f"and build label.{tried} The cookie is most likely expired, "
+            f"incomplete (see /diagnostics for missing cookie names), or "
+            f"belongs to a different Google account than auth_user. "
             + RE_SYNC_HINT
         )
 
@@ -318,6 +332,111 @@ def model_metadata(spec: ModelSpec) -> dict[str, Any]:
 # Configuration
 # ---------------------------------------------------------------------------
 
+# Cookies a browser actually sends to gemini.google.com: the .google.com
+# auth set plus any gemini.google.com host cookies. A synced header can
+# be polluted with other Google-service cookies (mail/accounts/drive
+# host cookies collected by a broad domain query); those are never sent
+# by the browser to Gemini and same-name ones can shadow the real auth
+# cookie, so they are dropped here as a second line of defence behind
+# the extension's domain filtering.
+CORE_COOKIE_NAMES: tuple[str, ...] = (
+    "SAPISID", "__Secure-1PAPISID", "__Secure-3PAPISID",
+    "SID", "HSID", "SSID", "APISID",
+    "__Secure-1PSID", "__Secure-3PSID",
+    "__Secure-1PSIDTS", "__Secure-3PSIDTS",
+    "__Secure-1PSIDCC", "__Secure-3PSIDCC", "SIDCC",
+)
+KNOWN_COOKIE_NAMES: frozenset[str] = frozenset(CORE_COOKIE_NAMES) | frozenset({
+    "NID", "AEC", "__Secure-ENID", "OTZ", "CONSENT", "SOCS", "1P_JAR",
+    "DV", "SEARCH_SAMESITE", "ACCOUNT_CHOOSER", "OSID", "__Secure-OSID",
+    "GAPS", "__Secure-GAPS", "__Secure-BUCKET", "__Secure-1PSIDRTS",
+    "__Secure-3PSIDRTS", "LSID", "__Secure-LSID",
+})
+# Future __Secure-1P*/__Secure-3P* auth variants and host-only cookies
+# set by gemini.google.com itself are kept as well.
+KNOWN_COOKIE_PREFIXES: tuple[str, ...] = (
+    "__Secure-1P", "__Secure-3P", "__Host-",
+)
+
+_COOKIE_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
+
+
+def parse_cookie_header(cookie: str) -> list[tuple[str, str]]:
+    """Parse a Cookie header into ordered ``(name, value)`` pairs.
+
+    Duplicates are preserved (callers decide); pairs without ``=`` or
+    with an invalid name are skipped. Surrounding quotes are stripped.
+    """
+    pairs: list[tuple[str, str]] = []
+    for part in (cookie or "").split(";"):
+        part = part.strip()
+        if "=" not in part:
+            continue
+        name, value = part.split("=", 1)
+        name = name.strip()
+        value = value.strip().strip('"')
+        if name and _COOKIE_NAME_RE.match(name):
+            pairs.append((name, value))
+    return pairs
+
+
+def _is_known_cookie(name: str) -> bool:
+    return (name in KNOWN_COOKIE_NAMES
+            or name.startswith(KNOWN_COOKIE_PREFIXES))
+
+
+def normalize_cookie_header(
+    cookie: str,
+) -> tuple[str, tuple[str, ...], tuple[str, ...]]:
+    """Return ``(header, dropped_names, duplicate_names)``.
+
+    De-duplicates by name (first occurrence wins: in a browser-copied
+    header the most specific cookie comes first), drops empty values,
+    and drops unrelated Google-service cookies when at least one core
+    auth cookie is present. If no core cookie is present the header is
+    kept as-is (minus duplicates/empties) so a hand-built config is
+    never silently emptied. Only names are reported, never values.
+    """
+    pairs = parse_cookie_header(cookie)
+    has_core = any(name in CORE_COOKIE_NAMES and value
+                   for name, value in pairs)
+    seen: set[str] = set()
+    kept: list[tuple[str, str]] = []
+    dropped: list[str] = []
+    duplicates: list[str] = []
+    for name, value in pairs:
+        if name in seen:
+            if name not in duplicates:
+                duplicates.append(name)
+            continue
+        seen.add(name)
+        if not value or (has_core and not _is_known_cookie(name)):
+            dropped.append(name)
+            continue
+        kept.append((name, value))
+    header = "; ".join(f"{name}={value}" for name, value in kept)
+    return header, tuple(dropped), tuple(duplicates)
+
+
+def cookie_names(cookie: str) -> list[str]:
+    """Sorted unique cookie names in a header (names only, no values)."""
+    return sorted({name for name, _ in parse_cookie_header(cookie)})
+
+
+_AUTH_USER_URL_RE = re.compile(r"/u/(\d+)(?:/|$|\?)")
+_AUTH_USER_QUERY_RE = re.compile(r"[?&]authuser=(\d+)")
+
+
+def derive_auth_user_from_url(url: Any) -> str:
+    """Account index from a Gemini/Google tab URL ('' if not present).
+
+    ``https://gemini.google.com/u/1/app`` -> ``"1"``. A bare ``/app``
+    URL carries no index and returns ``""`` (the default account).
+    """
+    text = str(url or "")
+    match = _AUTH_USER_URL_RE.search(text) or _AUTH_USER_QUERY_RE.search(text)
+    return match.group(1) if match else ""
+
 
 @dataclass(frozen=True)
 class Config:
@@ -325,6 +444,26 @@ class Config:
     xsrf_token: str = field(default="", repr=False)
     gemini_bl: str = ""
     auth_user: str = ""
+    # f.sid session id (WIZ_global_data "FdrFJe"); account/session-bound
+    # like the XSRF token, so treat it as a secret in logs/reprs.
+    gemini_sid: str = field(default="", repr=False)
+    dropped_cookie_names: tuple[str, ...] = field(
+        default=(), repr=False, compare=False)
+    duplicate_cookie_names: tuple[str, ...] = field(
+        default=(), repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        header, dropped, duplicates = normalize_cookie_header(self.cookie)
+        object.__setattr__(self, "cookie", header)
+        object.__setattr__(
+            self, "dropped_cookie_names",
+            tuple(dict.fromkeys((*self.dropped_cookie_names, *dropped))))
+        object.__setattr__(
+            self, "duplicate_cookie_names",
+            tuple(dict.fromkeys(
+                (*self.duplicate_cookie_names, *duplicates))))
+        object.__setattr__(self, "auth_user", str(self.auth_user).strip())
+        object.__setattr__(self, "gemini_sid", str(self.gemini_sid).strip())
 
     @property
     def cookie_configured(self) -> bool:
@@ -334,11 +473,21 @@ class Config:
     def xsrf_configured(self) -> bool:
         return bool(self.xsrf_token.strip())
 
+    @property
+    def sid_configured(self) -> bool:
+        return bool(self.gemini_sid.strip())
+
+    @property
+    def cookie_names(self) -> list[str]:
+        return cookie_names(self.cookie)
+
     def __repr__(self) -> str:  # never expose secrets
         return (
-            "Config(cookie_configured=%r, xsrf_configured=%r, "
-            "gemini_bl=%r, auth_user=%r)"
-            % (self.cookie_configured, self.xsrf_configured,
+            "Config(cookie_configured=%r, cookie_count=%r, "
+            "xsrf_configured=%r, sid_configured=%r, gemini_bl=%r, "
+            "auth_user=%r)"
+            % (self.cookie_configured, len(self.cookie_names),
+               self.xsrf_configured, self.sid_configured,
                self.gemini_bl, self.auth_user)
         )
 
@@ -356,9 +505,13 @@ def load_config(
 ) -> Config:
     """Load configuration from file, then apply environment overrides.
 
-    File keys: ``cookie``, ``xsrf_token``, ``gemini_bl``, ``auth_user``.
+    File keys: ``cookie``, ``xsrf_token``, ``gemini_bl``, ``auth_user``
+    (camelCase ``authUser`` also accepted), ``gemini_sid`` (the ``f.sid``
+    session id). When ``auth_user`` is absent it is derived from a
+    synced ``tab_url``/``gemini_tab_url``/``url`` value if present.
     Environment overrides: ``GEMINIWEB_COOKIE``, ``GEMINIWEB_XSRF_TOKEN``,
-    ``GEMINIWEB_GEMINI_BL`` (or ``GEMINIWEB_BL``), ``GEMINIWEB_AUTH_USER``.
+    ``GEMINIWEB_GEMINI_BL`` (or ``GEMINIWEB_BL``), ``GEMINIWEB_AUTH_USER``,
+    ``GEMINIWEB_GEMINI_SID`` (or ``GEMINIWEB_F_SID``).
     The file path defaults to ``GEMINIWEB_CONFIG`` or ``config.json``
     beside this script. A missing file is not an error.
     """
@@ -391,9 +544,17 @@ def load_config(
         return ""
 
     cookie = _clean_cookie(pick("cookie"))
-    xsrf_token = str(pick("xsrf_token", "xsrf", "at") or "").strip()
-    gemini_bl = str(pick("gemini_bl", "bl") or "").strip()
-    auth_user = str(pick("auth_user", "authuser") or "").strip()
+    xsrf_token = str(pick("xsrf_token", "xsrf", "at", "xsrfToken")
+                     or "").strip()
+    gemini_bl = str(pick("gemini_bl", "bl", "geminiBl") or "").strip()
+    auth_user = str(pick("auth_user", "authuser", "authUser") or "").strip()
+    if not auth_user:
+        # Derive the account index from the synced tab URL when the
+        # sync captured one (…/u/1/app) but no explicit index.
+        auth_user = derive_auth_user_from_url(
+            pick("tab_url", "gemini_tab_url", "url"))
+    gemini_sid = str(pick("gemini_sid", "f_sid", "f.sid", "geminiSid")
+                     or "").strip()
 
     if "GEMINIWEB_COOKIE" in env:
         cookie = _clean_cookie(env["GEMINIWEB_COOKIE"])
@@ -405,6 +566,10 @@ def load_config(
         gemini_bl = env["GEMINIWEB_BL"].strip()
     if "GEMINIWEB_AUTH_USER" in env:
         auth_user = env["GEMINIWEB_AUTH_USER"].strip()
+    if "GEMINIWEB_GEMINI_SID" in env:
+        gemini_sid = env["GEMINIWEB_GEMINI_SID"].strip()
+    elif "GEMINIWEB_F_SID" in env:
+        gemini_sid = env["GEMINIWEB_F_SID"].strip()
 
     if auth_user and not auth_user.isdigit():
         raise ConfigError(
@@ -412,18 +577,27 @@ def load_config(
             "(for example \"0\" or \"1\"), or empty for the default account."
         )
     return Config(cookie=cookie, xsrf_token=xsrf_token,
-                  gemini_bl=gemini_bl, auth_user=auth_user)
+                  gemini_bl=gemini_bl, auth_user=auth_user,
+                  gemini_sid=gemini_sid)
 
 
 def _redact(text: str, config: Optional[Config]) -> str:
     """Remove configured secrets from text that may reach logs or clients."""
     if config is None:
         return text
-    for secret in (config.cookie, config.xsrf_token,
-                   parse_cookie_value(config.cookie, "SAPISID") or ""):
+    secrets = [config.cookie, config.xsrf_token, config.gemini_sid]
+    secrets += [value for _name, value in parse_cookie_header(config.cookie)]
+    for secret in secrets:
         if secret:
             text = text.replace(secret, "[redacted]")
     return text
+
+
+def _diag_log(message: str) -> None:
+    """Stderr diagnostic line: counts/names/indices only, never values."""
+    if os.environ.get("GEMINIWEB_QUIET") == "1":
+        return
+    sys.stderr.write(message.rstrip() + "\n")
 
 
 # ---------------------------------------------------------------------------
@@ -432,17 +606,27 @@ def _redact(text: str, config: Optional[Config]) -> str:
 
 
 def parse_cookie_value(cookie: str, name: str) -> Optional[str]:
-    """Return the value of cookie ``name`` from a Cookie header string."""
-    if not cookie:
-        return None
-    for part in cookie.split(";"):
-        part = part.strip()
-        if "=" not in part:
-            continue
-        key, value = part.split("=", 1)
-        if key.strip() == name:
-            return value.strip().strip('"')
+    """Return the first value of cookie ``name`` in a Cookie header."""
+    for key, value in parse_cookie_header(cookie):
+        if key == name:
+            return value
     return None
+
+
+# The web client signs with every SAPISID-family cookie it holds, all
+# against the page origin (https://gemini.google.com — not
+# https://www.google.com, which hashes differently and 401s).
+SAPISID_VARIANTS: tuple[tuple[str, str], ...] = (
+    ("SAPISIDHASH", "SAPISID"),
+    ("SAPISID1PHASH", "__Secure-1PAPISID"),
+    ("SAPISID3PHASH", "__Secure-3PAPISID"),
+)
+
+
+def _sapisid_digest(value: str, timestamp: int) -> str:
+    return hashlib.sha1(
+        f"{timestamp} {value} {GEMINI_ORIGIN}".encode("utf-8")
+    ).hexdigest()
 
 
 def sapisid_hash_header(cookie: str,
@@ -457,10 +641,32 @@ def sapisid_hash_header(cookie: str,
     if not sapisid:
         return None
     ts = int(time.time()) if timestamp is None else int(timestamp)
-    digest = hashlib.sha1(
-        f"{ts} {sapisid} {GEMINI_ORIGIN}".encode("utf-8")
-    ).hexdigest()
-    return f"SAPISIDHASH {ts}_{digest}"
+    return f"SAPISIDHASH {ts}_{_sapisid_digest(sapisid, ts)}"
+
+
+def authorization_header(cookie: str,
+                         timestamp: Optional[int] = None) -> Optional[str]:
+    """Full Authorization value with all SAPISID-family hashes present.
+
+    Mirrors the browser client, e.g. ``SAPISIDHASH <ts>_<hash>
+    SAPISID1PHASH <ts>_<hash> SAPISID3PHASH <ts>_<hash>``. Sending only
+    SAPISIDHASH while the cookie header also carries the __Secure-1P/3P
+    variants (or when SAPISID itself is absent/rotated) is a known
+    401 cause. Returns ``None`` when no variant cookie is present.
+    """
+    ts = int(time.time()) if timestamp is None else int(timestamp)
+    parts = []
+    for scheme, cookie_name in SAPISID_VARIANTS:
+        value = parse_cookie_value(cookie, cookie_name)
+        if value:
+            parts.append(f"{scheme} {ts}_{_sapisid_digest(value, ts)}")
+    return " ".join(parts) if parts else None
+
+
+def sapisid_schemes_present(cookie: str) -> list[str]:
+    """Authorization scheme names the cookie can sign (names only)."""
+    return [scheme for scheme, name in SAPISID_VARIANTS
+            if parse_cookie_value(cookie, name)]
 
 
 # ---------------------------------------------------------------------------
@@ -520,13 +726,25 @@ def build_form_body(
     return urllib.parse.urlencode(form)
 
 
+def _account_prefix(auth_user: str) -> str:
+    return f"/u/{auth_user}" if auth_user else ""
+
+
 def build_stream_generate_url(config: Config,
                               now_ms: Optional[int] = None) -> str:
-    """Build the StreamGenerate URL for the configured account."""
-    account_prefix = f"/u/{config.auth_user}" if config.auth_user else ""
+    """Build the StreamGenerate URL for the configured account.
+
+    Query mirrors the web client: ``bl`` (build label), ``f.sid``
+    (session id from ``FdrFJe`` — omitting it while sending a synced
+    XSRF token from the same page session is a 401 cause), ``hl``,
+    ``_reqid`` and ``rt=c``.
+    """
+    account_prefix = _account_prefix(config.auth_user)
     params: list[tuple[str, str]] = []
     if config.gemini_bl:
         params.append(("bl", config.gemini_bl))
+    if config.gemini_sid:
+        params.append(("f.sid", config.gemini_sid))
     params.append(("hl", "en"))
     stamp_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
     params.append(("_reqid", str(stamp_ms % 1_000_000)))
@@ -536,20 +754,58 @@ def build_stream_generate_url(config: Config,
 
 
 def build_headers(config: Config,
-                  timestamp: Optional[int] = None) -> dict[str, str]:
-    """Build upstream request headers. The cookie is never logged."""
-    account_prefix = f"/u/{config.auth_user}" if config.auth_user else ""
+                  timestamp: Optional[int] = None,
+                  page: bool = False) -> dict[str, str]:
+    """Build upstream request headers. The cookie is never logged.
+
+    ``page=False`` (StreamGenerate POST) mirrors the web client's XHR:
+    Origin/Referer of the app page, ``X-Same-Domain: 1``,
+    ``X-Goog-AuthUser`` matching the ``/u/N/`` account in the URL (the
+    browser sends ``0`` for the default account — a mismatch between
+    this header, the URL account and the account the XSRF token was
+    minted for is rejected with 401), and the full SAPISID-family
+    Authorization. ``page=True`` (app-page GET for token refresh)
+    mirrors a browser navigation: no Origin/Authorization/XHR headers.
+    """
+    account_prefix = _account_prefix(config.auth_user)
+    if page:
+        headers = {
+            "Accept": ("text/html,application/xhtml+xml,application/xml;"
+                       "q=0.9,*/*;q=0.8"),
+            "Accept-Language": "en-US,en;q=0.9",
+            "Referer": f"{GEMINI_ORIGIN}{account_prefix}/",
+            "Upgrade-Insecure-Requests": "1",
+            "Sec-Fetch-Dest": "document",
+            "Sec-Fetch-Mode": "navigate",
+            "Sec-Fetch-Site": "same-origin",
+            "Sec-Fetch-User": "?1",
+            "User-Agent": USER_AGENT,
+            "sec-ch-ua": SEC_CH_UA,
+            "sec-ch-ua-mobile": "?0",
+            "sec-ch-ua-platform": '"Linux"',
+        }
+        if config.cookie:
+            headers["Cookie"] = config.cookie
+        return headers
     headers = {
         "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
         "Origin": GEMINI_ORIGIN,
-        "Referer": f"{GEMINI_ORIGIN}{account_prefix}/",
+        "Referer": f"{GEMINI_ORIGIN}{account_prefix}/app",
         "X-Same-Domain": "1",
+        "X-Goog-AuthUser": config.auth_user or "0",
         "User-Agent": USER_AGENT,
         "Accept": "*/*",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Sec-Fetch-Dest": "empty",
+        "Sec-Fetch-Mode": "cors",
+        "Sec-Fetch-Site": "same-origin",
+        "sec-ch-ua": SEC_CH_UA,
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": '"Linux"',
     }
     if config.cookie:
         headers["Cookie"] = config.cookie
-    authorization = sapisid_hash_header(config.cookie, timestamp=timestamp)
+    authorization = authorization_header(config.cookie, timestamp=timestamp)
     if authorization:
         headers["Authorization"] = authorization
     return headers
@@ -631,61 +887,131 @@ def parse_stream_generate_response(body: str) -> str:
 
 
 # The signed-in app page embeds fresh session tokens in its bootstrap
-# data: ``SNlM0e`` is the XSRF token sent as ``at`` and ``cfb2h`` is the
-# ``bl`` build label. Both rotate independently of the cookie, so a
-# synced pair goes stale while the cookie is still valid — the usual
-# cause of HTTP 401 from StreamGenerate.
+# data: ``SNlM0e`` is the XSRF token sent as ``at``, ``cfb2h`` is the
+# ``bl`` build label and ``FdrFJe`` is the ``f.sid`` session id. All
+# three are minted for one Google account (the ``/u/N/`` in the page
+# URL) and rotate independently of the cookie, so a synced set goes
+# stale — or belongs to a different account than ``auth_user`` — while
+# the cookie is still valid. That mismatch is the persistent HTTP 401
+# that survives a re-sync when the extension captured tokens from a
+# non-default account tab but no account index was synced with them.
 _BOOTSTRAP_XSRF = re.compile(r'"SNlM0e"\s*:\s*"([^"]+)"')
 _BOOTSTRAP_BL = re.compile(r'"cfb2h"\s*:\s*"([^"]+)"')
+_BOOTSTRAP_SID = re.compile(r'"FdrFJe"\s*:\s*"([^"]+)"')
+
+
+def extract_bootstrap_session(html: str) -> dict[str, str]:
+    """Return ``{xsrf_token, gemini_bl, gemini_sid}`` from app-page HTML."""
+    text = html or ""
+    xsrf = _BOOTSTRAP_XSRF.search(text)
+    bl = _BOOTSTRAP_BL.search(text)
+    sid = _BOOTSTRAP_SID.search(text)
+    return {
+        "xsrf_token": xsrf.group(1) if xsrf else "",
+        "gemini_bl": bl.group(1) if bl else "",
+        "gemini_sid": sid.group(1) if sid else "",
+    }
 
 
 def extract_bootstrap_tokens(html: str) -> tuple[str, str]:
     """Return ``(xsrf_token, gemini_bl)`` from app-page HTML ('' if absent)."""
-    xsrf = _BOOTSTRAP_XSRF.search(html or "")
-    bl = _BOOTSTRAP_BL.search(html or "")
-    return (xsrf.group(1) if xsrf else "", bl.group(1) if bl else "")
+    session = extract_bootstrap_session(html)
+    return (session["xsrf_token"], session["gemini_bl"])
+
+
+def _same_account(a: str, b: str) -> bool:
+    """'' (bare URL) and '0' address the same default Google account."""
+    return a == b or {a, b} == {"", "0"}
+
+
+def auth_user_candidates(config: Config,
+                         try_variants: bool = True) -> list[str]:
+    """Ordered account indices to attempt for this config.
+
+    The configured index first ('' = bare/default URL), then the other
+    spellings/indices a multi-account browser commonly holds. Each
+    variant is only attempted after a 401/403, with that account's own
+    freshly fetched tokens — never with another account's XSRF token.
+    """
+    primary = config.auth_user
+    if not try_variants:
+        return [primary]
+    candidates = [primary]
+    for candidate in ("", "0", "1", "2", "3"):
+        if candidate not in candidates:
+            candidates.append(candidate)
+    return candidates[:5]
 
 
 class GeminiWebClient:
     """Minimal client for the Gemini web StreamGenerate endpoint."""
 
     def __init__(self, config: Config, timeout: float = 120.0,
-                 opener: Any = None) -> None:
+                 opener: Any = None, try_auth_variants: bool = True) -> None:
         self.config = config
         self.timeout = timeout
         self._opener = opener or urllib.request.urlopen
+        self.try_auth_variants = try_auth_variants
+        # Account indices actually POSTed to (for error reporting).
+        self.auth_users_tried: list[str] = []
 
     def _open(self, request: urllib.request.Request) -> bytes:
+        raw, _final_url = self._open_with_url(request)
+        return raw
+
+    def _open_with_url(
+            self, request: urllib.request.Request) -> tuple[bytes, str]:
         with self._opener(request, timeout=self.timeout) as response:
-            return response.read()
+            raw = response.read()
+            geturl = getattr(response, "geturl", None)
+            final_url = geturl() if callable(geturl) else ""
+            return raw, final_url or ""
 
-    def refresh_session_tokens(self) -> bool:
-        """Re-read XSRF token + build label from the signed-in app page.
+    def refresh_session_tokens(self, auth_user: Optional[str] = None) -> bool:
+        """Re-read XSRF + build label + f.sid from the signed-in app page.
 
+        ``auth_user`` selects the account whose page to read (default:
+        the currently configured one). Tokens are adopted together and
+        only for that account: switching accounts never keeps the
+        previous account's tokens. When the bare ``/app`` URL redirects
+        to ``/u/N/app``, N is adopted as the account index — that is
+        how a default-account sync reveals which account it belongs to.
         Updates the in-memory config only (the synced config file stays
-        owned by the gateway/extension). Returns True when at least one
-        fresh token was found. Never raises and never logs token values.
+        owned by the gateway/extension). Returns True when a usable
+        token set was found. Never raises, never logs token values.
         """
-        account_prefix = (f"/u/{self.config.auth_user}"
-                          if self.config.auth_user else "")
-        headers = build_headers(self.config)
-        headers["Accept"] = "text/html,application/xhtml+xml"
-        headers.pop("Content-Type", None)
+        candidate = self.config.auth_user if auth_user is None else auth_user
+        probe = Config(cookie=self.config.cookie, auth_user=candidate,
+                       dropped_cookie_names=self.config.dropped_cookie_names,
+                       duplicate_cookie_names=(
+                           self.config.duplicate_cookie_names))
         request = urllib.request.Request(
-            f"{GEMINI_ORIGIN}{account_prefix}/app",
-            headers=headers, method="GET")
+            f"{GEMINI_ORIGIN}{_account_prefix(candidate)}/app",
+            headers=build_headers(probe, page=True), method="GET")
         try:
-            html = self._open(request).decode("utf-8", "replace")
+            raw, final_url = self._open_with_url(request)
         except Exception:
             return False
-        xsrf_token, gemini_bl = extract_bootstrap_tokens(html)
-        if not xsrf_token and not gemini_bl:
+        session = extract_bootstrap_session(raw.decode("utf-8", "replace"))
+        if not session["xsrf_token"] and not session["gemini_bl"]:
+            # Sign-in page / account not signed in: do not adopt it.
             return False
+        effective = candidate
+        redirected = derive_auth_user_from_url(final_url)
+        if redirected and not candidate:
+            effective = redirected
+        same = _same_account(effective, self.config.auth_user)
         self.config = Config(
             cookie=self.config.cookie,
-            xsrf_token=xsrf_token or self.config.xsrf_token,
-            gemini_bl=gemini_bl or self.config.gemini_bl,
-            auth_user=self.config.auth_user)
+            xsrf_token=session["xsrf_token"] or (
+                self.config.xsrf_token if same else ""),
+            gemini_bl=session["gemini_bl"] or (
+                self.config.gemini_bl if same else ""),
+            auth_user=effective,
+            gemini_sid=session["gemini_sid"] or (
+                self.config.gemini_sid if same else ""),
+            dropped_cookie_names=self.config.dropped_cookie_names,
+            duplicate_cookie_names=self.config.duplicate_cookie_names)
         return True
 
     def _generate_once(self, prompt: str, spec: ModelSpec) -> str:
@@ -704,35 +1030,142 @@ class GeminiWebClient:
             raise CookieNotConfiguredError()
         # Missing XSRF/bl (e.g. synced with no Gemini tab open): fetch
         # fresh ones up front instead of failing the first request.
+        # This may also adopt the real account index from a redirect.
         if not self.config.xsrf_configured or not self.config.gemini_bl:
             self.refresh_session_tokens()
-        for attempt in (1, 2):
-            try:
-                return self._generate_once(prompt, spec)
-            except urllib.error.HTTPError as exc:
-                # Drain/close without ever surfacing the raw body.
+        candidates = auth_user_candidates(
+            self.config, try_variants=self.try_auth_variants)
+        last_status = 401
+        for index, candidate in enumerate(candidates):
+            if index > 0:
+                if candidate in self.auth_users_tried:
+                    continue
+                # Another account needs its own tokens, captured
+                # together from its own app page. No XSRF token there
+                # means that account is not signed in — skip the POST.
+                if not self.refresh_session_tokens(auth_user=candidate):
+                    _diag_log(
+                        "geminiweb: auth_user="
+                        f"{candidate or 'default'} has no signed-in app "
+                        "page; skipping variant")
+                    continue
+                if not self.config.xsrf_configured:
+                    continue
+            for attempt in (1, 2):
+                self.auth_users_tried.append(self.config.auth_user)
                 try:
-                    exc.close()
-                except Exception:
-                    pass
-                if exc.code in (401, 403):
-                    # Stale XSRF/bl is the common cause: refresh both
-                    # from the app page and retry exactly once.
-                    if attempt == 1 and self.refresh_session_tokens():
-                        continue
-                    raise SessionExpiredError(exc.code) from exc
-                raise UpstreamError(
-                    f"Gemini web request failed with HTTP {exc.code}. "
-                    "Retry in a moment; if it persists, re-sync the "
-                    "session with the Urmate extension.") from exc
-            except UpstreamError as exc:
-                raise UpstreamError(
-                    _redact(exc.message, self.config)) from exc
-            except (urllib.error.URLError, OSError) as exc:
-                raise UpstreamError(
-                    "Could not reach Gemini web: "
-                    f"{_redact(str(exc), self.config)}") from exc
-        raise UpstreamError("Gemini web request failed.")  # unreachable
+                    return self._generate_once(prompt, spec)
+                except urllib.error.HTTPError as exc:
+                    # Drain/close without ever surfacing the raw body.
+                    try:
+                        exc.close()
+                    except Exception:
+                        pass
+                    if exc.code in (401, 403):
+                        last_status = exc.code
+                        _diag_log(
+                            "geminiweb: StreamGenerate HTTP "
+                            f"{exc.code} for auth_user="
+                            f"{self.config.auth_user or 'default'} "
+                            f"(cookies={len(self.config.cookie_names)} "
+                            f"names, xsrf={'yes' if self.config.xsrf_configured else 'no'}, "
+                            f"bl={'yes' if self.config.gemini_bl else 'no'}, "
+                            f"f.sid={'yes' if self.config.sid_configured else 'no'})")
+                        # Stale tokens are the common cause on the
+                        # primary account: refresh once and retry. A
+                        # variant account was just refreshed, so move
+                        # straight on to the next variant.
+                        if index == 0 and attempt == 1 and \
+                                self.refresh_session_tokens():
+                            continue
+                        break
+                    raise UpstreamError(
+                        f"Gemini web request failed with HTTP {exc.code}. "
+                        "Retry in a moment; if it persists, re-sync the "
+                        "session with the Urmate extension.") from exc
+                except UpstreamError as exc:
+                    raise UpstreamError(
+                        _redact(exc.message, self.config)) from exc
+                except (urllib.error.URLError, OSError) as exc:
+                    raise UpstreamError(
+                        "Could not reach Gemini web: "
+                        f"{_redact(str(exc), self.config)}") from exc
+        raise SessionExpiredError(
+            last_status,
+            auth_users_tried=tuple(dict.fromkeys(self.auth_users_tried)))
+
+
+def diagnostics(config: Config) -> dict[str, Any]:
+    """Session diagnostics with counts/names/flags only — never values.
+
+    Safe to show in a dashboard or paste into a bug report: cookie
+    names, which core cookies are present/missing, which unrelated
+    cookies were dropped during normalization, token presence flags,
+    the account index that will be tried first and the variant order.
+    """
+    names = config.cookie_names
+    present = [name for name in CORE_COOKIE_NAMES if name in names]
+    missing = [name for name in CORE_COOKIE_NAMES if name not in names]
+    hints: list[str] = []
+    if not config.cookie_configured:
+        hints.append("No cookie synced yet.")
+    if "SAPISID" not in names and not sapisid_schemes_present(config.cookie):
+        hints.append(
+            "No SAPISID-family cookie (SAPISID / __Secure-1PAPISID / "
+            "__Secure-3PAPISID): the sync did not capture .google.com "
+            "cookies, so requests cannot be signed.")
+    elif "SAPISID" not in names:
+        hints.append(
+            "SAPISID itself is missing; signing with the "
+            "__Secure-1P/3P variants only.")
+    if "__Secure-1PSID" not in names and "SID" not in names:
+        hints.append(
+            "Neither __Secure-1PSID nor SID is present: the synced "
+            "cookie looks incomplete or signed out.")
+    if not config.xsrf_configured:
+        hints.append(
+            "No XSRF token synced; the sidecar will fetch one from the "
+            "app page before the first request.")
+    if not config.gemini_bl:
+        hints.append("No build label (bl) synced; it will be fetched "
+                     "from the app page.")
+    if not config.sid_configured:
+        hints.append("No f.sid session id synced; it will be fetched "
+                     "from the app page with the XSRF token.")
+    if not config.auth_user:
+        hints.append(
+            "auth_user is not set (default account assumed). If the "
+            "Gemini tab was /u/1/ or higher, re-sync with the updated "
+            "extension so the account index is captured; on HTTP 401 "
+            "the sidecar also tries other account indices with their "
+            "own freshly fetched tokens.")
+    if config.dropped_cookie_names:
+        hints.append(
+            "Unrelated/empty cookies were dropped from the synced "
+            "header: " + ", ".join(config.dropped_cookie_names) + ".")
+    if config.duplicate_cookie_names:
+        hints.append(
+            "Duplicate cookie names in the synced header (first value "
+            "kept): " + ", ".join(config.duplicate_cookie_names) + ".")
+    return {
+        "ok": True,
+        "service": "gemini-web-sidecar",
+        "origin": GEMINI_ORIGIN,
+        "cookie_configured": config.cookie_configured,
+        "cookie_count": len(names),
+        "cookie_names": names,
+        "core_cookies_present": present,
+        "core_cookies_missing": missing,
+        "dropped_cookie_names": list(config.dropped_cookie_names),
+        "duplicate_cookie_names": list(config.duplicate_cookie_names),
+        "sapisid_schemes": sapisid_schemes_present(config.cookie),
+        "xsrf_configured": config.xsrf_configured,
+        "gemini_bl_configured": bool(config.gemini_bl),
+        "gemini_sid_configured": config.sid_configured,
+        "auth_user": config.auth_user,
+        "auth_user_candidates": auth_user_candidates(config),
+        "hints": hints,
+    }
 
 
 def _timeout_from_env() -> float:
@@ -751,7 +1184,11 @@ def generate_text(prompt: str, model: str | ModelSpec,
     """Generate one answer for ``prompt`` using the configured session."""
     spec = model if isinstance(model, ModelSpec) else resolve_model(model)
     cfg = config if config is not None else load_config()
-    return GeminiWebClient(cfg, timeout=_timeout_from_env()).generate(
+    # GEMINIWEB_AUTH_VARIANTS=0 disables trying other account indices
+    # after a 401/403 (primary account only).
+    try_variants = os.environ.get("GEMINIWEB_AUTH_VARIANTS", "1") != "0"
+    return GeminiWebClient(cfg, timeout=_timeout_from_env(),
+                           try_auth_variants=try_variants).generate(
         prompt, spec)
 
 
@@ -1198,6 +1635,9 @@ class GeminiWebHandler(BaseHTTPRequestHandler):
                     "default_model": DEFAULT_MODEL,
                     "models": list(MODELS),
                 })
+            elif path in ("/diagnostics", "/v1/diagnostics"):
+                # Names/counts/flags only — never cookie/token values.
+                self._send_json(200, diagnostics(load_config()))
             elif path == "/v1/models":
                 self._send_json(200, {
                     "object": "list",
@@ -1209,6 +1649,7 @@ class GeminiWebHandler(BaseHTTPRequestHandler):
                     "service": "gemini-web-sidecar",
                     "endpoints": [
                         "GET /health",
+                        "GET /diagnostics",
                         "GET /v1/models",
                         "POST /v1/chat/completions",
                         "POST /v1/responses",
@@ -1525,9 +1966,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         os.environ["GEMINIWEB_CONFIG"] = args.config
     config = load_config()
     server = make_server(DEFAULT_HOST, args.port)
+    diag = diagnostics(config)
     print(f"Gemini web sidecar listening on http://{DEFAULT_HOST}:{args.port} "
           f"(cookie_configured={config.cookie_configured}, "
-          f"xsrf_configured={config.xsrf_configured})", flush=True)
+          f"cookie_count={diag['cookie_count']}, "
+          f"cookie_names={','.join(diag['cookie_names']) or '-'}, "
+          f"xsrf_configured={config.xsrf_configured}, "
+          f"bl_configured={diag['gemini_bl_configured']}, "
+          f"f_sid_configured={config.sid_configured}, "
+          f"auth_user={config.auth_user or 'default'})", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

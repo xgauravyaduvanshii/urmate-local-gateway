@@ -8,7 +8,8 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::config::Provider;
 use crate::translate::{
-    build_upstream_payload, parse_stream_event, parse_upstream_response, CanonicalRequest, Delta,
+    build_upstream_payload, parse_stream_event, parse_tool_calls, parse_upstream_response,
+    CanonicalRequest, Delta,
 };
 use crate::util::{percent_encode, trim_slash};
 
@@ -43,6 +44,8 @@ pub fn upstream_url(provider: &Provider, model: &str, stream: bool) -> String {
         return format!("{base}/publishers/google/models/{m}:{action}");
     }
     let url = match provider.adapter.as_str() {
+        // FreeModels is POSTed at the base root itself.
+        "freemodels" => format!("{base}/"),
         "anthropic" => format!("{base}/messages"),
         "responses" => format!("{base}/responses"),
         "gemini" => {
@@ -111,9 +114,11 @@ fn apply_headers_opts(
     provider: &Provider,
     opts: &AttemptOpts,
 ) -> reqwest::RequestBuilder {
-    req = req
-        .header("content-type", "application/json")
-        .header("accept", "application/json, text/event-stream");
+    let freemodels = provider.adapter == "freemodels";
+    req = req.header("content-type", "application/json").header(
+        "accept",
+        if freemodels { "text/event-stream" } else { "application/json, text/event-stream" },
+    );
     if let Some(timeout) = opts.timeout {
         req = req.timeout(timeout);
     }
@@ -122,7 +127,10 @@ fn apply_headers_opts(
         .clone()
         .unwrap_or_else(|| provider.resolved_key());
     let style = crate::features::auth_style(provider);
-    if style == "bedrock-sigv4" {
+    if freemodels {
+        // No authorization header is ever sent to FreeModels, even if
+        // a key was stored on the provider by mistake.
+    } else if style == "bedrock-sigv4" {
         // Signed in call sites that know the payload (see sign_bedrock);
         // here only the date/content headers are set by that path.
     } else if let Some((name, value)) =
@@ -147,6 +155,11 @@ fn apply_headers_opts(
     }
     for (k, v) in &opts.extra_headers {
         req = req.header(k.as_str(), v.as_str());
+    }
+    if freemodels {
+        // Applied last so provider/plugin headers cannot override the
+        // origin the FreeModels endpoint expects.
+        req = req.header("origin", "https://freeaimodels.online");
     }
     req
 }
@@ -243,6 +256,73 @@ fn unreachable(provider: &Provider, e: &reqwest::Error) -> UpstreamError {
     }
 }
 
+
+/// Aggregate a FreeModels SSE body into an OpenAI-shaped chat
+/// completion. The stream must terminate with `[DONE]`; a truncated
+/// stream is an upstream error, never a partial success. When the
+/// client offered tools, a prompt-emulated tool-call reply becomes
+/// real `tool_calls`.
+pub fn aggregate_freemodels_sse(
+    text: &str,
+    canonical: &CanonicalRequest,
+    model: &str,
+) -> Result<Value, UpstreamError> {
+    let mut content = String::new();
+    let mut saw_done = false;
+    for line in text.lines() {
+        let Some(data) = line.trim().strip_prefix("data:") else { continue };
+        let data = data.trim();
+        if data == "[DONE]" {
+            saw_done = true;
+            break;
+        }
+        if data.is_empty() {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(data) else { continue };
+        if let Some(err) = value.get("error") {
+            let msg = err.get("message").and_then(|v| v.as_str()).unwrap_or("upstream error");
+            return Err(UpstreamError { status: 502, message: format!("FreeModels error: {msg}") });
+        }
+        if let Some(delta) = value
+            .get("choices")
+            .and_then(|c| c.get(0))
+            .and_then(|c| c.get("delta"))
+            .and_then(|d| d.get("content"))
+            .and_then(|v| v.as_str())
+        {
+            content.push_str(delta);
+        }
+    }
+    if !saw_done {
+        return Err(UpstreamError {
+            status: 502,
+            message: "FreeModels stream ended without [DONE]".into(),
+        });
+    }
+    let calls = if canonical.tools.is_empty() {
+        None
+    } else {
+        parse_tool_calls(&content, &canonical.tools)
+    };
+    let (message, finish) = match calls {
+        Some(calls) => (
+            json!({"role": "assistant", "content": Value::Null,
+                   "tool_calls": calls.iter().map(|c| json!({
+                       "id": c.id, "type": "function",
+                       "function": {"name": c.name, "arguments": c.arguments}}))
+                       .collect::<Vec<_>>()}),
+            "tool_calls",
+        ),
+        None => (json!({"role": "assistant", "content": content}), "stop"),
+    };
+    Ok(json!({
+        "id": crate::util::uid("chatcmpl"), "object": "chat.completion",
+        "model": model,
+        "choices": [{"index": 0, "message": message, "finish_reason": finish}],
+    }))
+}
+
 /// Non-streaming upstream call. Returns parsed JSON.
 pub async fn call_upstream(
     client: &reqwest::Client,
@@ -286,6 +366,11 @@ pub async fn call_upstream_opts(
                 if text.is_empty() { "Upstream error" } else { &text },
             ),
         });
+    }
+    if provider.adapter == "freemodels" {
+        // Upstream always streams SSE (stream:true), even for a
+        // non-streaming client request: aggregate it here.
+        return aggregate_freemodels_sse(&text, &canonical, model);
     }
     data.ok_or_else(|| UpstreamError {
         status: 502,
@@ -412,6 +497,13 @@ pub async fn stream_upstream_opts(
     }
     let mut stream = resp.bytes_stream();
     let mut buffer = String::new();
+    // FreeModels: the stream must end with [DONE]. With client tools
+    // the text is buffered instead of passed through, so a
+    // prompt-emulated tool-call reply can become real tool deltas.
+    let freemodels = provider.adapter == "freemodels";
+    let buffer_tools = freemodels && !canonical.tools.is_empty();
+    let mut saw_done = false;
+    let mut tool_text = String::new();
     loop {
         let next = match opts.timeout {
             Some(t) => match tokio::time::timeout(t, stream.next()).await {
@@ -438,14 +530,66 @@ pub async fn stream_upstream_opts(
             let Some((idx, sep_len)) = find_sse_boundary(&buffer) else { break };
             let raw: String = buffer.drain(..idx).collect();
             buffer.drain(..sep_len);
+            if raw.lines().any(|l| l.trim() == "data: [DONE]" || l.trim() == "data:[DONE]") {
+                saw_done = true;
+            }
+            if buffer_tools {
+                for line in raw.lines() {
+                    if let Some(data) = line.trim().strip_prefix("data:") {
+                        let data = data.trim();
+                        if data == "[DONE]" || data.is_empty() { continue; }
+                        if let Ok(value) = serde_json::from_str::<Value>(data) {
+                            if let Some(delta) = value.get("choices")
+                                .and_then(|c| c.get(0)).and_then(|c| c.get("delta"))
+                                .and_then(|d| d.get("content")).and_then(|v| v.as_str()) {
+                                tool_text.push_str(delta);
+                            }
+                        }
+                    }
+                }
+                if saw_done { break; }
+                continue;
+            }
             if !emit_sse_block(&provider.adapter, &raw, &tx) {
                 return; // [DONE]
             }
         }
+        if saw_done && buffer_tools {
+            break;
+        }
     }
-    if !buffer.trim().is_empty() {
+    if !buffer.trim().is_empty() && !buffer_tools {
         let raw = std::mem::take(&mut buffer);
+        if raw.lines().any(|l| l.trim() == "data: [DONE]" || l.trim() == "data:[DONE]") {
+            saw_done = true;
+        }
         emit_sse_block(&provider.adapter, &raw, &tx);
+    }
+    if freemodels && !saw_done {
+        let _ = tx.send(Ok(Delta::Error(
+            "FreeModels stream ended without [DONE]".into())));
+        return;
+    }
+    if buffer_tools {
+        match parse_tool_calls(&tool_text, &canonical.tools) {
+            Some(calls) => {
+                for (i, c) in calls.into_iter().enumerate() {
+                    let _ = tx.send(Ok(Delta::Tool {
+                        index: Some(i as i64), id: Some(c.id),
+                        name: Some(c.name), args_delta: c.arguments,
+                    }));
+                }
+                let _ = tx.send(Ok(Delta::Finish {
+                    finish_reason: "tool_calls".into(), usage: None }));
+            }
+            None => {
+                if !tool_text.is_empty() {
+                    let _ = tx.send(Ok(Delta::Text(tool_text)));
+                }
+                let _ = tx.send(Ok(Delta::Finish {
+                    finish_reason: "stop".into(), usage: None }));
+            }
+        }
     }
 }
 
@@ -520,6 +664,10 @@ pub async fn relay_json(
         return Err(UpstreamError { status: 501,
             message: "ACP providers do not support embeddings/images relay".into() });
     }
+    if provider.adapter == "freemodels" {
+        return Err(UpstreamError { status: 501,
+            message: "FreeModels supports chat only (no embeddings/images relay)".into() });
+    }
     let url = format!("{}/{}", trim_slash(&provider.base_url), path.trim_start_matches('/'));
     let resp = sign_bedrock(apply_headers_opts(client.post(&url), provider, opts), provider, &url, body)
         .json(body)
@@ -554,6 +702,18 @@ pub async fn discover_models(
         return json!({"ok": true, "status": 200, "latencyMs": 0,
                       "models": provider.models, "kind": "acp",
                       "note": "ACP stdio agent; models are the configured list"});
+    }
+    if provider.adapter == "freemodels" {
+        // No /models endpoint upstream: discovery is the static list.
+        // (The provider Test button does a real chat probe instead.)
+        let models = if provider.models.is_empty() {
+            vec!["gpt-6-astra".to_string()]
+        } else {
+            provider.models.clone()
+        };
+        return json!({"ok": true, "status": 200, "latencyMs": 0,
+                      "models": models, "kind": "freemodels",
+                      "note": "FreeModels model list is static; use Test for a live chat probe"});
     }
     if let Err(e) = guard(provider) {
         return json!({"ok": false, "status": e.status, "latencyMs": 0, "models": [],
@@ -648,10 +808,29 @@ mod tests {
         );
         p.auth_style = String::new();
         p.base_url = "https://generativelanguage.googleapis.com/v1beta".into();
+        p.adapter = "freemodels".into();
+        p.base_url = "https://freemodels-chat.freemodels.workers.dev".into();
+        assert_eq!(upstream_url(&p, "gpt-6-astra", true),
+                   "https://freemodels-chat.freemodels.workers.dev/");
+        p.adapter = "gemini".into();
+        p.base_url = "https://generativelanguage.googleapis.com/v1beta".into();
         assert_eq!(
             upstream_url(&p, "models/gemini-2.5-flash", true),
             "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse"
         );
+    }
+
+    #[test]
+    fn freemodels_sse_aggregation_requires_done() {
+        let canonical = CanonicalRequest::default();
+        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"O\"}}]}\n\n\
+                   data: {\"choices\":[{\"delta\":{\"content\":\"K\"}}]}\n\n\
+                   data: [DONE]\n\n";
+        let v = aggregate_freemodels_sse(sse, &canonical, "gpt-6-astra").unwrap();
+        assert_eq!(v["choices"][0]["message"]["content"], "OK");
+        assert_eq!(v["choices"][0]["finish_reason"], "stop");
+        let truncated = "data: {\"choices\":[{\"delta\":{\"content\":\"O\"}}]}\n\n";
+        assert!(aggregate_freemodels_sse(truncated, &canonical, "gpt-6-astra").is_err());
     }
 }
 

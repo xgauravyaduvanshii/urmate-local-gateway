@@ -822,7 +822,7 @@ pub fn capabilities_payload() -> Value {
         "version": VERSION,
         "inbound": ["openai-chat", "openai-responses", "anthropic-messages",
                     "gemini", "ollama-chat", "ollama-generate"],
-        "adapters": ["openai-chat", "responses", "anthropic", "gemini"],
+        "adapters": ["openai-chat", "responses", "anthropic", "gemini", "acp", "freemodels"],
         "features": {
             "combos": true, "weightedRoundRobin": true, "keyPools": true,
             "quota": true, "pricing": true, "structuredOutputValidation": true,

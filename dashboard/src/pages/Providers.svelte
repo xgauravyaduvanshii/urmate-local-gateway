@@ -3,7 +3,7 @@
   import { api, pingModel, copyText, fmt, compact, ago, mutate } from '../lib/api.js';
   let { data, toast, refresh } = $props();
 
-  const ADAPTERS = ['openai-chat', 'anthropic', 'responses', 'gemini', 'acp'];
+  const ADAPTERS = ['openai-chat', 'anthropic', 'responses', 'gemini', 'acp', 'freemodels'];
   const AUTH_STYLES = [
     ['', 'Auto (adapter default)'], ['bearer', 'Bearer token'], ['x-api-key', 'x-api-key header'],
     ['api-key', 'api-key header'], ['azure-api-key', 'Azure api-key'], ['goog-api-key', 'x-goog-api-key'],
@@ -11,7 +11,7 @@
   ];
   // Presets with a genuine free tier (no card / free quota). A preset's own
   // category/tier field wins over this list when the backend provides one.
-  const FREE_IDS = new Set(['groq', 'cerebras', 'sambanova', 'gemini', 'gemini-openai',
+  const FREE_IDS = new Set(['fmodels', 'groq', 'cerebras', 'sambanova', 'gemini', 'gemini-openai',
     'cloudflare-workers-ai', 'github-models', 'huggingface', 'openrouter', 'mistral',
     'siliconflow', 'nvidia-nim', 'chutes', 'deepinfra', 'novita', 'hyperbolic', 'ollama-cloud']);
   // OAuth sign-in ids that satisfy a differently-named API provider.

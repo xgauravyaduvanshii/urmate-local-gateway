@@ -126,6 +126,7 @@ pub fn start(app: &tauri::AppHandle) -> Result<SidecarHandle, String> {
             ("ULG_GEMINIWEB_DIR", vec![res.join("geminiweb")]),
             ("ULG_CHATGPTWEB_DIR", vec![res.join("chatgptweb")]),
             ("ULG_CLAUDEWEB_DIR", vec![res.join("claudeweb")]),
+            ("ULG_GROKWEB_DIR", vec![res.join("grokweb")]),
             (
                 "ULG_TUNL_DIR",
                 vec![res.join("services/tunl"), res.join("tunl")],

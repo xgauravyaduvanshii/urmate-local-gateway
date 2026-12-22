@@ -30,6 +30,10 @@ Features:
 ```
 desktop/
   scripts/generate-icons.py     logo -> PNG/ICO/ICNS icon set (Pillow)
+  scripts/stage-node.sh         bundled Node runtime -> src-tauri/binaries
+  scripts/stage-claudeweb-wheels.sh
+                                curl_cffi wheels -> claudeweb/wheels
+                                (offline auto-install in the sidecar)
   scripts/inject-updater-config.py  CI: updater config from secrets
   scripts/make-latest-json.py   CI: updater manifest from artifacts
   src-tauri/
@@ -66,6 +70,11 @@ cp native/target/release/ulg-helper  desktop/src-tauri/binaries/ulg-helper-$TRIP
 # resource, so Remote Link works with no Node.js/npm on the machine:
 bash desktop/scripts/stage-node.sh "$TRIPLE" desktop/src-tauri/binaries
 (cd services/tunl && npm install --omit=dev --no-audit --no-fund)
+# curl_cffi wheels for the Claude Web sidecar (Cloudflare impersonation
+# transport). tauri.conf.json ships the whole claudeweb/ dir as a bundle
+# resource, so staged wheels land in the installer and the sidecar
+# auto-installs from them offline on first start (PyPI fallback).
+bash desktop/scripts/stage-claudeweb-wheels.sh "$TRIPLE" claudeweb/wheels
 cd desktop && npx -y @tauri-apps/cli@^2 build
 ```
 

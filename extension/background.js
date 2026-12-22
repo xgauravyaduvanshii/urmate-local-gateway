@@ -1,8 +1,8 @@
 "use strict";
 // Urmate Cookie Sync — background worker.
-// When the muse.ai, Google/Gemini, chatgpt.com or claude.ai cookies
-// change, send them to your Urmate Local Gateway
-// (POST /api/{museai,geminiweb,chatgptweb,claudeweb}/cookie-sync,
+// When the muse.ai, Google/Gemini, chatgpt.com, claude.ai or
+// grok.com cookies change, send them to your Urmate Local Gateway
+// (POST /api/{museai,geminiweb,chatgptweb,claudeweb,grokweb}/cookie-sync,
 // payload { password, cookie, ... }) — only if auto-sync is ON and the
 // gateway URL + sync password are set (a manual popup sync is explicit,
 // so it runs even with auto-sync OFF). Cookies/tokens go only to the
@@ -12,9 +12,19 @@ let museTimer = null;
 let geminiTimer = null;
 let chatgptTimer = null;
 let claudeTimer = null;
+let grokTimer = null;
 
 async function getSettings() {
-  return chrome.storage.local.get(["projectUrl", "password", "autoSync"]);
+  return chrome.storage.local.get(
+    ["projectUrl", "password", "autoSync", "accountLabel"]);
+}
+
+// Multi-account: an account label (set in the popup on a second
+// Chrome profile) routes the sync to that account on the gateway;
+// blank means the default account (shared sync password).
+function accountField(s) {
+  const label = String((s && s.accountLabel) || "").trim();
+  return label ? { accountLabel: label } : {};
 }
 
 function canSync(s, force) {
@@ -40,7 +50,7 @@ function normalizeBase(url) {
 // Human-readable failure from a gateway sync response. The gateway
 // returns { ok:false, error:"..." }: 403 = no sync password stored for
 // that sidecar yet (set/re-set it on the dashboard MuseAI page — that
-// propagates one shared password to all four), 401 = wrong password.
+// propagates one shared password to all five), 401 = wrong password.
 // Surfacing the message (never cookie/password values) beats a bare
 // "HTTP 403" the user cannot act on.
 function syncFailure(r) {
@@ -89,10 +99,10 @@ async function syncNow(reason, force) {
   try {
     const base = normalizeBase(s.projectUrl);
     let r = await postJson(base, "/api/museai/cookie-sync",
-      { password: s.password, cookie });
+      { password: s.password, cookie, ...accountField(s) });
     if (r.status === 404) {
       r = await postJson(base, "/local/cookie-sync",
-        { password: s.password, cookie });
+        { password: s.password, cookie, ...accountField(s) });
     }
     await recordStatus("last", r.ok ? "ok (" + reason + ")" :
       "fail: " + ((r.data.error && r.data.error.message) ||
@@ -104,42 +114,106 @@ async function syncNow(reason, force) {
 }
 
 // --- Gemini Web (gemini.google.com) ---
+// Only cookies a browser would actually send to gemini.google.com:
+// .google.com domain cookies (SAPISID, __Secure-1PSID, ...) plus
+// gemini.google.com host cookies, on a path that matches the app /
+// StreamGenerate URLs. A bare getAll({domain:"google.com"}) also
+// returns mail/accounts/drive host cookies; same-name ones from those
+// subdomains used to win de-duplication (longest domain scored
+// highest) and shadow the real auth cookie — a persistent HTTP 401
+// that survived re-sync. They are filtered out here.
+const GEMINI_COOKIE_DOMAINS = new Set(["google.com", "gemini.google.com"]);
+
+function geminiCookieDomain(cookie) {
+  return String((cookie && cookie.domain) || "")
+    .replace(/^\./, "").toLowerCase();
+}
+
+function geminiCookiePathMatches(path) {
+  const p = path || "/";
+  // Browser sends the cookie to /app and to /_/BardChatUi/... only
+  // when its path is a prefix of those URLs.
+  return p === "/" || "/app".startsWith(p) ||
+    "/_/BardChatUi/".startsWith(p);
+}
+
+function isGeminiCookie(cookie, nowSeconds) {
+  if (!cookie || !cookie.name || !cookie.value) return false;
+  if (!GEMINI_COOKIE_DOMAINS.has(geminiCookieDomain(cookie))) return false;
+  if (!geminiCookiePathMatches(cookie.path)) return false;
+  const now = nowSeconds == null ? Date.now() / 1000 : nowSeconds;
+  if (cookie.expirationDate && cookie.expirationDate <= now) return false;
+  return true;
+}
+
+// Pure (unit-testable): filter + de-duplicate raw chrome.cookies
+// entries into the header the browser would send to Gemini. Per name,
+// gemini.google.com host cookies beat .google.com ones, then the
+// longer (more specific) path wins. Returns names/counts for masked
+// status — callers must never log the header value itself.
+function buildGoogleCookieHeader(cookies, nowSeconds) {
+  const byName = new Map();
+  const score = (c) =>
+    (geminiCookieDomain(c) === "gemini.google.com" ? 100 : 0) +
+    String(c.path || "/").length;
+  for (const c of cookies || []) {
+    if (!isGeminiCookie(c, nowSeconds)) continue;
+    const prev = byName.get(c.name);
+    if (!prev || score(c) > score(prev)) byName.set(c.name, c);
+  }
+  const kept = [...byName.values()]
+    .sort((a, b) => a.name.localeCompare(b.name));
+  const names = kept.map((c) => c.name);
+  return {
+    header: kept.map((c) => c.name + "=" + c.value).join("; "),
+    count: kept.length,
+    names,
+    hasSapisid: names.includes("SAPISID"),
+    hasSecure1Psid: names.includes("__Secure-1PSID"),
+  };
+}
+
 async function readGoogleCookieHeader() {
   const lists = await Promise.all([
+    // Exactly what the browser sends to this URL (domain+path match)…
+    chrome.cookies.getAll({ url: "https://gemini.google.com/" })
+      .catch(() => []),
+    // …plus both domain scopes, filtered by buildGoogleCookieHeader:
+    // getAll({domain:"gemini.google.com"}) misses .google.com cookies
+    // such as SAPISID, and getAll({domain:"google.com"}) over-collects
+    // other subdomains, so neither alone is correct.
     chrome.cookies.getAll({ domain: "gemini.google.com" }),
     chrome.cookies.getAll({ domain: "google.com" }),
   ]);
-  // One entry per cookie name: the most specific domain wins
-  // (gemini.google.com over .google.com), then path "/".
-  const byName = new Map();
-  for (const c of lists.flat()) {
-    if (!c.name || !c.value) continue;
-    const prev = byName.get(c.name);
-    const score = (x) =>
-      x.domain.replace(/^\./, "").length * 2 + (x.path === "/" ? 1 : 0);
-    if (!prev || score(c) > score(prev)) byName.set(c.name, c);
-  }
-  const cookies = [...byName.values()]
-    .sort((a, b) => a.name.localeCompare(b.name));
-  return {
-    header: cookies.map((c) => c.name + "=" + c.value).join("; "),
-    count: cookies.length,
-  };
+  return buildGoogleCookieHeader(lists.flat());
+}
+
+// Account index from a Gemini tab URL: /u/1/app -> "1", bare /app -> ""
+// (default account; the caller decides whether "" may be sent).
+function authUserFromUrl(url) {
+  const m = String(url || "").match(/\/u\/(\d+)(?:\/|$|\?)/) ||
+    String(url || "").match(/[?&]authuser=(\d+)/);
+  return m ? m[1] : "";
 }
 
 // Runs in the gemini.google.com page (MAIN world) so it can read
 // WIZ_global_data; falls back to regex over the page HTML. Returns the
-// XSRF token (SNlM0e) and build label (cfb2h) — values are passed only
-// to the user's gateway, never logged/shown/stored by the extension.
+// XSRF token (SNlM0e), build label (cfb2h) and f.sid session id
+// (FdrFJe) — all minted for the account in the tab URL, so they must
+// be captured together with that account index. Values go only to the
+// user's gateway, never logged/shown/stored by the extension.
 function extractGeminiTokens() {
   let xsrfToken = "";
   let geminiBl = "";
+  let geminiSid = "";
   try {
     const w = window.WIZ_global_data || {};
     if (typeof w.SNlM0e === "string") xsrfToken = w.SNlM0e;
     if (typeof w.cfb2h === "string") geminiBl = w.cfb2h;
+    if (typeof w.FdrFJe === "string") geminiSid = w.FdrFJe;
   } catch (e) { /* fall through to HTML regex */ }
-  if (!xsrfToken || !geminiBl) {
+  if ((!xsrfToken || !geminiBl || !geminiSid) &&
+      typeof document !== "undefined") {
     const html = document.documentElement
       ? document.documentElement.innerHTML : "";
     if (!xsrfToken) {
@@ -150,20 +224,34 @@ function extractGeminiTokens() {
       const m = html.match(/"cfb2h"\s*:\s*"([^"]+)"/);
       if (m) geminiBl = m[1];
     }
+    if (!geminiSid) {
+      const m = html.match(/"FdrFJe"\s*:\s*"([^"]+)"/);
+      if (m) geminiSid = m[1];
+    }
   }
-  return { xsrfToken, geminiBl };
+  return { xsrfToken, geminiBl, geminiSid };
 }
 
 async function readGeminiTokens() {
-  const empty = { xsrfToken: "", geminiBl: "", tabFound: false };
+  const empty = {
+    xsrfToken: "", geminiBl: "", geminiSid: "", authUser: "",
+    tabFound: false,
+  };
   let tabs = [];
   try {
     tabs = await chrome.tabs.query({ url: "https://gemini.google.com/*" });
   } catch (e) { return empty; }
-  // Prefer the active tab, then any open Gemini tab.
+  // Prefer the active tab, then any open Gemini tab. A tab without
+  // tokens (signed-out / landing page) must not shadow a signed-in
+  // tab behind it, so keep looking until one yields an XSRF token.
   tabs.sort((a, b) => (b.active ? 1 : 0) - (a.active ? 1 : 0));
+  let fallback = empty;
   for (const tab of tabs) {
     if (tab.id == null) continue;
+    const tabAuthUser = authUserFromUrl(tab.url);
+    if (!fallback.tabFound) {
+      fallback = { ...empty, authUser: tabAuthUser, tabFound: true };
+    }
     for (const world of ["MAIN", "ISOLATED"]) {
       try {
         const results = await chrome.scripting.executeScript({
@@ -172,18 +260,23 @@ async function readGeminiTokens() {
           func: extractGeminiTokens,
         });
         const v = results && results[0] && results[0].result;
-        if (v && (v.xsrfToken || v.geminiBl)) {
+        if (v && v.xsrfToken) {
           return {
             xsrfToken: v.xsrfToken || "",
             geminiBl: v.geminiBl || "",
+            geminiSid: v.geminiSid || "",
+            // Tokens belong to this tab's account. A bare /app tab
+            // with tokens is the default account: send "0" explicitly
+            // so a stale non-default index in the gateway config is
+            // overwritten instead of kept.
+            authUser: tabAuthUser || "0",
             tabFound: true,
           };
         }
       } catch (e) { /* try next world/tab */ }
     }
-    return { ...empty, tabFound: true };
   }
-  return empty;
+  return fallback;
 }
 
 async function syncGeminiNow(reason, force) {
@@ -193,24 +286,40 @@ async function syncGeminiNow(reason, force) {
       "fail: gateway URL/password not set (save sync settings first)");
     return;
   }
-  const { header: cookie, count } = await readGoogleCookieHeader();
+  const { header: cookie, count, hasSapisid } =
+    await readGoogleCookieHeader();
   if (!cookie) {
     if (force) await recordStatus("lastGemini",
       "fail: no Google cookie (log in at gemini.google.com first)");
     return;
   }
-  const { xsrfToken, geminiBl, tabFound } = await readGeminiTokens();
+  const { xsrfToken, geminiBl, geminiSid, authUser, tabFound } =
+    await readGeminiTokens();
   try {
     const base = normalizeBase(s.projectUrl);
-    const r = await postJson(base, "/api/geminiweb/cookie-sync", {
+    const payload = {
       password: s.password,
       cookie,
+      ...accountField(s),
       xsrfToken,
       geminiBl,
-    });
+      // f.sid session id, captured with xsrf/bl from the same tab.
+      geminiSid,
+    };
+    // Only send the account index when it was derived from a tab:
+    // omitting it leaves the gateway's stored index untouched, while
+    // a derived "0"/"1"/... overwrites a stale one. (The gateway
+    // already maps authUser -> auth_user in the sidecar config.)
+    if (authUser !== "") payload.authUser = authUser;
+    const r = await postJson(base, "/api/geminiweb/cookie-sync", payload);
     // Masked status only: counts and yes/no flags, never values.
-    const detail = count + " cookies, xsrf:" + (xsrfToken ? "yes" : "no") +
+    // authUser is an account index, not a secret.
+    const detail = count + " cookies, sapisid:" +
+      (hasSapisid ? "yes" : "no") +
+      ", xsrf:" + (xsrfToken ? "yes" : "no") +
       ", bl:" + (geminiBl ? "yes" : "no") +
+      ", sid:" + (geminiSid ? "yes" : "no") +
+      ", authuser:" + (authUser === "" ? "?" : authUser) +
       (tabFound ? "" : ", no gemini tab open");
     await recordStatus("lastGemini", r.ok
       ? "ok (" + reason + ", " + detail + ")"
@@ -242,6 +351,7 @@ async function syncChatGptNow(reason, force) {
     const base = normalizeBase(s.projectUrl);
     const r = await postJson(base, "/api/chatgptweb/cookie-sync", {
       password: s.password, cookie,
+      ...accountField(s),
       deviceId: device ? device.value : "",
       language: (typeof navigator !== "undefined" && navigator.language) || "en-US",
     });
@@ -273,6 +383,7 @@ async function syncClaudeNow(reason, force) {
     const base = normalizeBase(s.projectUrl);
     const r = await postJson(base, "/api/claudeweb/cookie-sync", {
       password: s.password, cookie,
+      ...accountField(s),
       timezone: (typeof Intl !== "undefined" &&
         Intl.DateTimeFormat().resolvedOptions().timeZone) || "",
     });
@@ -285,50 +396,131 @@ async function syncClaudeNow(reason, force) {
   }
 }
 
+
+// --- Grok Web (grok.com) ---
+// Only whitelisted cookie names are ever sent; everything else the
+// browser holds for grok.com stays in the browser.
+const GROK_COOKIE_WHITELIST = ["sso", "sso-rw", "x-userid",
+  "cf_clearance", "__cf_bm", "grok_device_id", "_cfuvid"];
+
+// Pure (unit-testable): filter raw chrome.cookies entries to the
+// whitelist, in whitelist order. Names/counts only for status —
+// callers must never log the header value itself.
+function buildGrokCookieHeader(cookies) {
+  const byName = new Map();
+  for (const c of cookies || []) {
+    if (c && GROK_COOKIE_WHITELIST.includes(c.name) && c.value &&
+        !byName.has(c.name)) {
+      byName.set(c.name, c.value);
+    }
+  }
+  const names = GROK_COOKIE_WHITELIST.filter((n) => byName.has(n));
+  return {
+    header: names.map((n) => n + "=" + byName.get(n)).join("; "),
+    count: names.length,
+    names,
+  };
+}
+
+async function syncGrokNow(reason, force) {
+  const s = await getSettings();
+  if (!canSync(s, force)) {
+    if (force) await recordStatus("lastGrok",
+      "fail: gateway URL/password not set (save sync settings first)");
+    return;
+  }
+  const cookies = await chrome.cookies.getAll({ domain: "grok.com" });
+  const { header: cookie, count } = buildGrokCookieHeader(cookies);
+  if (!cookie) {
+    if (force) await recordStatus("lastGrok",
+      "fail: no grok.com cookie (log in at grok.com first)");
+    return;
+  }
+  try {
+    const base = normalizeBase(s.projectUrl);
+    const r = await postJson(base, "/api/grokweb/cookie-sync", {
+      password: s.password,
+      cookie,
+      ...accountField(s),
+    });
+    await recordStatus("lastGrok", r.ok
+      ? "ok (" + reason + ", " + count + " cookies)"
+      : syncFailure(r));
+  } catch (e) {
+    await recordStatus("lastGrok",
+      "fail: " + (e && e.message ? e.message : e));
+  }
+}
+
 async function syncAll(reason) {
   await syncNow(reason, false);
   await syncGeminiNow(reason, false);
   await syncChatGptNow(reason, false);
   await syncClaudeNow(reason, false);
+  await syncGrokNow(reason, false);
 }
 
-chrome.cookies.onChanged.addListener((info) => {
-  const domain = ((info.cookie && info.cookie.domain) || "")
-    .replace(/^\./, "");
-  if (domain === "muse.ai" || domain.endsWith(".muse.ai")) {
-    clearTimeout(museTimer);
-    museTimer = setTimeout(() => syncNow("cookie change", false), 3000);
-  } else if (domain === "chatgpt.com" || domain.endsWith(".chatgpt.com")) {
-    clearTimeout(chatgptTimer);
-    chatgptTimer = setTimeout(() => syncChatGptNow("cookie change", false), 5000);
-  } else if (domain === "claude.ai" || domain.endsWith(".claude.ai")) {
-    clearTimeout(claudeTimer);
-    claudeTimer = setTimeout(() => syncClaudeNow("cookie change", false), 5000);
-  } else if (domain === "google.com" || domain.endsWith(".google.com")) {
-    // Google rotates cookies often — coalesce bursts before syncing.
-    clearTimeout(geminiTimer);
-    geminiTimer = setTimeout(
-      () => syncGeminiNow("cookie change", false), 5000);
-  }
-});
+// Guarded so the pure Gemini helpers above can be unit-tested
+// under Node (no chrome global there).
+if (typeof chrome !== "undefined" && chrome.cookies) {
+  chrome.cookies.onChanged.addListener((info) => {
+    const domain = ((info.cookie && info.cookie.domain) || "")
+      .replace(/^\./, "");
+    if (domain === "muse.ai" || domain.endsWith(".muse.ai")) {
+      clearTimeout(museTimer);
+      museTimer = setTimeout(() => syncNow("cookie change", false), 3000);
+    } else if (domain === "chatgpt.com" || domain.endsWith(".chatgpt.com")) {
+      clearTimeout(chatgptTimer);
+      chatgptTimer = setTimeout(() => syncChatGptNow("cookie change", false), 5000);
+    } else if (domain === "claude.ai" || domain.endsWith(".claude.ai")) {
+      clearTimeout(claudeTimer);
+      claudeTimer = setTimeout(() => syncClaudeNow("cookie change", false), 5000);
+    } else if (domain === "grok.com" || domain.endsWith(".grok.com")) {
+      clearTimeout(grokTimer);
+      grokTimer = setTimeout(() => syncGrokNow("cookie change", false), 5000);
+    } else if (domain === "google.com" || domain === "gemini.google.com") {
+      // Only .google.com / gemini.google.com cookies are synced for
+      // Gemini; mail/accounts/etc. subdomain changes are irrelevant.
+      // Google rotates cookies often — coalesce bursts before syncing.
+      clearTimeout(geminiTimer);
+      geminiTimer = setTimeout(
+        () => syncGeminiNow("cookie change", false), 5000);
+    }
+  });
 
-chrome.runtime.onStartup.addListener(() => syncAll("browser start"));
-chrome.runtime.onInstalled.addListener(() => syncAll("install"));
-chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
-  if (msg && msg.type === "syncNow") {
-    syncNow("manual", true).then(() => sendResponse({ done: true }));
-    return true;
-  }
-  if (msg && msg.type === "syncChatGptNow") {
-    syncChatGptNow("manual", true).then(() => sendResponse({ done: true }));
-    return true;
-  }
-  if (msg && msg.type === "syncClaudeNow") {
-    syncClaudeNow("manual", true).then(() => sendResponse({ done: true }));
-    return true;
-  }
-  if (msg && msg.type === "syncGeminiNow") {
-    syncGeminiNow("manual", true).then(() => sendResponse({ done: true }));
-    return true;
-  }
-});
+  chrome.runtime.onStartup.addListener(() => syncAll("browser start"));
+  chrome.runtime.onInstalled.addListener(() => syncAll("install"));
+  chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+    if (msg && msg.type === "syncNow") {
+      syncNow("manual", true).then(() => sendResponse({ done: true }));
+      return true;
+    }
+    if (msg && msg.type === "syncChatGptNow") {
+      syncChatGptNow("manual", true).then(() => sendResponse({ done: true }));
+      return true;
+    }
+    if (msg && msg.type === "syncClaudeNow") {
+      syncClaudeNow("manual", true).then(() => sendResponse({ done: true }));
+      return true;
+    }
+    if (msg && msg.type === "syncGrokNow") {
+      syncGrokNow("manual", true).then(() => sendResponse({ done: true }));
+      return true;
+    }
+    if (msg && msg.type === "syncGeminiNow") {
+      syncGeminiNow("manual", true).then(() => sendResponse({ done: true }));
+      return true;
+    }
+  });
+}
+
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = {
+    buildGoogleCookieHeader,
+    buildGrokCookieHeader,
+    accountField,
+    isGeminiCookie,
+    authUserFromUrl,
+    extractGeminiTokens,
+  };
+}

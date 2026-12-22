@@ -149,6 +149,355 @@ def proof_token(seed, difficulty):
             return "gAAAAAB" + base
     raise ApiError(502, "Could not solve ChatGPT proof-of-work challenge.")
 
+# --- Assistant-text sanitization -------------------------------------------
+# chatgpt.com sometimes mixes internal render/tool markup into the assistant
+# text stream (generative-UI payloads such as ADIL.render(__dil.jsx(...)),
+# genui/modelDataBindings objects, {"key":"body:0"} node fragments) and can
+# repeat the greeting line. That markup is for the web UI, not API clients,
+# so it is stripped from extracted text in every format, streaming included.
+# Fenced code blocks and {"tool_calls": ...} payloads are left untouched:
+# there the same strings are intentional content.
+
+_GREETING_RE = re.compile(
+    r"^(?:hi|hello|hey|namaste|greetings|"
+    r"good\s+(?:morning|afternoon|evening|day))\b", re.I)
+_CALL_RE = re.compile(r"\b(?:ADIL|__dil)\s*\.\s*(?:render|jsx)\b\s*(\()?")
+_BODY_KEY_RE = re.compile(r"""["']key["']\s*:\s*["']body:\d+["']""")
+_GENUI_RE = re.compile(r"(?<![\w-])(?:(?i:genui)|modelDataBindings)(?![\w-])")
+# Suffixes that may still grow into internal markup; streaming holds these
+# back until the next delta decides what they are.
+_MARKER_PREFIXES = ("ADIL.render(", "ADIL.jsx(", "__dil.jsx(", "__dil.render(",
+                    "genui", "modelDataBindings", '"genui"', "'genui'",
+                    '"modelDataBindings"', '{"key":"body:', '{"key": "body:',
+                    "{'key':'body:", '"key":"body:', '"key": "body:')
+
+def _balanced_end(text, start):
+    """Index just past the bracket construct opening at ``start``.
+
+    Quote-aware; an unbalanced construct runs to the end of the text (it is
+    either still streaming in or truncated internal markup either way).
+    """
+    pairs = {"{": "}", "[": "]", "(": ")"}
+    stack, quote, escaped = [], "", False
+    for i in range(start, len(text)):
+        c = text[i]
+        if quote:
+            if escaped: escaped = False
+            elif c == "\\": escaped = True
+            elif c == quote: quote = ""
+        elif c in "\"'`": quote = c
+        elif c in pairs: stack.append(pairs[c])
+        elif c in "}])":
+            if stack and c == stack[-1]:
+                stack.pop()
+                if not stack: return i + 1
+            elif not stack:
+                return i
+    return len(text)
+
+def _enclosing_start(text, pos):
+    """Start of the innermost {/[ enclosing ``pos``, or None.
+
+    Only double quotes count as string delimiters here: apostrophes in
+    prose before a payload must not hide the enclosing object.
+    """
+    stack, quote, escaped = [], False, False
+    for i in range(pos):
+        c = text[i]
+        if quote:
+            if escaped: escaped = False
+            elif c == "\\": escaped = True
+            elif c == '"': quote = False
+        elif c == '"': quote = True
+        elif c in "{[(": stack.append((c, i))
+        elif c in "}])" and stack and "}])".index(c) == "{[(".index(stack[-1][0]):
+            stack.pop()
+    if stack and stack[-1][0] in "{[":
+        return stack[-1][1]
+    return None
+
+def _in_json_string(text, pos):
+    """True when ``pos`` sits inside a larger JSON string value, where
+    markup-looking words are quoted content rather than live markup."""
+    quote_at, escaped = -1, False
+    for i in range(pos):
+        c = text[i]
+        if quote_at >= 0:
+            if escaped: escaped = False
+            elif c == "\\": escaped = True
+            elif c == '"': quote_at = -1
+        elif c == '"': quote_at = i
+    if quote_at < 0:
+        return False
+    before = text[:quote_at].rstrip()
+    if not before or before[-1] not in ":{[,":
+        return False  # a prose quote, not a JSON string
+    end = quote_at + 1
+    while end < len(text):
+        if text[end] == "\\": end += 1
+        elif text[end] == '"': break
+        end += 1
+    # A string holding exactly the marker ({"type":"genui"}) is markup;
+    # a string holding a sentence that mentions it is content.
+    return bool(text[quote_at + 1:pos].strip() or text[pos:end].strip()
+                not in ("genui", "modelDataBindings"))
+
+def _markup_span(text):
+    """Earliest (start, end) internal-markup span in ``text``, or None."""
+    candidates = []
+    for m in _CALL_RE.finditer(text):
+        if _in_json_string(text, m.start()):
+            continue
+        end = _balanced_end(text, m.end() - 1) if m.group(1) else m.end()
+        candidates.append((m.start(), end))
+    for m in _BODY_KEY_RE.finditer(text):
+        if _in_json_string(text, m.start()):
+            continue
+        start = _enclosing_start(text, m.start())
+        if start is None:
+            candidates.append((m.start(), m.end()))
+        else:
+            candidates.append((start, _balanced_end(text, start)))
+    for m in _GENUI_RE.finditer(text):
+        if _in_json_string(text, m.start()):
+            continue
+        start = m.start()
+        if start and text[start - 1] in "\"'":
+            start -= 1  # opening quote of a "genui" key/value
+        rest = text[m.end():]
+        key = re.match(r"""["']?\s*[:=]\s*""", rest)
+        value_char = rest[key.end():key.end() + 1] if key else ""
+        if key and value_char and value_char in "{[(\"'":
+            # "genui": {...} / modelDataBindings: [...] — drop the pair,
+            # keeping any sibling fields of the enclosing object.
+            value_at = m.end() + key.end()
+            if text[value_at] in "{[(":
+                end = _balanced_end(text, value_at)
+            else:
+                end = value_at + 1
+                while end < len(text) and text[end] != text[value_at]:
+                    end += 2 if text[end] == "\\" else 1
+                end = min(end + 1, len(text))
+            if text[end:end + 1] == ",":
+                end += 1
+            candidates.append((start, end))
+            continue
+        enclosing = _enclosing_start(text, m.start())
+        if enclosing is not None:
+            # {"type":"genui", ...} — the whole object is the payload.
+            candidates.append((enclosing, _balanced_end(text, enclosing)))
+        elif rest[:1] and rest[:1] in "{[(":
+            candidates.append((start, _balanced_end(text, m.end())))
+        elif not text[:m.start()].strip() or text[:m.start()].rstrip().endswith("\n"):
+            line_end = text.find("\n", m.end())
+            line = text[m.start():line_end if line_end >= 0 else len(text)]
+            if re.search(r"[:={\[(\]]", line):
+                candidates.append((start, m.start() + len(line)))
+        # Otherwise it is a prose mention ("the genui feature ..."): keep.
+    if not candidates:
+        return None
+    return min(candidates, key=lambda span: (span[0], -span[1]))
+
+def _cleanup_remnants(text):
+    """Tidy punctuation orphaned by markup removal (only called then)."""
+    for _ in range(3):  # each pass can orphan the next fragment
+        text = re.sub(r"""["'][\w-]+["']\s*:\s*(?=[}\]])""", "", text)
+        text = re.sub(r"\{\s*\}|\[\s*\]", "", text)
+        text = re.sub(r"([{\[])\s*,", r"\1", text)
+        text = re.sub(r",\s*([}\]])", r"\1", text)
+        text = re.sub(r",\s*,", ",", text)
+    lines = [line for line in text.split("\n")
+             if not re.fullmatch(r"\s*[\]\}\)\],;:]+\s*", line)
+             and not re.fullmatch(r"\s*(?:const|let|var)\s+\w+\s*=\s*;?\s*", line)
+             and not re.fullmatch(r"\s*(?:ADIL|__dil)(?:\.\w+)*;?\s*", line)]
+    text = "\n".join(lines)
+    text = re.sub(r"(?<=\S)[ \t]{2,}(?=\S)", " ", text)
+    text = re.sub(r" +([,.!?;:])", r"\1", text)
+    text = re.sub(r"[ \t]+\n", "\n", text)
+    return re.sub(r"\n{3,}", "\n\n", text)
+
+def _is_greeting(text):
+    """A greeting line/phrase, not merely a sentence starting "Hello …"
+    ("Hello world is a program." is content and is never deduped)."""
+    m = _GREETING_RE.match(text)
+    if not m or len(text) > 160:
+        return False
+    rest = text[m.end():].lstrip()
+    return not rest or rest[0] in "!,.…" or bool(re.match(
+        r"(?:there|everyone|everybody|friends?|folks|guys|all|you|how|"
+        r"welcome)\b|[A-Z][\w'-]*(?:\s*[!,.]|\s+(?:how|welcome)\b)",
+        rest, re.I))
+
+def _dedupe_greetings(text):
+    """Drop exact repeats of a greeting line/sentence. Returns (text, hit)."""
+    hit = False
+    while True:  # "Hello! How can I help? Hello! How can I help? Answer"
+        stripped = text.lstrip()
+        repeat = None
+        for end in re.finditer(r"[.!?](?=\s|$)", stripped[:200]):
+            candidate = stripped[:end.end()]
+            rest = stripped[end.end():]
+            sep = re.match(r"\s+", rest)
+            if sep and _is_greeting(candidate) \
+                    and rest[sep.end():].startswith(candidate):
+                repeat = (candidate, sep.group(0),
+                          rest[sep.end() + len(candidate):])
+        if repeat is None:
+            break
+        candidate, sep, tail = repeat  # longest repeated greeting wins
+        joiner = "\n" if "\n" in sep else " "
+        text = candidate + (joiner + tail.lstrip() if tail.strip() else "")
+        hit = True
+    kept, seen, previous, nonempty = [], set(), "", 0
+    for line in text.split("\n"):
+        stripped = line.strip()
+        if stripped and _is_greeting(stripped) \
+                and (stripped == previous
+                     or (nonempty < 3 and stripped in seen)):
+            hit = True
+            continue
+        kept.append(line)
+        if stripped:
+            if _is_greeting(stripped):
+                seen.add(stripped)
+            previous, nonempty = stripped, nonempty + 1
+    return "\n".join(kept), hit
+
+def _salvage_prose(removed):
+    """Readable strings from removed markup, for when the markup carried
+    the whole reply and stripping it would leave an empty response."""
+    skip = {"div", "span", "p", "section", "article", "button", "a", "ul",
+            "ol", "li", "strong", "em", "code", "pre", "h1", "h2", "h3",
+            "genui", "modelDataBindings", "className", "children", "key"}
+    out = []
+    for span in removed:
+        for literal in re.findall(
+                r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|`(?:\\.|[^`\\])*`',
+                span):
+            s = literal[1:-1].replace("\\n", "\n").replace("\\\"", '"') \
+                .replace("\\'", "'").replace("\\\\", "\\").strip()
+            if len(s) < 2 or not any(c.isalpha() for c in s) or s in skip \
+                    or s in out or "ADIL" in s or "__dil" in s \
+                    or re.fullmatch(r"body:\d+|#[0-9a-fA-F]+|https?://\S+|"
+                                    r"[\w-]+(?:[./][\w-]+)+|[\w-]+:[\w-]+|"
+                                    r"[a-z]+(?:-[a-z]+)+", s) \
+                    or (" " not in s and not s[0].isupper()) \
+                    or (" " not in s and re.search(r"[a-z][A-Z]", s)):
+                continue  # tag/class/id/key/URL, not prose
+            out.append(s)
+    text = re.sub(r" +([,.!?;:])", r"\1", " ".join(out))
+    return _dedupe_greetings(text)[0].strip()
+
+def _protected_spans(text):
+    """Fenced code blocks and {"tool_calls": ...} payloads: verbatim."""
+    spans, fence_at, fence_mark, offset = [], None, "", 0
+    for line in text.splitlines(keepends=True):
+        stripped = line.strip()
+        mark = stripped[:3] if stripped[:3] in ("```", "~~~") else ""
+        if fence_at is None and mark:
+            fence_at, fence_mark = offset, mark
+        elif fence_at is not None and mark == fence_mark:
+            spans.append((fence_at, offset + len(line)))
+            fence_at = None
+        offset += len(line)
+    if fence_at is not None:
+        spans.append((fence_at, len(text)))
+    for m in re.finditer(r'\{\s*"tool_calls"\s*:', text):
+        spans.append((m.start(), _balanced_end(text, m.start())))
+    merged = []
+    for start, end in sorted(spans):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
+
+def sanitize_assistant_text(text, final=True):
+    """Assistant text with internal render/tool markup stripped and exact
+    repeated greetings deduped. ``final=False`` is for mid-stream text: a
+    reply that is markup-so-far stays empty instead of salvaging prose
+    that later real text would supersede."""
+    if not text:
+        return ""
+    parts, removed, changed, pos = [], [], False, 0
+    for start, end in _protected_spans(text) + [(len(text), len(text))]:
+        segment, spans = text[pos:start], []
+        while True:
+            span = _markup_span(segment)
+            if span is None:
+                break
+            spans.append(segment[span[0]:span[1]])
+            segment = segment[:span[0]] + segment[span[1]:]
+        if spans:
+            segment = _cleanup_remnants(segment)
+        segment, deduped = _dedupe_greetings(segment)
+        parts.append(segment)
+        removed.extend(spans)
+        changed = changed or bool(spans) or deduped
+        if start < len(text):
+            parts.append(text[start:end])
+            pos = end
+    result = "".join(parts)
+    if changed:
+        result = result.strip()
+    if removed and not any(c.isalnum() for c in result):
+        return _salvage_prose(removed) if final else ""
+    return result
+
+def _safe_stream_prefix(clean):
+    """Longest prefix of mid-stream ``clean`` that later deltas cannot
+    retract: trailing whitespace, a partial markup marker, or a partial
+    repeat of the greeting line are held back until they resolve."""
+    end = len(clean.rstrip())
+    for _ in range(4):
+        held = end
+        for marker in _MARKER_PREFIXES:
+            for size in range(min(len(marker), end), 0, -1):
+                suffix = clean[end - size:end]
+                if not marker.startswith(suffix):
+                    continue
+                if (suffix[0].isalnum() or suffix[0] == "_") and end > size \
+                        and (clean[end - size - 1].isalnum()
+                             or clean[end - size - 1] == "_"):
+                    continue  # inside a word, e.g. the "m" of "them"
+                held = min(held, end - size)
+                break
+        # An unbalanced {/[ may yet become a genui/body payload object
+        # ({"type":… only reveals itself once "genui" arrives); hold it
+        # until it closes. Legit JSON is merely delayed, then emitted.
+        stack, quote, escaped = [], False, False
+        for i, c in enumerate(clean[:end]):
+            if quote:
+                if escaped: escaped = False
+                elif c == "\\": escaped = True
+                elif c == '"': quote = False
+            elif c == '"': quote = True
+            elif c in "{[": stack.append(i)
+            elif c in "}]" and stack: stack.pop()
+        if stack:
+            held = min(held, stack[0])
+        last_line = clean[:end].rsplit("\n", 1)[-1]
+        if re.fullmatch(r"\s*(?:c|co|con|cons|const|l|le|let|v|va|var|"
+                        r"(?:const|let|var)\s+[\w$]*\s*=?)\s*", last_line):
+            held = min(held, end - len(last_line))
+        lines = [line.strip() for line in clean[:end].split("\n") if line.strip()]
+        if len(lines) >= 2 and _is_greeting(lines[-2]) \
+                and lines[-2].startswith(lines[-1]) and lines[-1] != lines[-2]:
+            held = min(held, clean[:end].rfind("\n") + 1)
+        for cand in re.finditer(r"[.!?](?=\s|$)", clean[:min(end, 200)]):
+            candidate, rest = clean[:cand.end()], clean[cand.end():end]
+            sep = re.match(r"\s+", rest)
+            if sep and _is_greeting(candidate):
+                tail = rest[sep.end():]
+                if tail and "\n" not in tail and tail != candidate \
+                        and candidate.startswith(tail):
+                    held = min(held, cand.end())
+        new_end = len(clean[:held].rstrip())
+        if new_end == end:
+            break
+        end = new_end
+    return clean[:end]
+
 class Client:
     def __init__(self):
         self.cfg = load_config(); self._token = ""; self._token_at = 0
@@ -202,34 +551,70 @@ class Client:
         if resolved["effort"]:
             # Best-effort: only sent when explicitly requested.
             body["reasoning_effort"] = resolved["effort"]
-        text = ""
+        # ``raw`` is the untouched upstream text (snapshot deltas are
+        # diffed against it); clients only ever see sanitized text, and
+        # streamed deltas are held back while they could still turn out
+        # to be internal markup or a repeated greeting.
+        raw, emitted = "", ""
         with self._req("POST", "/backend-api/conversation", body, {**h, "Accept": "text/event-stream"}) as r:
-            for raw in r:
-                line = raw.decode("utf-8", "ignore").strip()
+            for line_bytes in r:
+                line = line_bytes.decode("utf-8", "ignore").strip()
                 if not line.startswith("data:"): continue
                 data = line[5:].strip()
                 if not data or data == "[DONE]": continue
                 try: obj = json.loads(data)
                 except Exception: continue
-                delta = extract_delta(obj, text)
+                delta = extract_delta(obj, raw)
                 if delta:
-                    text += delta
-                    if on_delta: on_delta(delta)
+                    raw += delta
+                    if on_delta:
+                        safe = _safe_stream_prefix(
+                            sanitize_assistant_text(raw, final=False))
+                        if safe.startswith(emitted) and len(safe) > len(emitted):
+                            on_delta(safe[len(emitted):])
+                            emitted = safe
+        text = sanitize_assistant_text(raw)
+        if on_delta and text.startswith(emitted) and len(text) > len(emitted):
+            on_delta(text[len(emitted):])
         return text
 
 def extract_delta(obj, current=""):
-    """Delta text from a conversation SSE event (patch or full message)."""
-    if isinstance(obj, dict):
+    """Delta text from a conversation SSE event (patch or full message).
+
+    Only the assistant's final text counts: patches to metadata/genui or
+    other paths, non-text content, tool recipients, and analysis/commentary
+    channels are internal and must not leak into API responses.
+    """
+    if not isinstance(obj, dict):
+        return ""
+    if "message" in obj:
         msg = obj.get("message") or {}
+        if not isinstance(msg, dict):
+            return ""
         content = msg.get("content") or {}
-        if content.get("content_type") == "text" and (msg.get("author") or {}).get("role") == "assistant":
-            parts = content.get("parts") or []
-            full = parts[0] if parts and isinstance(parts[0], str) else ""
-            return full[len(current):] if full.startswith(current) else ""
-        v = obj.get("v")
-        if isinstance(v, str): return v
-        if obj.get("o") == "patch" and isinstance(v, list):
-            return "".join(extract_delta(x, current) for x in v)
+        if not isinstance(content, dict) \
+                or content.get("content_type") not in ("text", "multimodal_text") \
+                or (msg.get("author") or {}).get("role") != "assistant" \
+                or msg.get("recipient") not in (None, "all") \
+                or msg.get("channel") not in (None, "final"):
+            return ""
+        parts = content.get("parts") or []
+        full = "".join(part for part in parts if isinstance(part, str))
+        return full[len(current):] if full.startswith(current) else ""
+    path, value = obj.get("p"), obj.get("v")
+    if isinstance(path, str) and path:
+        if not re.search(r"(?:^|/)message/content/parts/\d+$", path) \
+                or not isinstance(value, str):
+            return ""
+        if obj.get("o") == "replace":  # full snapshot, not an append
+            return value[len(current):] if value.startswith(current) else ""
+        return value
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        return "".join(extract_delta(item, current) for item in value)
+    if isinstance(value, dict):
+        return extract_delta(value, current)
     return ""
 
 def prompt_from_messages(messages):
@@ -294,7 +679,7 @@ class Handler(BaseHTTPRequestHandler):
                 prompt = prompt_from_messages(body.get("messages")) + tool_instruction(body.get("tools"))
                 if body.get("stream"):
                     return self.stream_chat(client, model, prompt, effort)
-                text = client.chat(model, prompt, effort=effort)
+                text = sanitize_assistant_text(client.chat(model, prompt, effort=effort))
                 calls = parse_tool_calls(text) if body.get("tools") else None
                 msg = {"role": "assistant", "content": None if calls else text}
                 if calls: msg["tool_calls"] = calls
@@ -306,7 +691,7 @@ class Handler(BaseHTTPRequestHandler):
                 inp = body.get("input")
                 prompt = inp if isinstance(inp, str) else prompt_from_messages(inp if isinstance(inp, list) else [])
                 if body.get("instructions"): prompt = body["instructions"] + "\n" + prompt
-                text = client.chat(model, prompt + tool_instruction(body.get("tools")), effort=effort)
+                text = sanitize_assistant_text(client.chat(model, prompt + tool_instruction(body.get("tools")), effort=effort))
                 calls = parse_tool_calls(text) if body.get("tools") else None
                 output = ([{"type": "function_call", "call_id": c["id"], "name": c["function"]["name"],
                             "arguments": c["function"]["arguments"]} for c in calls] if calls else
@@ -316,7 +701,7 @@ class Handler(BaseHTTPRequestHandler):
             if self.path.rstrip("/") == "/v1/messages":
                 prompt = prompt_from_messages(body.get("messages"))
                 if body.get("system"): prompt = str(body["system"]) + "\n" + prompt
-                text = client.chat(model, prompt + tool_instruction(body.get("tools")), effort=effort)
+                text = sanitize_assistant_text(client.chat(model, prompt + tool_instruction(body.get("tools")), effort=effort))
                 calls = parse_tool_calls(text) if body.get("tools") else None
                 content = ([{"type": "tool_use", "id": c["id"], "name": c["function"]["name"],
                              "input": json.loads(c["function"]["arguments"] or "{}")} for c in calls] if calls else

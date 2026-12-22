@@ -131,6 +131,7 @@ jobs:
         shell: bash
         run: |
           bash desktop/scripts/stage-node.sh "${{ matrix.target }}" desktop/src-tauri/binaries
+          bash desktop/scripts/stage-claudeweb-wheels.sh "${{ matrix.target }}" claudeweb/wheels || echo "wheel staging failed; sidecar will auto-install curl_cffi from PyPI on first start"
           test -f "desktop/src-tauri/binaries/node-${{ matrix.target }}${{ matrix.ext }}"
           cd services/tunl
           npm install --omit=dev --no-audit --no-fund
@@ -284,6 +285,11 @@ jobs:
         run: |
           ls -la artifacts
           ls artifacts/*setup.exe artifacts/*.msi >/dev/null
+      - name: Package Chrome extension
+        run: |
+          bash extension/build-zip.sh
+          cp extension/urmate-museai-cookie-sync-v*.zip artifacts/
+          ls -la artifacts/*cookie-sync*.zip
       - name: Generate updater manifest (latest.json)
         env:
           GITHUB_REPOSITORY: ${{ github.repository }}
@@ -304,6 +310,8 @@ jobs:
             - macOS: `.dmg` (Apple Silicon + Intel), menu-bar companion zip
             - Windows: `.msi` / NSIS `-setup.exe`
             - Linux: `.AppImage`, `.deb`, `.rpm`
+            - Chrome extension zip (cookie sync for MuseAI, Gemini,
+              ChatGPT, Claude and Grok; multi-account labels supported)
             - `latest.json` feeds the in-app updater (populated only for
               signed builds; empty `platforms` means no auto-update)
 

@@ -151,6 +151,31 @@ pub fn open_dashboard(app: tauri::AppHandle) {
 pub const MANUAL_INSTALL_URL: &str =
     "https://github.com/xgauravyaduvanshii/urmate-local-gateway/releases/latest";
 
+/// True for transient Windows install blocks worth retrying with
+/// backoff: os error 5 (ERROR_ACCESS_DENIED) and 32
+/// (ERROR_SHARING_VIOLATION) while the running exe/sidecar is still
+/// shutting down or an AV scan holds the freshly downloaded installer.
+/// A permanent block (per-machine install, declined UAC) exhausts the
+/// retries and falls through to the manual-install message.
+fn is_retryable_update_install_error(message: &str) -> bool {
+    let m = message.to_lowercase();
+    [
+        "access is denied",
+        "access denied",
+        "permission denied",
+        "os error 5",
+        "os error 32",
+        "sharing violation",
+        "being used by another process",
+    ]
+    .iter()
+    .any(|needle| m.contains(needle))
+}
+
+/// Backoff before each install retry (seconds). Each retry re-downloads
+/// via the updater, so keep the count small.
+const UPDATE_INSTALL_RETRY_DELAYS_SECS: &[u64] = &[2, 6];
+
 fn update_install_failure(e: impl std::fmt::Display) -> String {
     format!(
         "update install failed: {e}. If Windows blocked the installer          (per-machine install, declined UAC prompt, or the app is still          running), close Urmate Local Gateway and install manually from          {MANUAL_INSTALL_URL} — the NSIS installer there is per-user and          needs no administrator rights (run it as administrator only for          a per-machine install)."
@@ -208,15 +233,47 @@ pub async fn install_update(app: tauri::AppHandle) -> Result<(), String> {
         "installing update v{} (current v{})",
         update.version, update.current_version
     ));
-    update
-        .download_and_install(
-            |chunk, total| {
-                crate::log::line(&format!("update download: {chunk} bytes (total {total:?})"));
-            },
-            || crate::log::line("update download finished, installing"),
-        )
-        .await
-        .map_err(update_install_failure)?;
+    // Retry transient Windows locks (os error 5/32: running exe not yet
+    // released, AV scanning the installer) with backoff before giving
+    // up to the manual-install fallback.
+    let mut attempt = 0;
+    loop {
+        match update
+            .download_and_install(
+                |chunk, total| {
+                    crate::log::line(&format!(
+                        "update download: {chunk} bytes (total {total:?})"
+                    ));
+                },
+                || crate::log::line("update download finished, installing"),
+            )
+            .await
+        {
+            Ok(()) => break,
+            Err(e) => {
+                let message = e.to_string();
+                if attempt >= UPDATE_INSTALL_RETRY_DELAYS_SECS.len()
+                    || !is_retryable_update_install_error(&message)
+                {
+                    return Err(update_install_failure(message));
+                }
+                let delay = UPDATE_INSTALL_RETRY_DELAYS_SECS[attempt];
+                attempt += 1;
+                crate::log::line(&format!(
+                    "update install blocked ({message}); retrying in {delay}s \
+                     (attempt {attempt} of {})",
+                    UPDATE_INSTALL_RETRY_DELAYS_SECS.len()
+                ));
+                // Avoid a direct tokio dependency: tauri's async
+                // runtime is tokio (same pattern as sidecar.rs).
+                tauri::async_runtime::spawn_blocking(move || {
+                    std::thread::sleep(std::time::Duration::from_secs(delay));
+                })
+                .await
+                .ok();
+            }
+        }
+    }
     crate::shutdown_cleanly(&app);
     app.restart();
 }
@@ -377,4 +434,32 @@ pub async fn tunl_toggle(app: tauri::AppHandle) -> Result<String, String> {
     let result = tunl_toggle_inner().await;
     crate::tray::refresh(&app).await;
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn update_install_retry_classification() {
+        // Transient Windows locks: retry with backoff.
+        assert!(is_retryable_update_install_error(
+            "failed to install: Access is denied. (os error 5)"));
+        assert!(is_retryable_update_install_error(
+            "The process cannot access the file because it is being used \
+             by another process. (os error 32)"));
+        assert!(is_retryable_update_install_error("permission denied"));
+        // Everything else fails straight to the manual fallback.
+        assert!(!is_retryable_update_install_error("signature verification failed"));
+        assert!(!is_retryable_update_install_error("network unreachable"));
+        assert!(!is_retryable_update_install_error("no update available"));
+    }
+
+    #[test]
+    fn update_install_failure_has_manual_fallback() {
+        let msg = update_install_failure("Access is denied. (os error 5)");
+        assert!(msg.contains(MANUAL_INSTALL_URL), "{msg}");
+        assert!(msg.contains("per-user"), "{msg}");
+        assert!(MANUAL_INSTALL_URL.ends_with("/releases/latest"));
+    }
 }

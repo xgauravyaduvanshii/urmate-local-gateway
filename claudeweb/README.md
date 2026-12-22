@@ -62,17 +62,27 @@ the sync password on the MuseAI page, make sure the extension has the
 same password + gateway URL, then sync again. HTTP 401 from sync means
 the extension password does not match.
 
-Cloudflare note: claude.ai bot-checks plain HTTP clients, so requests may
-return HTTP 403 with the standard library transport. Install the optional
-Chrome-impersonation transport for reliability:
-
-```bash
-pip install curl_cffi
-```
+Cloudflare note: claude.ai bot-checks plain HTTP clients (HTTP 403 with
+the standard library transport), so the sidecar uses `curl_cffi` Chrome
+TLS impersonation. You do **not** need to install it: on first start the
+sidecar auto-installs it into a private local vendor directory
+(`~/.urmate-gateway/claudeweb/vendor/` when gateway-managed, `vendor/`
+beside the script standalone; nothing system-wide) — offline from
+wheels bundled in the desktop installer (`claudeweb/wheels/`, staged by
+`desktop/scripts/stage-claudeweb-wheels.sh`) when present, otherwise
+from PyPI via `pip install --target <vendor dir> curl_cffi`. The install
+runs in the background (the sidecar binds its port immediately); the
+first chat request waits for it. If it fails (e.g. no network), the
+sidecar falls back to urllib with a clear error — check the connection
+and restart the sidecar to retry, or install manually with
+`pip install curl_cffi`. Opt out with `CLAUDEWEB_NO_AUTO_INSTALL=1`;
+override locations with `CLAUDEWEB_VENDOR_DIR` / `CLAUDEWEB_WHEELS_DIR`.
 
 If your network still gets challenged, set a proxy via the `proxy` config
 key or the `CLAUDEWEB_PROXY` / `HTTPS_PROXY` environment variable. The
-sidecar `/health` endpoint reports `curl_cffi_available` and
+sidecar `/health` endpoint reports `curl_cffi_available`,
+`curl_cffi_status` (`available`/`installing`/`failed`/`disabled`),
+`curl_cffi_source` (`system`/`vendor`/`bundled-wheels`/`pypi`) and
 `proxy_configured` (never the values).
 
 ## Tests

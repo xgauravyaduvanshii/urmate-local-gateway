@@ -6,7 +6,11 @@ bundles (`*.sig` files produced when TAURI_SIGNING_PRIVATE_KEY was set)
 and maps them to Tauri platform keys:
 
   *.app.tar.gz[.sig]  -> darwin-aarch64 / darwin-x86_64 (by path/name hint)
-  *.msi[.sig] / *-setup.exe[.sig] -> windows-x86_64
+  *-setup.exe[.sig] / *.nsis.zip[.sig] / *.msi[.sig] -> windows-x86_64
+  (NSIS preferred over MSI: the NSIS installer is per-user
+  (installMode currentUser, no admin/UAC), the MSI is per-machine
+  under Program Files — advertising the MSI to the in-app updater
+  makes unelevated updates fail with "Access denied (os error 5)")
   *.AppImage[.sig]    -> linux-x86_64
 
 Without signing secrets there are no .sig files; the manifest is still
@@ -39,6 +43,17 @@ def platform_for(path: str):
     return None
 
 
+def bundle_rank(bundle_name: str) -> int:
+    """Lower wins. On Windows prefer the per-user NSIS installer over
+    the per-machine MSI (see module docstring)."""
+    name = bundle_name.lower()
+    if name.endswith("-setup.exe") or name.endswith(".nsis.zip"):
+        return 0
+    if name.endswith(".msi"):
+        return 1
+    return 0
+
+
 def main():
     if len(sys.argv) != 4:
         sys.exit(__doc__)
@@ -47,8 +62,11 @@ def main():
         "GITHUB_REPOSITORY", "xgauravyaduvanshii/urmate-local-gateway"
     )
     version = tag.lstrip("v")
-    platforms = {}
-
+    # Collect every signed candidate per platform, then pick the best
+    # ranked one deterministically (os.walk order must not decide
+    # whether Windows users get the per-user NSIS installer or the
+    # per-machine MSI).
+    candidates = {}
     for root, _dirs, files in os.walk(artifacts_dir):
         for name in files:
             if not name.endswith(".sig"):
@@ -56,17 +74,23 @@ def main():
             bundle_name = name[: -len(".sig")]
             bundle_path = os.path.join(root, bundle_name)
             platform = platform_for(bundle_path)
-            if platform is None or platform in platforms:
+            if platform is None:
                 continue
             with open(os.path.join(root, name)) as f:
                 signature = f.read().strip()
-            platforms[platform] = {
+            entry = {
                 "signature": signature,
                 "url": (
                     f"https://github.com/{repo}/releases/download/"
                     f"{tag}/{urllib.parse.quote(bundle_name)}"
                 ),
             }
+            candidates.setdefault(platform, []).append(
+                (bundle_rank(bundle_name), bundle_name, entry)
+            )
+    platforms = {
+        platform: min(entries)[2] for platform, entries in candidates.items()
+    }
 
     manifest = {
         "version": version,

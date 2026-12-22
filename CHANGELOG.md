@@ -10,6 +10,29 @@ All notable changes to Urmate Local Gateway. Format follows
 [Keep a Changelog](https://keepachangelog.com); versions are SemVer-ish
 while pre-1.0. Author: Gaurav Kumar Yadav · https://urmate.tech
 
+## [0.3.9]
+
+### Added
+- FreeModels preset (`fmodels`, adapter `freemodels`): free
+  `gpt-6-astra` chat with no API key, streaming, prompt-emulated tool
+  calling at the gateway level, static model discovery and a real
+  chat-probe provider test. Vision is not supported.
+- Grok Web built in: clean-room stdlib sidecar (`grokweb/`, port
+  8770, hand-rolled WebSocket client) with `grok-fast` (default),
+  `grok-auto`, `grok-expert`, `grok-heavy` and a phase-2
+  `grok-imagine` stub; dashboard page, extension grok.com sync card
+  (whitelisted cookies only) and desktop bundle resources.
+- Multi-account pool for MuseAI, Gemini Web, ChatGPT Web, Claude Web
+  and Grok Web: per-account label + sync password (hash stored,
+  generated password shown once), isolated config and sidecar
+  instance per account, round-robin rotation skipping
+  paused/exhausted/cooling-down accounts, dashboard
+  add/remove/pause/resume/test, and an extension account-label field
+  so a second Chrome profile joins as a second account. The shared
+  sync password remains the default account.
+- Extension v3.5.0; the release workflow now packages the extension
+  zip into the GitHub release.
+
 ## [Unreleased]
 
 ### Added

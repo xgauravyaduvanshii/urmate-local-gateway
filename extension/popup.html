@@ -12,7 +12,7 @@
       <div class="logo">🍪</div>
       <div class="hero-text">
         <h1>Urmate Cookie Sync</h1>
-        <p>Sync your muse.ai, Gemini, ChatGPT + Claude cookies<br>to your Urmate Local Gateway in one click.</p>
+        <p>Sync your muse.ai, Gemini, ChatGPT, Claude + Grok cookies<br>to your Urmate Local Gateway in one click.</p>
       </div>
     </div>
   </header>
@@ -38,7 +38,7 @@
         <h2>Auto Cookie Sync</h2>
         <span id="syncBadge" class="badge off">● OFF</span>
       </div>
-      <p class="sub">Use your gateway URL (default http://127.0.0.1:20200) and the sync password set on the gateway. With auto-sync ON, muse.ai, Google/Gemini, chatgpt.com and claude.ai cookie changes are sent to your gateway automatically. Sync will not work without the password.</p>
+      <p class="sub">Use your gateway URL (default http://127.0.0.1:20200) and the sync password set on the gateway. With auto-sync ON, muse.ai, Google/Gemini, chatgpt.com, claude.ai and grok.com cookie changes are sent to your gateway automatically. Sync will not work without the password.</p>
       <label class="field-label" for="projectUrl">Gateway URL</label>
       <div class="field"><span class="field-icon">🔗</span>
         <input id="projectUrl" type="text" placeholder="http://127.0.0.1:20200">
@@ -48,6 +48,11 @@
         <input id="syncPassword" type="password" placeholder="Sync password (set on the MuseAI page)">
         <button id="eyeBtn" class="eye" type="button" title="Show/hide password">👁️</button>
       </div>
+      <label class="field-label" for="accountLabel">Account label (optional, multi-account)</label>
+      <div class="field"><span class="field-icon">👤</span>
+        <input id="accountLabel" type="text" placeholder="Blank = default account. Second Chrome profile: the label you added on the gateway page">
+      </div>
+      <p class="sub">Multi-account: add an account on a web-provider page in the dashboard, then in a second Chrome profile enter its label here with that account's own password. This profile then syncs as that account.</p>
       <div class="toggle-row">
         <div>
           <div class="toggle-title">Auto sync</div>
@@ -111,6 +116,22 @@
       </div>
     </section>
 
+
+    <section class="card">
+      <div class="card-head">
+        <span class="card-icon">✦</span>
+        <h2>Grok Web Sync</h2>
+        <span id="grokBadge" class="badge off">● OFF</span>
+      </div>
+      <p class="sub">Syncs your grok.com cookies (whitelisted names only) to <code>POST /api/grokweb/cookie-sync</code> on the same gateway URL + password above, under the same auto-sync toggle. Values are never shown here — counts only.</p>
+      <button id="openGrokBtn" class="btn outline">↗ Open grok.com</button>
+      <button id="syncGrokBtn" class="btn gradient">✦ Sync Grok now</button>
+      <div class="sync-foot">
+        <div id="grokSyncStatus" class="sync-status"></div>
+        <div id="grokCookieCount" class="cookie-count"></div>
+      </div>
+    </section>
+
     <section class="card">
       <button id="tunlToggle" class="collapse-head" type="button" aria-expanded="false">
         <span class="card-icon">🚇</span>
@@ -156,7 +177,7 @@
 
   <footer>
     <a class="madeby" href="https://github.com/xgauravyaduvanshii" target="_blank" rel="noopener noreferrer">Made by xgauravyaduvanshii</a>
-    <span class="ver">v3.4.0 · urmate.tech</span>
+    <span class="ver">v3.5.0 · urmate.tech</span>
   </footer>
   <script src="popup.js"></script>
 </body>

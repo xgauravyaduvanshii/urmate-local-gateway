@@ -6,6 +6,7 @@
   import GeminiWeb from './pages/GeminiWeb.svelte';
   import ChatGptWeb from './pages/ChatGptWeb.svelte';
   import ClaudeWeb from './pages/ClaudeWeb.svelte';
+  import GrokWeb from './pages/GrokWeb.svelte';
   import Overview from './pages/Overview.svelte';
   import Providers from './pages/Providers.svelte';
   import Models from './pages/Models.svelte';
@@ -46,6 +47,7 @@
       ['geminiweb', 'Gemini Web', 'Built-in gemini.google.com — your session as an OpenAI provider'],
       ['chatgptweb', 'ChatGPT Web', 'Built-in chatgpt.com — your session as an OpenAI provider'],
       ['claudeweb', 'Claude Web', 'Built-in claude.ai — your session as an OpenAI provider'],
+      ['grokweb', 'Grok Web', 'Built-in grok.com — your session as an OpenAI provider'],
       ['overview', 'overview', 'Local gateway status and API activity at a glance'],
       ['providers', 'providers', 'Manage upstream AI providers and local endpoints'],
       ['models', 'models', 'Every model your gateway can route to'],
@@ -154,14 +156,20 @@
   // restart -> poll /healthz. Backend: /api/update/{check,download-apply,
   // progress,restart}; progress stages drive the bar.
   let upd = $state({ stage: 'idle', percent: 0, latest: '', current: '',
-    asset: null, error: '', note: '' });
+    asset: null, error: '', note: '', manualInstallUrl: '' });
   let updBusy = $derived(['checking', 'downloading', 'verifying', 'extracting',
     'applying', 'restarting'].includes(upd.stage));
   const updVersion = $derived(data?.overview?.version || upd.current || '');
   async function updFetch(path, opts) {
     const res = await fetch(path, { headers: { 'content-type': 'application/json' }, ...opts });
     const body = await res.json().catch(() => null);
-    if (!res.ok) throw new Error(body?.error?.message || body?.message || `HTTP ${res.status}`);
+    if (!res.ok) {
+      const err = new Error(body?.error?.message || body?.message || `HTTP ${res.status}`);
+      // Structured manual-install fallback from the gateway (403
+      // install-permission errors carry it beside the message).
+      err.manualInstallUrl = body?.manualInstallUrl || '';
+      throw err;
+    }
     return body;
   }
   async function checkUpdate() {
@@ -171,12 +179,14 @@
       const r = await updFetch('/api/update/check');
       upd = { ...upd, current: r.current || '', latest: r.latest || '',
         asset: r.asset || null, note: r.note || '',
+        manualInstallUrl: r.manualInstallUrl || upd.manualInstallUrl,
         stage: r.updateAvailable ? 'available' : 'uptodate' };
       if (r.updateAvailable && !r.asset) {
         upd = { ...upd, stage: 'error',
           error: r.note || 'No release asset matches this platform' };
       }
-    } catch (e) { upd = { ...upd, stage: 'error', error: e.message }; }
+    } catch (e) { upd = { ...upd, stage: 'error', error: e.message,
+      manualInstallUrl: e.manualInstallUrl || upd.manualInstallUrl }; }
   }
   async function applyUpdate() {
     upd = { ...upd, stage: 'downloading', percent: 0, error: '' };
@@ -186,12 +196,14 @@
         await new Promise((r) => setTimeout(r, 700));
         const p = await updFetch('/api/update/progress');
         upd = { ...upd, stage: p.stage, percent: p.percent || 0,
-          latest: p.version || upd.latest, error: p.error || '' };
+          latest: p.version || upd.latest, error: p.error || '',
+          manualInstallUrl: p.manualInstallUrl || upd.manualInstallUrl };
         if (p.stage === 'done') return restartGateway();
         if (p.stage === 'error') throw new Error(p.error || 'Update failed');
       }
       throw new Error('Update timed out — check gateway logs');
-    } catch (e) { upd = { ...upd, stage: 'error', error: e.message }; }
+    } catch (e) { upd = { ...upd, stage: 'error', error: e.message,
+      manualInstallUrl: e.manualInstallUrl || upd.manualInstallUrl }; }
   }
   async function restartGateway(force = false) {
     upd = { ...upd, stage: 'restarting', percent: 100, error: '' };
@@ -222,10 +234,13 @@
       error: 'Gateway did not come back after restart — check update-restart.log in the gateway home, or roll back with: ulg update --rollback' };
   }
   // Manual fallback when automatic install cannot write (permissions,
-  // read-only install dir, …): direct asset link if the API gave one,
-  // otherwise the matching GitHub release page.
+  // read-only install dir, …): the gateway's manualInstallUrl first —
+  // it points at the release page with the per-user NSIS installer,
+  // whereas upd.asset is the bare gateway tarball, which does not fix
+  // a per-machine desktop install. Derived links are last resorts.
   const updManualUrl = $derived(
-    upd.asset?.downloadUrl || upd.asset?.url || upd.asset?.browserDownloadUrl
+    upd.manualInstallUrl
+    || upd.asset?.downloadUrl || upd.asset?.url || upd.asset?.browserDownloadUrl
     || upd.asset?.browser_download_url
     || (upd.latest
       ? `https://github.com/xgauravyaduvanshii/urmate-local-gateway/releases/tag/v${upd.latest}`
@@ -381,7 +396,7 @@
             onclick={() => go(id)}>
             <span class="ico" aria-hidden="true">{@html icon(id)}</span>
             <span class="nav-label">{$t(key)}</span>
-            {#if id === 'museai' || id === 'geminiweb' || id === 'chatgptweb' || id === 'claudeweb'}<span class="badge new">NEW</span>{:else if badge(id) != null}<span class="badge">{badge(id)}</span>{/if}
+            {#if id === 'museai' || id === 'geminiweb' || id === 'chatgptweb' || id === 'claudeweb' || id === 'grokweb'}<span class="badge new">NEW</span>{:else if badge(id) != null}<span class="badge">{badge(id)}</span>{/if}
           </button>
         {/each}
       {/each}
@@ -501,6 +516,7 @@
         {:else if page === 'geminiweb'}<GeminiWeb {data} {toast} {refresh}/>
         {:else if page === 'chatgptweb'}<ChatGptWeb {data} {toast} {refresh}/>
         {:else if page === 'claudeweb'}<ClaudeWeb {data} {toast} {refresh}/>
+        {:else if page === 'grokweb'}<GrokWeb {data} {toast} {refresh}/>
         {:else if page === 'overview'}<Overview {data} {go} {toast}/>
         {:else if page === 'providers'}<Providers {data} {toast} {refresh}/>
         {:else if page === 'models'}<Models {data} {toast} {refresh} {go}/>

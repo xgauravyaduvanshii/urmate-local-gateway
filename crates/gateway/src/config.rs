@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use crate::presets::get_preset;
 use crate::util::{mask_key, slugify, trim_slash};
 
-pub const ADAPTERS: [&str; 5] = ["openai-chat", "anthropic", "responses", "gemini", "acp"];
+pub const ADAPTERS: [&str; 6] = ["openai-chat", "anthropic", "responses", "gemini", "acp", "freemodels"];
 
 /// Normalize adapter aliases ("openai", "chat", "openai-responses", ...).
 pub fn normalize_adapter(raw: &str) -> String {
@@ -20,6 +20,7 @@ pub fn normalize_adapter(raw: &str) -> String {
         "responses" | "openai-responses" | "response" => "responses".into(),
         "gemini" | "google" | "google-gemini" => "gemini".into(),
         "acp" | "stdio" | "agent-client-protocol" => "acp".into(),
+        "freemodels" | "free-models" | "fmodels" => "freemodels".into(),
         _ => "openai-chat".into(),
     }
 }

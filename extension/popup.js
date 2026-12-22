@@ -97,15 +97,18 @@ const syncStatusEl = document.getElementById("syncStatus");
 const geminiSyncStatusEl = document.getElementById("geminiSyncStatus");
 const claudeSyncStatusEl = document.getElementById("claudeSyncStatus");
 const chatgptSyncStatusEl = document.getElementById("chatgptSyncStatus");
+const grokSyncStatusEl = document.getElementById("grokSyncStatus");
 async function loadSyncSettings() {
   const s = await chrome.storage.local.get(
     ["projectUrl", "password", "autoSync", "lastSync", "lastSyncResult",
      "lastGeminiSync", "lastGeminiSyncResult",
      "lastClaudeSync", "lastClaudeSyncResult",
-     "lastChatGptSync", "lastChatGptSyncResult", "tunlToken"]);
+     "lastChatGptSync", "lastChatGptSyncResult",
+     "lastGrokSync", "lastGrokSyncResult", "accountLabel", "tunlToken"]);
   document.getElementById("projectUrl").value = s.projectUrl || "http://127.0.0.1:20200";
   document.getElementById("syncPassword").value = s.password || "";
   document.getElementById("autoSync").checked = !!s.autoSync;
+  document.getElementById("accountLabel").value = s.accountLabel || "";
   if (s.tunlToken) document.getElementById("tunlToken").value = s.tunlToken;
   syncStatusEl.textContent = s.lastSync ?
     "Last sync: " + s.lastSync + " - " + (s.lastSyncResult || "") : "";
@@ -118,14 +121,18 @@ async function loadSyncSettings() {
   chatgptSyncStatusEl.textContent = s.lastChatGptSync ?
     "Last ChatGPT sync: " + s.lastChatGptSync + " - " +
       (s.lastChatGptSyncResult || "") : "";
+  grokSyncStatusEl.textContent = s.lastGrokSync ?
+    "Last Grok sync: " + s.lastGrokSync + " - " +
+      (s.lastGrokSyncResult || "") : "";
 }
 const badgeEl = document.getElementById("syncBadge");
 const geminiBadgeEl = document.getElementById("geminiBadge");
 const claudeBadgeEl = document.getElementById("claudeBadge");
 const chatgptBadgeEl = document.getElementById("chatgptBadge");
+const grokBadgeEl = document.getElementById("grokBadge");
 function refreshBadge() {
   const on = document.getElementById("autoSync").checked;
-  for (const el of [badgeEl, geminiBadgeEl, claudeBadgeEl, chatgptBadgeEl]) {
+  for (const el of [badgeEl, geminiBadgeEl, claudeBadgeEl, chatgptBadgeEl, grokBadgeEl]) {
     el.textContent = on ? "● ON" : "● OFF";
     el.className = "badge " + (on ? "on" : "off");
   }
@@ -142,6 +149,7 @@ document.getElementById("saveSyncBtn").addEventListener("click", async () => {
     .replace(/\/$/, "");
   const password = document.getElementById("syncPassword").value;
   const autoSync = document.getElementById("autoSync").checked;
+  const accountLabel = document.getElementById("accountLabel").value.trim();
   if (!projectUrl || !password) {
     syncStatusEl.textContent = "Both gateway URL and password are required.";
     return;
@@ -150,7 +158,8 @@ document.getElementById("saveSyncBtn").addEventListener("click", async () => {
     const origin = new URL(projectUrl).origin + "/*";
     await chrome.permissions.request({ origins: [origin] });
   } catch (e) { /* tunl.cloud is already allowed */ }
-  await chrome.storage.local.set({ projectUrl, password, autoSync });
+  await chrome.storage.local.set(
+    { projectUrl, password, autoSync, accountLabel });
   refreshBadge();
   syncStatusEl.textContent = "Saved. Auto-sync is " +
     (autoSync ? "ON." : "OFF.");
@@ -172,8 +181,21 @@ async function refreshGeminiCount() {
       chrome.cookies.getAll({ domain: "gemini.google.com" }),
       chrome.cookies.getAll({ domain: "google.com" }),
     ]);
+    // Count only what sync actually sends: .google.com +
+    // gemini.google.com cookies on a matching path (the domain query
+    // also returns mail/accounts/etc. host cookies, which are dropped).
     const names = new Set();
-    for (const c of lists.flat()) if (c.name && c.value) names.add(c.name);
+    for (const c of lists.flat()) {
+      const domain = String(c.domain || "").replace(/^\./, "").toLowerCase();
+      const path = c.path || "/";
+      if (!c.name || !c.value) continue;
+      if (domain !== "google.com" && domain !== "gemini.google.com") {
+        continue;
+      }
+      if (!(path === "/" || "/app".startsWith(path) ||
+            "/_/BardChatUi/".startsWith(path))) continue;
+      names.add(c.name);
+    }
     el.textContent = "Google cookies: " + names.size + " found";
   } catch (e) {
     el.textContent = "";
@@ -268,6 +290,45 @@ document.getElementById("syncChatGptBtn").addEventListener("click", async () => 
   await loadSyncSettings();
   refreshBadge();
   refreshChatGptCount();
+});
+
+
+// --- Grok Web sync (same gateway URL + password + auto-sync toggle) ---
+// Cookie values/names are never shown — masked count only.
+async function refreshGrokCount() {
+  const el = document.getElementById("grokCookieCount");
+  try {
+    const cookies = await chrome.cookies.getAll({ domain: "grok.com" });
+    const whitelist = ["sso", "sso-rw", "x-userid", "cf_clearance",
+      "__cf_bm", "grok_device_id", "_cfuvid"];
+    const count = new Set(cookies.map((c) => c.name)
+      .filter((n) => whitelist.includes(n))).size;
+    el.textContent = "Grok cookies: " + count + " found";
+  } catch (e) {
+    el.textContent = "";
+  }
+}
+refreshGrokCount();
+
+document.getElementById("openGrokBtn").addEventListener("click", async () => {
+  const tabs = await chrome.tabs.query({ url: "https://grok.com/*" });
+  if (tabs.length && tabs[0].id != null) {
+    await chrome.tabs.update(tabs[0].id, { active: true });
+    if (tabs[0].windowId != null) {
+      await chrome.windows.update(tabs[0].windowId, { focused: true });
+    }
+  } else {
+    await chrome.tabs.create({ url: "https://grok.com/" });
+  }
+  window.close();
+});
+
+document.getElementById("syncGrokBtn").addEventListener("click", async () => {
+  grokSyncStatusEl.textContent = "Syncing Grok...";
+  await chrome.runtime.sendMessage({ type: "syncGrokNow" });
+  await loadSyncSettings();
+  refreshBadge();
+  refreshGrokCount();
 });
 
 // --- Tunl login setup ---

@@ -87,6 +87,8 @@ pub struct AppState {
     pub geminiweb: crate::geminiweb::GeminiWebState,
     pub chatgptweb: crate::chatgptweb::ChatGptWebState,
     pub claudeweb: crate::claudeweb::ClaudeWebState,
+    pub grokweb: crate::grokweb::GrokWebState,
+    pub web_accounts: crate::webaccounts::WebAccountsState,
 }
 
 impl AppState {
@@ -143,6 +145,8 @@ impl AppState {
             geminiweb: crate::geminiweb::GeminiWebState::default(),
             chatgptweb: crate::chatgptweb::ChatGptWebState::default(),
             claudeweb: crate::claudeweb::ClaudeWebState::default(),
+            grokweb: crate::grokweb::GrokWebState::default(),
+            web_accounts: crate::webaccounts::WebAccountsState::default(),
         })
     }
 
@@ -1432,6 +1436,10 @@ async fn handle_completion_inner(
     // Multi-account pool: the selected account's provider is preferred
     // first among the attempts this request already resolved to.
     crate::batch2::prefer_selected_attempts(&cfg, &mut attempts);
+    // Multi-account web pool: expand web-provider attempts into
+    // per-account attempts (round-robin, paused/exhausted/cooling
+    // accounts skipped). No extra accounts = unchanged attempts.
+    attempts = crate::webaccounts::expand_attempts(&state, attempts);
     // Fallback policy (2.20, opt-in): appended attempts, tried on failure.
     let fallback_enabled = cfg_bool(&cfg.fallback_policy, "enabled");
     if fallback_enabled {
@@ -1631,6 +1639,7 @@ async fn handle_completion_inner(
                     }
                     Err(e) => {
                         mark_key_cooldown(&state, &provider.id, key, e.status);
+                        crate::webaccounts::note_attempt_error(&state, provider, e.status);
                         if let Some(combo_id) = &combo {
                             if let Some(cooldown) = cfg.combos.iter()
                                 .find(|c| &c.id == combo_id).map(|c| c.cooldown_seconds)
@@ -1679,6 +1688,7 @@ async fn handle_completion_inner(
             let first_delta = match rx.recv().await {
                 Some(Err(e)) => {
                     mark_key_cooldown(&state, &provider.id, key, e.status);
+                    crate::webaccounts::note_attempt_error(&state, provider, e.status);
                     if !is_last && (is_retryable(e.status) || fallback_enabled) {
                         state.with_inner(|inner| {
                             inner.usage.log(
@@ -2256,6 +2266,41 @@ async fn delete_provider(State(state): State<Arc<AppState>>, Path(id): Path<Stri
     })
 }
 
+
+/// FreeModels has no /models endpoint, so its provider test is a real
+/// chat probe ("Reply with exactly: OK") instead of model discovery.
+async fn freemodels_chat_probe(state: &AppState, provider: &Provider) -> Value {
+    let model = provider.models.first().cloned()
+        .unwrap_or_else(|| "gpt-6-astra".to_string());
+    let canonical = CanonicalRequest {
+        model: model.clone(),
+        messages: vec![Message {
+            role: "user".into(),
+            content: vec![Part::Text("Reply with exactly: OK".into())],
+        }],
+        ..Default::default()
+    };
+    let started = Instant::now();
+    let opts = AttemptOpts {
+        timeout: Some(Duration::from_secs(60)),
+        ..Default::default()
+    };
+    match call_upstream_opts(&state.client, provider, &canonical, &model, &opts).await {
+        Ok(data) => {
+            let parsed = parse_upstream_response(&provider.adapter, &data, &model);
+            json!({"ok": !parsed.text.trim().is_empty(), "status": 200,
+                   "latencyMs": started.elapsed().as_millis() as i64,
+                   "models": if provider.models.is_empty() { vec![model.clone()] } else { provider.models.clone() },
+                   "kind": "freemodels",
+                   "chatProbe": {"model": model, "reply": parsed.text.chars().take(200).collect::<String>()},
+                   "note": "Live chat probe (FreeModels has no /models endpoint)"})
+        }
+        Err(e) => json!({"ok": false, "status": e.status,
+                          "latencyMs": started.elapsed().as_millis() as i64,
+                          "models": [], "kind": "freemodels", "error": e.message}),
+    }
+}
+
 /// POST /api/providers/test — test an unsaved provider config.
 async fn test_unsaved_provider(State(state): State<Arc<AppState>>, bytes: Bytes) -> Response {
     let body = match parse_body(&bytes) {
@@ -2276,7 +2321,11 @@ async fn test_unsaved_provider(State(state): State<Arc<AppState>>, bytes: Bytes)
     if let Err(e) = validate_base_url(&provider.base_url, provider.allow_local) {
         return error_response(403, &e);
     }
-    let mut result = discover_models(&state.client, &provider, Duration::from_secs(15)).await;
+    let mut result = if provider.adapter == "freemodels" {
+        freemodels_chat_probe(&state, &provider).await
+    } else {
+        discover_models(&state.client, &provider, Duration::from_secs(15)).await
+    };
     result["providerId"] = json!(provider.id);
     json_response(200, result)
 }
@@ -2297,7 +2346,12 @@ async fn test_provider(
         return error_response(404, &format!("Provider \"{id}\" not found"));
     };
     let probe = probe_provider(&existing, &body);
-    let mut result = discover_models(&state.client, &probe, Duration::from_secs(15)).await;
+    let mut result = if probe.adapter == "freemodels" && !discover {
+        // Test = live chat probe; Discover = static model list.
+        freemodels_chat_probe(&state, &probe).await
+    } else {
+        discover_models(&state.client, &probe, Duration::from_secs(15)).await
+    };
     let ok = result.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
     let models: Vec<String> = result
         .get("models")
@@ -3229,7 +3283,8 @@ async fn admin_guard(
             || path == "/api/museai/cookie-sync"
             || path == "/api/geminiweb/cookie-sync"
             || path == "/api/chatgptweb/cookie-sync"
-            || path == "/api/claudeweb/cookie-sync";
+            || path == "/api/claudeweb/cookie-sync"
+            || path == "/api/grokweb/cookie-sync";
     if !exempt {
         let headers = req.headers().clone();
         let ok = state.with_inner(|inner| check_admin(&inner.cfg, &headers))
@@ -3447,6 +3502,27 @@ pub fn build_app(state: Arc<AppState>) -> Router {
             post(crate::claudeweb::api_cookie_sync).options(crate::claudeweb::api_cookie_sync_options),
         )
         .route("/api/claudeweb/chat", post(crate::claudeweb::api_chat))
+        .route("/api/grokweb/status", get(crate::grokweb::api_status))
+        .route("/api/grokweb/start", post(crate::grokweb::api_start))
+        .route("/api/grokweb/stop", post(crate::grokweb::api_stop))
+        .route("/api/grokweb/config", post(crate::grokweb::api_config))
+        .route("/api/grokweb/sync-password", post(crate::grokweb::api_sync_password))
+        .route(
+            "/api/grokweb/cookie-sync",
+            post(crate::grokweb::api_cookie_sync).options(crate::grokweb::api_cookie_sync_options),
+        )
+        .route("/api/grokweb/chat", post(crate::grokweb::api_chat))
+        // Multi-account pool for the built-in web providers.
+        .route("/api/web-accounts/:provider",
+               get(crate::webaccounts::api_list).post(crate::webaccounts::api_create))
+        .route("/api/web-accounts/:provider/:id",
+               delete(crate::webaccounts::api_delete))
+        .route("/api/web-accounts/:provider/:id/pause",
+               post(crate::webaccounts::api_pause))
+        .route("/api/web-accounts/:provider/:id/resume",
+               post(crate::webaccounts::api_resume))
+        .route("/api/web-accounts/:provider/:id/test",
+               post(crate::webaccounts::api_test))
         // Built-in tunl tunnel (one-click public URL; see tunl.rs).
         // Admin routes like the rest of the management API.
         .route("/api/tunl/status", get(crate::tunl::api_status))

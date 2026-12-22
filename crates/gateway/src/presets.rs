@@ -1,6 +1,6 @@
 //! Built-in provider presets for Urmate Local Gateway.
 //! Owner: Gaurav Kumar Yadav — urmate.tech <gaurav@urmate.tech>, MIT.
-//! `adapter` (provider dialect): "openai-chat" | "responses" | "anthropic" | "gemini".
+//! `adapter` (provider dialect): "openai-chat" | "responses" | "anthropic" | "gemini" | "freemodels".
 //! Models are sensible defaults; users can edit them or use model discovery.
 
 use serde::Serialize;
@@ -37,6 +37,8 @@ pub static PRESETS: &[Preset] = &[
     p("gemini-web-local", "Gemini Web (built-in)", "openai-chat", "http://127.0.0.1:8767/v1", &["gemini-auto", "gemini-helium", "gemini-neon", "gemini-carbon"], "local", false, "", "", "Built-in Gemini Web sidecar: your own gemini.google.com session as an OpenAI provider, no API key. Sync cookies with the extension and start it from the Gemini Web page."),
     p("chatgpt-web-local", "ChatGPT Web (built-in)", "openai-chat", "http://127.0.0.1:8768/v1", &["latest", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna", "gpt-6-sol", "gpt-6.1-sol", "gpt-6-astra", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"], "local", false, "", "", "Built-in ChatGPT Web sidecar: your own chatgpt.com session as an OpenAI provider, no API key. Sync cookies with the extension and start it from the ChatGPT Web page."),
     p("claude-web-local", "Claude Web (built-in)", "openai-chat", "http://127.0.0.1:8769/v1", &["claude-sonnet-5.6", "claude-haiku-5.5", "claude-fable-5.2", "claude-fable-5.1", "claude-fable-5", "claude-opus-5.6", "claude-opus-5.5", "claude-opus-5", "claude-opus-4.8", "claude-opus-4.7", "claude-opus-4.6", "claude-opus-3"], "local", false, "", "", "Built-in Claude Web sidecar: your own claude.ai session as an OpenAI provider, no API key. Sync cookies with the extension and start it from the Claude Web page. Optional: pip install curl_cffi for Cloudflare checks."),
+    p("grok-web-local", "Grok Web (built-in)", "openai-chat", "http://127.0.0.1:8770/v1", &["grok-fast", "grok-auto", "grok-expert", "grok-heavy", "grok-imagine"], "local", false, "", "", "Built-in Grok Web sidecar: your own grok.com session as an OpenAI provider, no API key. Sync cookies with the extension and start it from the Grok Web page. grok-imagine is a phase-2 stub."),
+    p("fmodels", "FreeModels", "freemodels", "https://freemodels-chat.freemodels.workers.dev", &["gpt-6-astra"], "free", false, "", "", "FreeModels: free chat with no API key. Tools work through gateway prompt emulation; vision is not supported."),
     p("openai", "OpenAI", "openai-chat", "https://api.openai.com/v1", &["gpt-4o", "gpt-4o-mini", "gpt-4.1", "gpt-4.1-mini", "o4-mini"], "cloud", true, "OPENAI_API_KEY", "https://platform.openai.com/api-keys", ""),
     p("openai-responses", "OpenAI (Responses API)", "responses", "https://api.openai.com/v1", &["gpt-4o", "gpt-4o-mini", "gpt-4.1", "o4-mini"], "cloud", true, "OPENAI_API_KEY", "https://platform.openai.com/api-keys", "OpenAI via the Responses API adapter."),
     p("anthropic", "Anthropic", "anthropic", "https://api.anthropic.com/v1", &["claude-sonnet-4-20250514", "claude-3-7-sonnet-latest", "claude-3-5-sonnet-latest", "claude-3-5-haiku-latest"], "cloud", true, "ANTHROPIC_API_KEY", "https://console.anthropic.com/settings/keys", ""),
@@ -465,7 +467,7 @@ mod tests {
             assert!(seen.insert(preset.id), "duplicate preset {}", preset.id);
             assert!(preset.base_url.starts_with("http"), "{}", preset.id);
             assert!(!preset.models.is_empty(), "{}", preset.id);
-            assert!(["openai-chat", "responses", "anthropic", "gemini"].contains(&preset.adapter), "{}", preset.id);
+            assert!(["openai-chat", "responses", "anthropic", "gemini", "freemodels"].contains(&preset.adapter), "{}", preset.id);
             if preset.requires_api_key {
                 assert!(!preset.env_key.is_empty(), "{} needs env_key", preset.id);
             }
@@ -484,6 +486,18 @@ mod tests {
         assert!(!local.requires_api_key);
         assert_eq!(get_preset("openai-responses").unwrap().adapter, "responses");
         assert_eq!(get_preset("anthropic").unwrap().env_key, "ANTHROPIC_API_KEY");
+        let fmodels = get_preset("fmodels").unwrap();
+        assert_eq!(fmodels.name, "FreeModels");
+        assert_eq!(fmodels.adapter, "freemodels");
+        assert_eq!(fmodels.base_url,
+                   "https://freemodels-chat.freemodels.workers.dev");
+        assert_eq!(fmodels.models, ["gpt-6-astra"]);
+        assert_eq!(fmodels.category, "free");
+        assert!(!fmodels.requires_api_key);
+        let grok = get_preset("grok-web-local").unwrap();
+        assert_eq!(grok.base_url, "http://127.0.0.1:8770/v1");
+        assert_eq!(grok.models[0], "grok-fast");
+        assert!(!grok.requires_api_key);
     }
 
     #[test]

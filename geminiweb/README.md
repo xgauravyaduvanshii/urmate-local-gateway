@@ -23,7 +23,8 @@ The service binds to `127.0.0.1` on port **8767** by default. Set
    | `cookie` | The full `Cookie` header value from a signed-in `gemini.google.com` browser session. Required. |
    | `xsrf_token` | The `at` token sent with StreamGenerate requests. Optional but recommended; copy it from a StreamGenerate request in your browser's network inspector. |
    | `gemini_bl` | The `bl` build-label query value from a StreamGenerate request. Optional but recommended, as it changes over time. |
-   | `auth_user` | Google account index (`"0"`, `"1"`, ...) when the session belongs to a non-default account (`/u/N/`). Leave empty for the default account. |
+   | `gemini_sid` | The `f.sid` session id (`FdrFJe` in the app page bootstrap). Optional; fetched with the XSRF token when missing. |
+   | `auth_user` | Google account index (`"0"`, `"1"`, ...) when the session belongs to a non-default account (`/u/N/`). Leave empty for the default account. The extension now captures this from the Gemini tab URL; it can also be derived from a synced `tab_url`. |
 
 3. Start the sidecar:
 
@@ -45,6 +46,8 @@ Environment variables take precedence over `config.json`:
 | `GEMINIWEB_XSRF_TOKEN` | `xsrf_token` |
 | `GEMINIWEB_GEMINI_BL` (or `GEMINIWEB_BL`) | `gemini_bl` |
 | `GEMINIWEB_AUTH_USER` | `auth_user` |
+| `GEMINIWEB_GEMINI_SID` (or `GEMINIWEB_F_SID`) | `gemini_sid` |
+| `GEMINIWEB_AUTH_VARIANTS` | Set to `0` to disable trying other account indices after a 401/403 |
 | `GEMINIWEB_PORT` | Listen port (default `8767`) |
 | `GEMINIWEB_TIMEOUT` | Upstream timeout in seconds (default `120`) |
 
@@ -63,6 +66,7 @@ Environment variables take precedence over `config.json`:
 | Endpoint | Description |
 | --- | --- |
 | `GET /health` | `{"ok": true, "cookie_configured": bool, "xsrf_configured": bool, "default_model": str, "models": [...]}` |
+| `GET /diagnostics` (alias `/v1/diagnostics`) | Cookie names/count, core cookies present/missing, dropped/duplicate names, SAPISID schemes, token presence flags, `auth_user` + variant order, hints. **Names/counts only — never cookie or token values**; safe to paste into a bug report. |
 | `GET /v1/models` | OpenAI-style model list |
 | `POST /v1/chat/completions` | OpenAI chat completions, including `stream: true` (SSE deltas) and tool calling |
 | `POST /v1/responses` | OpenAI Responses API (basic), including streaming events and function calls |
@@ -103,22 +107,44 @@ omitted, `gemini-auto` is used.
 
 ### Session expiry (HTTP 401) and token refresh
 
-The XSRF token (`at`) and build label (`bl`) rotate independently of
-the cookie, so a synced pair goes stale while the cookie is still
-valid — that is the usual cause of an upstream HTTP 401/403. The
-sidecar handles it automatically: if the XSRF token or build label is
-missing it fetches fresh ones from the signed-in app page before the
-first request, and on an upstream 401/403 it refreshes both once and
-retries the request exactly once. Refreshed tokens are kept in memory
-only; the synced config file is not rewritten.
+The XSRF token (`at`), build label (`bl`) and `f.sid` session id are
+minted for **one Google account** (the `/u/N/` in the tab URL) and
+rotate independently of the cookie. A synced set therefore goes stale
+— or belongs to a different account than `auth_user` — while the
+cookie is still valid. That account mismatch (tokens captured from a
+`/u/1/` tab, requests sent to the default account, no account index
+synced) is the persistent HTTP 401 that survives a plain re-sync.
 
-If the request is still rejected after the refresh, the sidecar
-returns HTTP 401 `session_expired` with a re-sync hint (never a raw
-upstream body): re-sync with the Urmate extension while
-`gemini.google.com` is open and signed in — so cookie, XSRF token and
-build label are captured together — or refresh `cookie`, `xsrf_token`
-and `gemini_bl` in `config.json`, then retry. Also check `auth_user`
-matches the Google account the cookie belongs to.
+The sidecar handles it in layers:
+
+1. The cookie header is normalized: de-duplicated (first value wins)
+   and stripped of unrelated Google-service cookies (mail/accounts/
+   drive host cookies a broad domain query collects), keeping the
+   `.google.com` auth set (`SAPISID`, `__Secure-1PSID`, ...) plus
+   `gemini.google.com` host cookies. Requests are signed with every
+   SAPISID-family hash present (`SAPISIDHASH`, `SAPISID1PHASH`,
+   `SAPISID3PHASH`, all against `https://gemini.google.com`) and send
+   `Origin`/`Referer` (`/u/N/app`), `X-Same-Domain: 1` and
+   `X-Goog-AuthUser` matching the URL account.
+2. If the XSRF token or build label is missing, fresh
+   XSRF + `bl` + `f.sid` are fetched together from the signed-in app
+   page before the first request. If the bare `/app` URL redirects to
+   `/u/N/app`, that account index is adopted.
+3. On an upstream 401/403 the tokens are refreshed once and the
+   request retried. If it is still rejected, other account indices
+   (`0`–`3`) are tried in turn, each with its **own** freshly fetched
+   tokens (accounts with no signed-in app page are skipped without a
+   POST). Set `GEMINIWEB_AUTH_VARIANTS=0` to disable this. Refreshed
+   tokens/account are kept in memory only; the synced config file is
+   not rewritten.
+
+If every account is rejected, the sidecar returns HTTP 401
+`session_expired` (never a raw upstream body) naming the account
+indices tried. Check `GET /diagnostics` first — it shows which core
+cookie names are missing and whether tokens/`auth_user` are present —
+then re-sync with the Urmate extension while the signed-in
+`gemini.google.com` tab is open, so cookie, XSRF token, build label,
+`f.sid` and `auth_user` are captured together from the same tab.
 
 ### Examples
 
@@ -167,9 +193,10 @@ curl http://127.0.0.1:8767/v1/messages \
 ## Tests
 
 Offline unit tests (no network, no cookie) cover payload construction,
-response parsing, SAPISIDHASH signing, model resolution, tool-call
-parsing, configuration loading, and the HTTP endpoints with the upstream
-call stubbed out:
+response parsing, SAPISID-family signing, cookie normalization,
+auth-account derivation/variant retry, diagnostics redaction, model
+resolution, tool-call parsing, configuration loading, and the HTTP
+endpoints with the upstream call stubbed out:
 
 ```sh
 python3 -m unittest test_gemini_web_api -v

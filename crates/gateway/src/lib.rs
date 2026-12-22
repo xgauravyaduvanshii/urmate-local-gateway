@@ -14,6 +14,8 @@ pub mod mgmt;
 pub mod chatgptweb;
 pub mod claudeweb;
 pub mod geminiweb;
+pub mod grokweb;
+pub mod webaccounts;
 pub mod museai;
 pub mod presets;
 pub mod server;

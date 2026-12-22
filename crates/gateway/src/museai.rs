@@ -129,7 +129,7 @@ fn write_private(path: &Path, contents: &str) -> Result<(), String> {
 }
 
 /// Set the shared extension sync-password hash (one password for all
-/// four web sidecars; set from the MuseAI page, propagated here).
+/// five web sidecars; set from the MuseAI page, propagated here).
 /// The shared extension sync-password hash as stored for MuseAI
 /// (empty when never set). Other sidecars fall back to this in
 /// cookie-sync so a missed propagation cannot cause a spurious 403.
@@ -601,10 +601,11 @@ pub async fn api_sync_password(State(state): State<Arc<AppState>>, bytes: Bytes)
     if let Err(e) = save_settings(&state.home, &settings) {
         return error_response(500, &e);
     }
-    // One shared sync password for all four web sidecars.
+    // One shared sync password for all five web sidecars.
     crate::geminiweb::set_shared_sync_password_hash(&state.home, &settings.sync_password_hash);
     crate::chatgptweb::set_shared_sync_password_hash(&state.home, &settings.sync_password_hash);
     crate::claudeweb::set_shared_sync_password_hash(&state.home, &settings.sync_password_hash);
+    crate::grokweb::set_shared_sync_password_hash(&state.home, &settings.sync_password_hash);
     json_response(200, status_payload(&state))
 }
 
@@ -637,6 +638,36 @@ pub async fn api_cookie_sync(State(state): State<Arc<AppState>>, bytes: Bytes) -
         Ok(v) => v,
         Err(_) => return sync_error(400, "Request body is not valid JSON."),
     };
+    // Multi-account: a label (or an extra account's own password)
+    // routes this sync into that account's isolated config; the
+    // shared password keeps syncing the default account below.
+    {
+        let password = body.get("password").and_then(|v| v.as_str()).unwrap_or("");
+        let cookie = body.get("cookie").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let label = body.get("accountLabel").and_then(|v| v.as_str()).unwrap_or("");
+        if let Some(spec) = crate::webaccounts::spec("museai") {
+            match crate::webaccounts::resolve_sync_target(
+                &state.home, spec, password, label) {
+                crate::webaccounts::SyncTarget::Account(account) => {
+                    if cookie.is_empty() || cookie.len() > 65_536 {
+                        return sync_error(400, "Cookie is missing or unreasonably large.");
+                    }
+                    return match crate::webaccounts::write_account_cookie(
+                        &state.home, spec, &account, &body, cookie) {
+                        Ok(synced_at) => json_response(200, json!({"ok": true,
+                            "syncedAt": synced_at, "account": account.label,
+                            "running": child_status(&state).0})),
+                        Err(e) => sync_error(500, &format!(
+                            "Could not save the synced cookie: {e}")),
+                    };
+                }
+                crate::webaccounts::SyncTarget::Rejected(status, message) => {
+                    return sync_error(status, &message);
+                }
+                crate::webaccounts::SyncTarget::Default => {}
+            }
+        }
+    }
     let mut settings = load_settings(&state.home);
     if settings.sync_password_hash.is_empty() {
         return sync_error(

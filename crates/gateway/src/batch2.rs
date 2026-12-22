@@ -202,6 +202,7 @@ pub fn catalog_payload(cfg: &Config) -> Value {
             {"id":"anthropic","capabilities":{"chat":true,"streaming":true,"tools":true,"vision":"model-dependent","thinking":true}},
             {"id":"gemini","capabilities":{"chat":true,"streaming":true,"tools":true,"vision":"model-dependent","grounding":"model-dependent"}},
             {"id":"acp","capabilities":{"chat":true,"streaming":true,"tools":"agent-dependent","stdio":true}},
+            {"id":"freemodels","capabilities":{"chat":true,"streaming":true,"tools":"prompt-emulated","vision":false,"free":true,"apiKey":false}},
         ],
         "note": "Context windows / effort ladders are declared defaults; override per provider with contextWindow, maxOutputTokens, effortLadder, capabilities.",
     })
@@ -228,12 +229,12 @@ pub fn free_models_payload(cfg: &Config) -> Value {
     }
     for preset in PRESETS {
         let local = preset.category == "local";
-        let free_tier = matches!(preset.id, "groq" | "cerebras" | "gemini" | "github-models"
+        let free_tier = preset.category == "free" || matches!(preset.id, "groq" | "cerebras" | "gemini" | "github-models"
                                  | "openrouter" | "huggingface" | "sambanova" | "cloudflare-workers-ai");
         if local || free_tier {
             out.push(json!({"preset": preset.id, "name": preset.name,
                             "models": preset.models, "configured": false,
-                            "reason": if local { "runs locally, no API cost" } else { "provider offers a free tier (limits apply)" }}));
+                            "reason": if local { "runs locally, no API cost" } else if preset.category == "free" { "free, no API key" } else { "provider offers a free tier (limits apply)" }}));
         }
     }
     json!({"freeModels": out,
@@ -262,7 +263,7 @@ pub fn protocols_payload(state: &AppState) -> Value {
             {"id":"ollama","path":"POST /api/chat | /api/generate","streaming":"ndjson"},
             {"id":"mcp-stdio","path":"ulg mcp","streaming":"json-rpc lines"},
         ],
-        "adapters": ["openai-chat", "responses", "anthropic", "gemini", "acp"],
+        "adapters": ["openai-chat", "responses", "anthropic", "gemini", "acp", "freemodels"],
         "authShapes": ["bearer", "x-api-key", "api-key", "azure-api-key (+api-version)",
                        "goog-api-key", "vertex-bearer (+x-goog-user-project)",
                        "bedrock-bearer", "bedrock-sigv4", "custom header", "none"],
@@ -2248,9 +2249,83 @@ pub fn manual_install_url() -> String {
 
 fn is_install_permission_error(e: &std::io::Error) -> bool {
     // PermissionDenied covers Unix EACCES and Windows ERROR_ACCESS_DENIED
-    // (5); 32 is Windows ERROR_SHARING_VIOLATION (running/locked exe).
+    // (5). The raw-code check is Windows-only: 32/33 are
+    // ERROR_SHARING_VIOLATION / ERROR_LOCK_VIOLATION there (running or
+    // AV-locked exe), but on Unix 5 is EIO and 32 is EPIPE — neither is
+    // an install-permission problem and neither should be retried or
+    // reported as one.
     e.kind() == std::io::ErrorKind::PermissionDenied
-        || matches!(e.raw_os_error(), Some(5) | Some(32))
+        || (cfg!(windows) && matches!(e.raw_os_error(), Some(5) | Some(32) | Some(33)))
+}
+
+/// Backoff between install attempts. A freshly downloaded/staged exe is
+/// routinely held for a moment by Windows Defender / the search indexer,
+/// which surfaces as a transient os error 5/32 on rename or copy; a
+/// permanent failure (per-machine Program Files install) still fails
+/// after ~5.6s total and gets the manual-install fallback message.
+const UPDATE_RETRY_DELAYS: &[Duration] = &[
+    Duration::from_millis(100),
+    Duration::from_millis(300),
+    Duration::from_millis(700),
+    Duration::from_millis(1500),
+    Duration::from_millis(3000),
+];
+
+/// Run a filesystem install step, retrying permission/sharing errors
+/// (Windows os error 5/32, Unix EACCES) with backoff. Any other error
+/// fails immediately — retrying it cannot help.
+fn with_install_retry<T>(
+    delays: &[Duration],
+    mut op: impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    let mut attempt = 0;
+    loop {
+        match op() {
+            Ok(v) => return Ok(v),
+            Err(e) => {
+                if !is_install_permission_error(&e) || attempt >= delays.len() {
+                    return Err(e);
+                }
+                std::thread::sleep(delays[attempt]);
+                attempt += 1;
+            }
+        }
+    }
+}
+
+fn rename_with_retry(from: &FsPath, to: &FsPath, delays: &[Duration]) -> std::io::Result<()> {
+    with_install_retry(delays, || std::fs::rename(from, to))
+}
+
+/// Stage the new binary beside the target (same directory, so the swap
+/// rename never crosses filesystems), retrying transient locks. A
+/// failed stage removes the partial copy instead of leaving it behind.
+fn stage_binary_copy(source: &FsPath, tmp: &FsPath, target: &FsPath) -> Result<(), String> {
+    with_install_retry(UPDATE_RETRY_DELAYS, || std::fs::copy(source, tmp).map(|_| ()))
+        .map_err(|e| {
+            let _ = std::fs::remove_file(tmp);
+            map_install_error(target, e)
+        })
+}
+
+/// Best-effort removal of `<stem>.old-<pid>` aside copies left by
+/// earlier updates. The copy of a then-running exe cannot be deleted
+/// until that process exits, so it lingers; the next update (by then
+/// the old process is gone) sweeps it. The backup dir holds the real
+/// rollback copy either way.
+fn sweep_stale_aside_copies(target: &FsPath) {
+    let (Some(dir), Some(stem)) = (target.parent(), target.file_stem()) else { return };
+    let prefix = format!("{}.old-", stem.to_string_lossy());
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if let Some(pid) = name.strip_prefix(&prefix) {
+                if !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()) {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
 }
 
 fn install_permission_message(target: &FsPath, e: &std::io::Error) -> String {
@@ -2268,32 +2343,76 @@ fn map_install_error(target: &FsPath, e: std::io::Error) -> String {
 }
 
 /// Move `tmp` (the new binary, staged beside `target`) into place.
-/// A plain rename over the target fails on Windows while that exe is
-/// running, so on failure rename the current binary aside first
-/// (Windows allows renaming a running exe), then rename the new one
-/// in, restoring the old binary if that fails. The aside copy is
-/// removed best-effort (a still-running old exe keeps it until exit;
-/// the backup dir already holds a rollback copy either way).
+///
+/// On Windows the running exe is renamed aside BEFORE the new binary is
+/// renamed in: renaming a running exe is allowed, but replacing it in
+/// place is not (os error 5), so an overwrite attempt first would only
+/// fail (and can trip AV heuristics). On Unix rename-over is atomic, so
+/// it stays the first choice there — no window with the target missing
+/// — with the rename-aside dance as fallback for permission errors.
+/// Every rename retries transient os error 5/32 locks with backoff.
+/// If the new binary cannot be moved in, the old one is restored; if
+/// even that fails, the error names the aside copy so it can be
+/// renamed back by hand. The aside copy is removed best-effort (a
+/// still-running old exe keeps it until exit; the next update sweeps
+/// it, and the backup dir holds a rollback copy either way).
 fn swap_binary_into_place(tmp: &FsPath, target: &FsPath) -> Result<(), String> {
-    match std::fs::rename(tmp, target) {
-        Ok(()) => Ok(()),
-        Err(first) => {
-            if !target.is_file() {
-                return Err(map_install_error(target, first));
+    swap_binary_into_place_with(tmp, target, cfg!(windows), UPDATE_RETRY_DELAYS)
+}
+
+fn swap_binary_into_place_with(
+    tmp: &FsPath,
+    target: &FsPath,
+    aside_first: bool,
+    delays: &[Duration],
+) -> Result<(), String> {
+    sweep_stale_aside_copies(target);
+    if !target.is_file() {
+        // Nothing to move aside (first install / target deleted):
+        // a plain rename is the whole swap.
+        return rename_with_retry(tmp, target, delays).map_err(|e| {
+            let _ = std::fs::remove_file(tmp);
+            map_install_error(target, e)
+        });
+    }
+    if !aside_first {
+        match rename_with_retry(tmp, target, delays) {
+            Ok(()) => {
+                sweep_stale_aside_copies(target);
+                return Ok(());
             }
-            let aside = target.with_extension(format!("old-{}", std::process::id()));
+            Err(e) if !is_install_permission_error(&e) => {
+                let _ = std::fs::remove_file(tmp);
+                return Err(map_install_error(target, e));
+            }
+            Err(_) => { /* fall through to rename-aside */ }
+        }
+    }
+    let aside = target.with_extension(format!("old-{}", std::process::id()));
+    let _ = std::fs::remove_file(&aside);
+    rename_with_retry(target, &aside, delays).map_err(|e| {
+        let _ = std::fs::remove_file(tmp);
+        map_install_error(target, e)
+    })?;
+    match rename_with_retry(tmp, target, delays) {
+        Ok(()) => {
             let _ = std::fs::remove_file(&aside);
-            std::fs::rename(target, &aside)
-                .map_err(|e| map_install_error(target, e))?;
-            match std::fs::rename(tmp, target) {
-                Ok(()) => {
-                    let _ = std::fs::remove_file(&aside);
-                    Ok(())
-                }
-                Err(e) => {
-                    let _ = std::fs::rename(&aside, target);
-                    Err(map_install_error(target, e))
-                }
+            sweep_stale_aside_copies(target);
+            Ok(())
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(tmp);
+            match rename_with_retry(&aside, target, delays) {
+                Ok(()) => Err(map_install_error(target, e)),
+                Err(restore) => Err(format!(
+                    "{}; also could not restore the previous binary from {} \
+                     ({restore}) — rename that file back to {} by hand, or \
+                     install manually: {}",
+                    map_install_error(target, e),
+                    aside.display(),
+                    target.display(),
+                    manual_install_url()
+                )),
             }
         }
     }
@@ -2325,7 +2444,7 @@ pub fn apply_update_from_file(
     }))?;
     // Copy via temp + rename so a crash mid-copy cannot truncate the binary.
     let tmp = target_exe.with_extension(format!("new-{}", std::process::id()));
-    std::fs::copy(source, &tmp).map_err(|e| map_install_error(target_exe, e))?;
+    stage_binary_copy(source, &tmp, target_exe)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -2348,7 +2467,7 @@ pub fn rollback_update(gateway_home: &FsPath, target_exe: &FsPath) -> Result<Val
     let binary = latest.join("ulg.bak");
     if binary.is_file() {
         let tmp = target_exe.with_extension(format!("rollback-{}", std::process::id()));
-        std::fs::copy(&binary, &tmp).map_err(|e| map_install_error(target_exe, e))?;
+        stage_binary_copy(&binary, &tmp, target_exe)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -3844,6 +3963,77 @@ mod tests {
         std::fs::write(&target, "old").unwrap();
         std::fs::write(&tmp, "new").unwrap();
         swap_binary_into_place(&tmp, &target).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "new");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn update_install_retry_backoff() {
+        let zero = [Duration::ZERO; 3];
+        // Transient permission/sharing failures are retried until success.
+        let mut attempts = 0;
+        let out: std::io::Result<u32> = with_install_retry(&zero, || {
+            attempts += 1;
+            if attempts < 3 {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied, "os error 5"))
+            } else {
+                Ok(7)
+            }
+        });
+        assert_eq!(out.unwrap(), 7);
+        assert_eq!(attempts, 3);
+        // A permanent permission failure exhausts the backoff schedule.
+        let mut attempts = 0;
+        let out: std::io::Result<()> = with_install_retry(&zero, || {
+            attempts += 1;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied, "os error 5"))
+        });
+        assert!(out.is_err());
+        assert_eq!(attempts, zero.len() + 1);
+        // Non-permission errors fail immediately, no retry.
+        let mut attempts = 0;
+        let out: std::io::Result<()> = with_install_retry(&zero, || {
+            attempts += 1;
+            Err(std::io::Error::new(std::io::ErrorKind::NotFound, "gone"))
+        });
+        assert!(out.is_err());
+        assert_eq!(attempts, 1);
+        // Raw Windows codes must not be read as permission errors on
+        // Unix, where 5 is EIO and 32 is EPIPE.
+        #[cfg(not(windows))]
+        {
+            assert!(!is_install_permission_error(
+                &std::io::Error::from_raw_os_error(5)));
+            assert!(!is_install_permission_error(
+                &std::io::Error::from_raw_os_error(32)));
+        }
+    }
+    #[test]
+    fn update_swap_aside_first_and_restore() {
+        // aside_first is the Windows path (rename the running exe aside
+        // before renaming the new one in); exercise it on any OS.
+        let root = std::env::temp_dir().join(format!("ulg-aside-{}", random_hex(6)));
+        std::fs::create_dir_all(&root).unwrap();
+        let target = root.join("ulg.exe");
+        let tmp = root.join("ulg.new-1");
+        std::fs::write(&target, "old").unwrap();
+        std::fs::write(&tmp, "new").unwrap();
+        // Stale aside copy from a previous update whose old process has
+        // since exited: swept by this swap.
+        std::fs::write(root.join("ulg.old-99999"), "stale").unwrap();
+        swap_binary_into_place_with(&tmp, &target, true, &[Duration::ZERO]).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "new");
+        assert!(!tmp.exists());
+        let leftovers: Vec<String> = std::fs::read_dir(&root).unwrap().flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(leftovers, vec!["ulg.exe".to_string()], "{leftovers:?}");
+        // If the staged binary is missing, the old binary is restored
+        // into place rather than leaving the install with no exe.
+        let missing = root.join("ulg.new-2");
+        let err = swap_binary_into_place_with(&missing, &target, true, &[Duration::ZERO])
+            .unwrap_err();
+        assert!(!err.is_empty());
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "new");
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -1,0 +1,7 @@
+# Auto-installed curl_cffi vendor dir (standalone runs) and wheels
+# staged into the desktop installer by
+# desktop/scripts/stage-claudeweb-wheels.sh — build/runtime artifacts,
+# never committed. Tauri still bundles wheels/ from disk at build time.
+vendor/
+wheels/
+__pycache__/

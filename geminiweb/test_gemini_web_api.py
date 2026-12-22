@@ -106,11 +106,28 @@ class PayloadTests(unittest.TestCase):
         headers = api.build_headers(config, timestamp=1700000000)
         self.assertEqual(headers["Origin"], "https://gemini.google.com")
         self.assertEqual(headers["Referer"],
-                         "https://gemini.google.com/u/2/")
+                         "https://gemini.google.com/u/2/app")
         self.assertEqual(headers["X-Same-Domain"], "1")
+        # Header account must match the /u/2/ URL account.
+        self.assertEqual(headers["X-Goog-AuthUser"], "2")
         self.assertEqual(headers["Cookie"], "SAPISID=abc; SID=def")
         self.assertTrue(headers["Authorization"].startswith(
             "SAPISIDHASH 1700000000_"))
+
+    def test_headers_default_account_and_page_variant(self):
+        config = api.Config(cookie="SAPISID=abc; SID=def")
+        headers = api.build_headers(config, timestamp=1700000000)
+        # Browser sends x-goog-authuser: 0 for the default account.
+        self.assertEqual(headers["X-Goog-AuthUser"], "0")
+        self.assertEqual(headers["Referer"],
+                         "https://gemini.google.com/app")
+        page = api.build_headers(config, page=True)
+        self.assertNotIn("Authorization", page)
+        self.assertNotIn("Origin", page)
+        self.assertNotIn("X-Same-Domain", page)
+        self.assertNotIn("Content-Type", page)
+        self.assertEqual(page["Cookie"], "SAPISID=abc; SID=def")
+        self.assertIn("text/html", page["Accept"])
 
 
 class ParseResponseTests(unittest.TestCase):
@@ -443,6 +460,23 @@ class HttpTests(unittest.TestCase):
         self.assertTrue(neon["locked"])
         self.assertEqual(neon["thinking_levels"], ["low", "medium", "high"])
 
+    def test_diagnostics_endpoint_names_only(self):
+        os.environ["GEMINIWEB_COOKIE"] = (
+            "SAPISID=secret-sap-value; SID=secret-sid-value; "
+            "GMAIL_AT=secret-gmail-value")
+        for path in ("/diagnostics", "/v1/diagnostics"):
+            status, body = self.request("GET", path)
+            self.assertEqual(status, 200, path)
+            self.assertNotIn("secret-sap-value", body)
+            self.assertNotIn("secret-sid-value", body)
+            self.assertNotIn("secret-gmail-value", body)
+            diag = json.loads(body)
+            self.assertEqual(diag["cookie_count"], 2)
+            self.assertEqual(diag["cookie_names"], ["SAPISID", "SID"])
+            self.assertEqual(diag["dropped_cookie_names"], ["GMAIL_AT"])
+            self.assertEqual(diag["sapisid_schemes"], ["SAPISIDHASH"])
+            self.assertFalse(diag["xsrf_configured"])
+
     def test_no_cookie_returns_clear_401(self):
         for path, payload in (
             ("/v1/chat/completions",
@@ -579,6 +613,11 @@ class SessionRefreshTests(unittest.TestCase):
     BOOTSTRAP = ('<script>window.WIZ_global_data = '
                  '{"SNlM0e":"fresh-xsrf","cfb2h":"fresh-bl"};</script>')
 
+    def setUp(self):
+        patcher = mock.patch.dict(os.environ, {"GEMINIWEB_QUIET": "1"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     class FakeResponse:
         def __init__(self, body):
             self._body = body if isinstance(body, bytes) else body.encode()
@@ -630,7 +669,11 @@ class SessionRefreshTests(unittest.TestCase):
                          "SAPISID=fake; SID=fake")
 
     def test_second_401_gives_resync_hint_without_raw_body(self):
-        client, calls = self.make_client([403, self.BOOTSTRAP, 401])
+        # Primary: POST 403, refresh, POST 401. Then each other account
+        # index is probed once (app page = sign-in, so no POST).
+        signin = "<html>sign in</html>"
+        client, calls = self.make_client(
+            [403, self.BOOTSTRAP, 401, signin, signin, signin, signin])
         with self.assertRaises(api.SessionExpiredError) as ctx:
             client.generate("Hi", api.resolve_model("gemini-auto"))
         self.assertEqual(ctx.exception.status, 401)
@@ -639,13 +682,23 @@ class SessionRefreshTests(unittest.TestCase):
         self.assertIn("extension", ctx.exception.message)
         self.assertNotIn("raw-upstream-secret-body", ctx.exception.message)
         self.assertNotIn("stale-xsrf", ctx.exception.message)
-        self.assertEqual(len(calls), 3)  # exactly one retry
+        self.assertEqual([c.get_method() for c in calls],
+                         ["POST", "GET", "POST",
+                          "GET", "GET", "GET", "GET"])
+        probed = [c.full_url for c in calls[3:]]
+        self.assertIn("/u/0/app", probed[0])
+        self.assertIn("/u/3/app", probed[-1])
 
-    def test_refresh_without_tokens_does_not_retry(self):
-        client, calls = self.make_client([401, "<html>sign in</html>"])
+    def test_refresh_without_tokens_does_not_retry_same_account(self):
+        signin = "<html>sign in</html>"
+        client, calls = self.make_client(
+            [401, signin, signin, signin, signin, signin])
         with self.assertRaises(api.SessionExpiredError):
             client.generate("Hi", api.resolve_model("gemini-auto"))
-        self.assertEqual(len(calls), 2)
+        # One POST total: no retry without fresh tokens, and variants
+        # with no signed-in page are never POSTed to.
+        self.assertEqual([c.get_method() for c in calls],
+                         ["POST", "GET", "GET", "GET", "GET", "GET"])
 
     def test_missing_tokens_are_fetched_before_first_request(self):
         calls = []
@@ -673,6 +726,278 @@ class SessionRefreshTests(unittest.TestCase):
         self.assertNotIn("raw-upstream-secret-body", ctx.exception.message)
         self.assertEqual(len(calls), 1)
 
+
+
+class CookieNormalizeTests(unittest.TestCase):
+    def test_unrelated_service_cookies_dropped_core_kept(self):
+        header, dropped, duplicates = api.normalize_cookie_header(
+            "SAPISID=sap; SID=sid; __Secure-1PSID=p1; "
+            "__Secure-1PSIDTS=ts; GMAIL_AT=gmail-xsrf; COMPASS=mail; "
+            "ACCOUNT_CHOOSER=chooser; NID=nid")
+        names = api.cookie_names(header)
+        self.assertIn("SAPISID", names)
+        self.assertIn("__Secure-1PSIDTS", names)
+        self.assertIn("NID", names)
+        self.assertNotIn("GMAIL_AT", names)
+        self.assertNotIn("COMPASS", names)
+        self.assertEqual(set(dropped), {"GMAIL_AT", "COMPASS"})
+        self.assertEqual(duplicates, ())
+
+    def test_duplicate_first_wins_and_empty_dropped(self):
+        header, dropped, duplicates = api.normalize_cookie_header(
+            "SAPISID=first; SAPISID=second; SID=; HSID=h")
+        self.assertEqual(api.parse_cookie_value(header, "SAPISID"), "first")
+        self.assertEqual(duplicates, ("SAPISID",))
+        self.assertEqual(dropped, ("SID",))
+
+    def test_unknown_only_header_is_not_emptied(self):
+        header, dropped, _ = api.normalize_cookie_header(
+            "SOME_COOKIE=a; OTHER=b")
+        self.assertEqual(api.cookie_names(header), ["OTHER", "SOME_COOKIE"])
+        self.assertEqual(dropped, ())
+
+    def test_config_normalizes_and_records_names_only(self):
+        config = api.Config(
+            cookie="SAPISID=secret-sap; GMAIL_AT=secret-gmail; SID=s")
+        self.assertNotIn("GMAIL_AT", config.cookie)
+        self.assertEqual(config.dropped_cookie_names, ("GMAIL_AT",))
+        self.assertNotIn("secret-sap", repr(config))
+        self.assertNotIn("secret-gmail", repr(config))
+
+
+class AuthorizationVariantTests(unittest.TestCase):
+    COOKIE = ("SAPISID=sap-value; __Secure-1PAPISID=one-value; "
+              "__Secure-3PAPISID=three-value; SID=s")
+
+    def test_all_three_schemes_signed_against_gemini_origin(self):
+        import hashlib
+        header = api.authorization_header(self.COOKIE, timestamp=1700000000)
+        parts = header.split(" ")
+        self.assertEqual([parts[i] for i in (0, 2, 4)],
+                         ["SAPISIDHASH", "SAPISID1PHASH", "SAPISID3PHASH"])
+        for index, value in ((1, "sap-value"), (3, "one-value"),
+                             (5, "three-value")):
+            expected = hashlib.sha1(
+                f"1700000000 {value} https://gemini.google.com"
+                .encode()).hexdigest()
+            self.assertEqual(parts[index], f"1700000000_{expected}")
+            # The www.google.com origin must NOT be what was signed.
+            wrong = hashlib.sha1(
+                f"1700000000 {value} https://www.google.com"
+                .encode()).hexdigest()
+            self.assertNotEqual(parts[index], f"1700000000_{wrong}")
+
+    def test_missing_sapisid_still_signs_with_1p_3p(self):
+        header = api.authorization_header(
+            "__Secure-1PAPISID=one; __Secure-3PAPISID=three",
+            timestamp=1700000000)
+        self.assertTrue(header.startswith("SAPISID1PHASH "))
+        self.assertIn("SAPISID3PHASH ", header)
+        self.assertEqual(
+            api.sapisid_schemes_present("__Secure-3PAPISID=three"),
+            ["SAPISID3PHASH"])
+        self.assertIsNone(api.authorization_header("SID=s"))
+
+
+class AuthUserDerivationTests(unittest.TestCase):
+    def test_derive_from_url(self):
+        self.assertEqual(api.derive_auth_user_from_url(
+            "https://gemini.google.com/u/1/app"), "1")
+        self.assertEqual(api.derive_auth_user_from_url(
+            "https://gemini.google.com/u/12/app/abc"), "12")
+        self.assertEqual(api.derive_auth_user_from_url(
+            "https://gemini.google.com/app"), "")
+        self.assertEqual(api.derive_auth_user_from_url(
+            "https://gemini.google.com/app?authuser=2"), "2")
+        self.assertEqual(api.derive_auth_user_from_url(""), "")
+
+    def test_candidates_order_and_opt_out(self):
+        self.assertEqual(
+            api.auth_user_candidates(api.Config(auth_user="1")),
+            ["1", "", "0", "2", "3"])
+        self.assertEqual(api.auth_user_candidates(api.Config()),
+                         ["", "0", "1", "2", "3"])
+        self.assertEqual(
+            api.auth_user_candidates(api.Config(auth_user="1"),
+                                     try_variants=False), ["1"])
+
+    def test_load_config_camelcase_tab_url_and_sid(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            path.write_text(json.dumps({
+                "cookie": "SAPISID=sap; SID=s",
+                "xsrfToken": "x", "geminiBl": "bl", "geminiSid": "sid-1",
+                "tab_url": "https://gemini.google.com/u/2/app",
+            }))
+            config = api.load_config(path, environ={})
+            self.assertEqual(config.auth_user, "2")
+            self.assertEqual(config.gemini_sid, "sid-1")
+            self.assertTrue(config.sid_configured)
+            self.assertNotIn("sid-1", repr(config))
+
+            path.write_text(json.dumps({"authUser": "3"}))
+            self.assertEqual(api.load_config(path, environ={}).auth_user,
+                             "3")
+
+
+class BootstrapSessionTests(unittest.TestCase):
+    HTML = ('{"SNlM0e":"xsrf-1","cfb2h":"bl-1","FdrFJe":"sid-1"}')
+
+    def test_extracts_xsrf_bl_and_sid_together(self):
+        self.assertEqual(api.extract_bootstrap_session(self.HTML), {
+            "xsrf_token": "xsrf-1", "gemini_bl": "bl-1",
+            "gemini_sid": "sid-1"})
+        self.assertEqual(api.extract_bootstrap_tokens(self.HTML),
+                         ("xsrf-1", "bl-1"))
+
+    def test_stream_generate_url_includes_f_sid(self):
+        config = api.Config(cookie="SAPISID=s", gemini_bl="bl-1",
+                            gemini_sid="sid-1", auth_user="1")
+        url = api.build_stream_generate_url(config, now_ms=1000000)
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+        self.assertEqual(query["bl"], ["bl-1"])
+        self.assertEqual(query["f.sid"], ["sid-1"])
+        self.assertIn("/u/1/_/BardChatUi/", url)
+
+
+class DiagnosticsTests(unittest.TestCase):
+    def test_names_counts_flags_only_never_values(self):
+        config = api.Config(
+            cookie=("SAPISID=secret-sap; __Secure-1PAPISID=secret-1p; "
+                    "SID=secret-sid; GMAIL_AT=secret-gmail"),
+            xsrf_token="secret-xsrf", gemini_bl="bl-1",
+            gemini_sid="secret-fsid")
+        diag = api.diagnostics(config)
+        blob = json.dumps(diag)
+        for secret in ("secret-sap", "secret-1p", "secret-sid",
+                       "secret-gmail", "secret-xsrf", "secret-fsid"):
+            self.assertNotIn(secret, blob)
+        self.assertEqual(diag["cookie_count"], 3)
+        self.assertIn("SAPISID", diag["cookie_names"])
+        self.assertEqual(diag["dropped_cookie_names"], ["GMAIL_AT"])
+        self.assertEqual(diag["sapisid_schemes"],
+                         ["SAPISIDHASH", "SAPISID1PHASH"])
+        self.assertIn("__Secure-1PSIDTS", diag["core_cookies_missing"])
+        self.assertTrue(diag["xsrf_configured"])
+        self.assertTrue(diag["gemini_sid_configured"])
+        self.assertEqual(diag["auth_user_candidates"],
+                         ["", "0", "1", "2", "3"])
+        self.assertTrue(any("auth_user is not set" in hint
+                            for hint in diag["hints"]))
+
+    def test_missing_sapisid_hint(self):
+        diag = api.diagnostics(api.Config(cookie="SID=s; HSID=h"))
+        self.assertTrue(any("No SAPISID-family" in hint
+                            for hint in diag["hints"]))
+
+
+class AuthVariantClientTests(unittest.TestCase):
+    """401 on the synced account -> try other indices with own tokens."""
+
+    def setUp(self):
+        patcher = mock.patch.dict(os.environ, {"GEMINIWEB_QUIET": "1"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    class FakeResponse:
+        def __init__(self, body, url=""):
+            self._body = body if isinstance(body, bytes) else body.encode()
+            self._url = url
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            pass
+        def read(self):
+            return self._body
+        def geturl(self):
+            return self._url
+
+    def make_client(self, outcomes, **config_kwargs):
+        calls = []
+
+        def opener(request, timeout=None):
+            calls.append(request)
+            outcome = outcomes[len(calls) - 1]
+            if isinstance(outcome, int):
+                raise urllib.error.HTTPError(
+                    request.full_url, outcome, "error", {},
+                    io.BytesIO(b"raw-upstream-secret-body"))
+            if isinstance(outcome, tuple):
+                return self.FakeResponse(outcome[0], url=outcome[1])
+            return self.FakeResponse(outcome)
+
+        config = api.Config(
+            cookie="SAPISID=fake; __Secure-1PAPISID=fake1; SID=fake",
+            xsrf_token="stale-xsrf", gemini_bl="stale-bl", **config_kwargs)
+        return api.GeminiWebClient(config, opener=opener), calls
+
+    @staticmethod
+    def bootstrap(tag):
+        return ('{"SNlM0e":"xsrf-%s","cfb2h":"bl-%s","FdrFJe":"sid-%s"}'
+                % (tag, tag, tag))
+
+    def test_variant_account_succeeds_with_its_own_tokens(self):
+        signin = "<html>sign in</html>"
+        client, calls = self.make_client([
+            401,                      # POST default, stale tokens
+            self.bootstrap("default"),  # refresh default
+            401,                      # POST default, fresh tokens
+            signin,                   # /u/0/app: not usable, skip POST
+            self.bootstrap("one"),    # /u/1/app tokens
+            make_frame(["Answer from account 1"]),  # POST /u/1/
+        ])
+        answer = client.generate("Hi", api.resolve_model("gemini-auto"))
+        self.assertEqual(answer, "Answer from account 1")
+        self.assertEqual(client.config.auth_user, "1")
+        last = calls[-1]
+        self.assertIn("/u/1/_/BardChatUi/", last.full_url)
+        query = urllib.parse.parse_qs(
+            urllib.parse.urlparse(last.full_url).query)
+        self.assertEqual(query["bl"], ["bl-one"])
+        self.assertEqual(query["f.sid"], ["sid-one"])
+        form = urllib.parse.parse_qs(last.data.decode())
+        self.assertEqual(form["at"], ["xsrf-one"])
+        self.assertEqual(last.headers.get("X-goog-authuser"), "1")
+        self.assertEqual(last.headers.get("Referer"),
+                         "https://gemini.google.com/u/1/app")
+        # Default-account tokens were never sent to /u/1/.
+        self.assertNotIn("xsrf-default", last.data.decode())
+
+    def test_redirect_adopts_real_account_index(self):
+        # No synced tokens: pre-refresh GET /app redirects to /u/2/app,
+        # so the first POST must already target account 2.
+        calls = []
+        outcomes = [
+            (self.bootstrap("two"), "https://gemini.google.com/u/2/app"),
+            make_frame(["Answer from account 2"]),
+        ]
+
+        def opener(request, timeout=None):
+            calls.append(request)
+            outcome = outcomes[len(calls) - 1]
+            if isinstance(outcome, tuple):
+                return self.FakeResponse(outcome[0], url=outcome[1])
+            return self.FakeResponse(outcome)
+
+        client = api.GeminiWebClient(
+            api.Config(cookie="SAPISID=fake; SID=fake"), opener=opener)
+        answer = client.generate("Hi", api.resolve_model("gemini-auto"))
+        self.assertEqual(answer, "Answer from account 2")
+        self.assertEqual(client.config.auth_user, "2")
+        self.assertIn("/u/2/_/BardChatUi/", calls[1].full_url)
+        query = urllib.parse.parse_qs(
+            urllib.parse.urlparse(calls[1].full_url).query)
+        self.assertEqual(query["f.sid"], ["sid-two"])
+
+    def test_variants_can_be_disabled(self):
+        client, calls = self.make_client(
+            [401, self.bootstrap("default"), 401], auth_user="1")
+        client.try_auth_variants = False
+        with self.assertRaises(api.SessionExpiredError) as ctx:
+            client.generate("Hi", api.resolve_model("gemini-auto"))
+        self.assertEqual(len(calls), 3)
+        self.assertIn("Auth account index/indices tried: 1",
+                      ctx.exception.message)
 
 if __name__ == "__main__":
     unittest.main()

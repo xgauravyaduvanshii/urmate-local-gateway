@@ -1,6 +1,6 @@
 {
   "name": "@urmate/local-gateway-sdk",
-  "version": "0.3.8",
+  "version": "0.3.9",
   "description": "JavaScript/TypeScript SDK for Urmate Local Gateway — local AI gateway & universal LLM proxy (127.0.0.1:20200)",
   "author": "Gaurav Kumar Yadav <gaurav@urmate.tech>",
   "homepage": "https://urmate.tech",

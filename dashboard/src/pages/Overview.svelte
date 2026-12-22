@@ -118,6 +118,19 @@
   </div>
 </div>
 
+<div class="card" style="margin-bottom:12px;border-color:rgba(255,255,255,.35)">
+  <div class="row">
+    <div>
+      <h3>✦ Grok Web <span class="pill pink">NEW · Top feature</span></h3>
+      <p class="sub">Built-in grok.com API, managed by this gateway — your own
+        Grok session as an OpenAI provider, no API key. Sync cookies with the extension,
+        start it once and <code>grokweb/grok-fast</code> routes for every client.
+        Add extra accounts on any web-provider page and requests rotate across them.</p>
+    </div>
+    <button class="btn primary right" onclick={() => go('grokweb')}>Open Grok Web →</button>
+  </div>
+</div>
+
 <div class="grid g4" style="margin-bottom:12px">
   <div class="card stat"><div class="ico">⚡</div><div class="lbl">Requests</div>
     <div class="val">{fmt(o.requests)}</div>

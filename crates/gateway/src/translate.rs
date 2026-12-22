@@ -800,6 +800,7 @@ fn parse_ollama_request(body: &Value, generate: bool) -> CanonicalRequest {
 
 pub fn build_upstream_payload(adapter: &str, req: &CanonicalRequest, model: &str) -> Value {
     match adapter {
+        "freemodels" => build_freemodels_payload(req, model),
         "anthropic" => build_anthropic_payload(req, model),
         "responses" => build_responses_payload(req, model),
         "gemini" => build_gemini_payload(req, model),
@@ -897,6 +898,132 @@ fn build_chat_payload(req: &CanonicalRequest, model: &str) -> Value {
         }
     }
     out
+}
+
+
+// ---------- FreeModels (free, no key, text-only upstream) ----------
+
+/// Prompt-emulation tool instruction, mirroring the web sidecars
+/// (`tool_instruction` in claudeweb/chatgptweb): the upstream has no
+/// native tool calling, so the model is asked to reply with only a
+/// `{"tool_calls":[...]}` JSON object, which `parse_tool_calls` turns
+/// back into real client tool calls (file access included — the
+/// client executes them, the gateway only translates).
+pub fn tool_instruction(tools: &[ToolDef]) -> String {
+    if tools.is_empty() {
+        return String::new();
+    }
+    let names: Vec<String> = tools
+        .iter()
+        .map(|t| {
+            format!(
+                "{}: {} schema={}",
+                t.name,
+                t.description.chars().take(200).collect::<String>(),
+                t.parameters.to_string().chars().take(400).collect::<String>()
+            )
+        })
+        .collect();
+    format!(
+        "\n\nYou may call tools. To call, reply with ONLY JSON: \
+         {{\"tool_calls\":[{{\"name\":\"<name>\",\"arguments\":{{...}}}}]}}\nTools:\n{}",
+        names.join("\n")
+    )
+}
+
+/// Parse a prompt-emulated tool-call reply. Returns None for plain
+/// text. Only names the client actually offered are accepted, so a
+/// hallucinated tool name can never reach the client as a call.
+pub fn parse_tool_calls(text: &str, tools: &[ToolDef]) -> Option<Vec<ToolCall>> {
+    let start = text.find('{')?;
+    let end = text.rfind('}')?;
+    if end <= start {
+        return None;
+    }
+    let obj: Value = serde_json::from_str(&text[start..=end]).ok()?;
+    let calls = obj.get("tool_calls")?.as_array()?;
+    if calls.is_empty() {
+        return None;
+    }
+    let mut out = Vec::new();
+    for c in calls {
+        let name = s(c.get("name"));
+        if name.is_empty() || !tools.iter().any(|t| t.name == name) {
+            return None;
+        }
+        let args = c.get("arguments").cloned().unwrap_or_else(|| json!({}));
+        out.push(ToolCall {
+            id: uid("call"),
+            name,
+            arguments: match args {
+                Value::String(a) => a,
+                v => v.to_string(),
+            },
+        });
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+fn freemodels_text(parts: &[Part]) -> String {
+    let mut out = String::new();
+    for p in parts {
+        match p {
+            Part::Text(t) => out.push_str(t),
+            // Vision is not supported upstream; say so in-band instead
+            // of silently dropping the image.
+            Part::Image { .. } => {
+                out.push_str("[image omitted: FreeModels does not support vision]")
+            }
+            Part::ToolUse { name, input, .. } => {
+                out.push_str(&json!({"tool_calls":[{"name":name,"arguments":input}]}).to_string())
+            }
+            Part::ToolResult { tool_use_id, content, .. } => {
+                out.push_str(&format!("[tool result {tool_use_id}] {content}"))
+            }
+            Part::Reasoning { .. } => {}
+        }
+    }
+    out
+}
+
+/// FreeModels wire shape: POST {base}/ with
+/// `{deepSearch:false, messages, modelId, stream:true, thinking:false}`
+/// and an SSE reply of OpenAI-shaped `choices[0].delta.content`
+/// chunks terminated by `[DONE]`.
+fn build_freemodels_payload(req: &CanonicalRequest, model: &str) -> Value {
+    let mut messages: Vec<Value> = Vec::new();
+    if !req.system.is_empty() {
+        messages.push(json!({"role": "system", "content": req.system}));
+    }
+    for m in &req.messages {
+        let text = freemodels_text(&m.content);
+        if text.is_empty() {
+            continue;
+        }
+        let role = match m.role.as_str() {
+            "assistant" => "assistant",
+            "system" | "developer" => "system",
+            // Tool results return as user turns the model can read.
+            _ => "user",
+        };
+        messages.push(json!({"role": role, "content": text}));
+    }
+    if !req.tools.is_empty() && req.tool_choice != Some(ToolChoice::None) {
+        let note = tool_instruction(&req.tools);
+        if let Some(last) = messages.iter_mut().rev().find(|m| m["role"] == "user") {
+            let cur = last["content"].as_str().unwrap_or("").to_string();
+            last["content"] = json!(format!("{cur}{note}"));
+        } else {
+            messages.push(json!({"role": "user", "content": note.trim_start()}));
+        }
+    }
+    json!({
+        "deepSearch": false,
+        "messages": messages,
+        "modelId": model,
+        "stream": true,
+        "thinking": false,
+    })
 }
 
 fn build_responses_payload(req: &CanonicalRequest, model: &str) -> Value {
@@ -1258,6 +1385,34 @@ pub fn parse_upstream_response(adapter: &str, data: &Value, fallback_model: &str
         usage: usage_of(data.get("usage").or_else(|| data.get("usageMetadata"))),
     };
     match adapter {
+        "freemodels" => {
+            // Aggregated by upstream.rs from the SSE stream into an
+            // OpenAI-shaped body (tool calls already parsed there).
+            let choice = data.get("choices").and_then(|c| c.get(0))
+                .cloned().unwrap_or(Value::Null);
+            let msg = choice.get("message").cloned().unwrap_or(Value::Null);
+            res.text = text_of(msg.get("content"));
+            if let Some(Value::Array(calls)) = msg.get("tool_calls") {
+                for tc in calls {
+                    let f = tc.get("function").unwrap_or(tc);
+                    let id = s(tc.get("id"));
+                    res.tool_calls.push(ToolCall {
+                        id: if id.is_empty() { uid("call") } else { id },
+                        name: s(f.get("name")),
+                        arguments: match f.get("arguments") {
+                            Some(Value::String(a)) => a.clone(),
+                            Some(v) => v.to_string(),
+                            None => "{}".into(),
+                        },
+                    });
+                }
+            }
+            res.finish_reason = if res.tool_calls.is_empty() {
+                "stop".into()
+            } else {
+                "tool_calls".into()
+            };
+        }
         "anthropic" => {
             if let Some(Value::Array(blocks)) = data.get("content") {
                 for b in blocks {
@@ -2634,5 +2789,42 @@ mod tests {
         let all = frames.join("");
         assert!(all.contains("hello"));
         assert!(all.contains("[DONE]"));
+    }
+
+    #[test]
+    fn freemodels_payload_and_tool_emulation() {
+        let req = parse_client_request(
+            ClientFormat::Chat,
+            &json!({"model":"gpt-6-astra","messages":[
+                {"role":"system","content":"Be brief."},
+                {"role":"user","content":"Read the file."}],
+                "tools":[{"type":"function","function":{"name":"read_file",
+                    "description":"Read a file","parameters":{"type":"object",
+                    "properties":{"path":{"type":"string"}}}}}]}),
+        );
+        let payload = build_upstream_payload("freemodels", &req, "gpt-6-astra");
+        assert_eq!(payload["modelId"], "gpt-6-astra");
+        assert_eq!(payload["stream"], true);
+        assert_eq!(payload["deepSearch"], false);
+        assert_eq!(payload["thinking"], false);
+        let msgs = payload["messages"].as_array().unwrap();
+        assert_eq!(msgs[0]["role"], "system");
+        assert!(msgs[1]["content"].as_str().unwrap().contains("read_file"));
+        assert!(msgs[1]["content"].as_str().unwrap().contains("tool_calls"));
+        // Emulated reply parses back; unknown tools are rejected.
+        let calls = parse_tool_calls(
+            "{\"tool_calls\":[{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.txt\"}}]}",
+            &req.tools).unwrap();
+        assert_eq!(calls[0].name, "read_file");
+        assert!(calls[0].arguments.contains("a.txt"));
+        assert!(parse_tool_calls(
+            "{\"tool_calls\":[{\"name\":\"rm_rf\",\"arguments\":{}}]}", &req.tools).is_none());
+        assert!(parse_tool_calls("plain answer", &req.tools).is_none());
+        // Aggregated response shape.
+        let res = parse_upstream_response("freemodels", &json!({
+            "model":"gpt-6-astra","choices":[{"message":{"role":"assistant",
+            "content":"OK"},"finish_reason":"stop"}]}), "gpt-6-astra");
+        assert_eq!(res.text, "OK");
+        assert_eq!(res.finish_reason, "stop");
     }
 }

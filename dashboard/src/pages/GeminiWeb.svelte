@@ -1,5 +1,6 @@
 <script>
   import { onMount } from 'svelte';
+  import WebAccounts from '../components/WebAccounts.svelte';
   let { data, toast, refresh } = $props();
 
   // Built-in Gemini Web — top feature alongside MuseAI. State from
@@ -154,6 +155,8 @@
     <h3>Extension cookie sync</h3>
     <p>One shared sync password covers MuseAI, Gemini Web, ChatGPT Web and Claude Web. Set or change it on the <b>MuseAI</b> page, enter the same password + this gateway URL in the Urmate extension, open gemini.google.com while signed in, and enable auto-sync. Cookies go only to your gateway and are stored privately on this machine.</p>
   </div>
+
+  <WebAccounts provider="geminiweb" name="Gemini Web" {toast}/>
 
   <div class="card">
     <h3>Test chat</h3>

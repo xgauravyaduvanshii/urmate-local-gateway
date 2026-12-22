@@ -384,3 +384,21 @@ Urmate Rust module layout. File counts are inventory scale, not a target.
 - Local-first defaults: loopback bind, owner-only secret files, opt-in
   telemetry, opt-in session capture, and clean restore of any client config
   the gateway touches.
+
+## Additions after the inventory pass (v0.3.9)
+
+- **FreeModels preset** (`fmodels`, adapter `freemodels`): free
+  `gpt-6-astra`, no API key, SSE aggregation with `[DONE]`
+  requirement, streaming passthrough, gateway-level prompt-emulated
+  tool calling, static discovery, live chat-probe test, vision off.
+- **Grok Web built in**: clean-room stdlib sidecar (`grokweb/`, port
+  8770, hand-rolled WebSocket client to grok.com), models
+  `grok-fast`/`grok-auto`/`grok-expert`/`grok-heavy` plus a phase-2
+  `grok-imagine` stub, dashboard page, extension sync card with
+  cookie whitelist, desktop bundle resources + env wiring.
+- **Multi-account web pool**: MuseAI/Gemini/ChatGPT/Claude/Grok each
+  support extra accounts with per-account label + sync password
+  (hash only), isolated config + sidecar instance, round-robin
+  rotation skipping paused/exhausted/cooling-down accounts, and an
+  extension account-label field for second Chrome profiles. The
+  shared sync password remains the default account.

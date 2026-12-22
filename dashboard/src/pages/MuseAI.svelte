@@ -1,5 +1,6 @@
 <script>
   import { onMount } from 'svelte';
+  import WebAccounts from '../components/WebAccounts.svelte';
   let { data, toast, refresh } = $props();
 
   // Built-in MuseAI — the gateway's top feature. All state comes from
@@ -464,5 +465,8 @@
     </div>
   {/if}
 </div>
+
+
+  <WebAccounts provider="museai" name="MuseAI" {toast}/>
 
 <style>@media(max-width:1100px){#museai-setup{grid-template-columns:1fr !important}}</style>
