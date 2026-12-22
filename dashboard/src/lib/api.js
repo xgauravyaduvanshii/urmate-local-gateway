@@ -183,12 +183,60 @@ Object.assign(api, {
   raw: (method, path, body) => send(method, path, body)
 });
 
-/** Stream a chat completion; onToken(text) per delta. Throws on HTTP error. */
-export async function streamChat({ model, messages, temperature, apiKey, signal, onToken }) {
+/** Model ids from the OpenAI-compatible /v1/models endpoint. Throws on HTTP error. */
+export async function listGatewayModels() {
+  const d = await get('/v1/models');
+  return (d?.data || d?.models || []).map((m) => (typeof m === 'string' ? m : m.id)).filter(Boolean);
+}
+
+/**
+ * Ping one model with a tiny non-streaming completion (max_tokens: 1).
+ * Resolves { ok, latencyMs, error? } — never throws, so test tables can
+ * record failures as rows. Aborts after `timeoutMs` (default 30s).
+ */
+export async function pingModel(model, timeoutMs = 30000) {
+  const started = performance.now();
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), timeoutMs);
+  try {
+    const res = await fetch('/v1/chat/completions', {
+      method: 'POST', signal: ctl.signal,
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model, messages: [{ role: 'user', content: 'ping' }], max_tokens: 1, stream: false })
+    });
+    const latencyMs = Math.round(performance.now() - started);
+    if (!res.ok) {
+      let msg = `HTTP ${res.status}`;
+      try { const d = await res.json(); msg = d?.error?.message || msg; } catch { /* noop */ }
+      return { ok: false, latencyMs, error: msg };
+    }
+    await res.text().catch(() => '');
+    return { ok: true, latencyMs };
+  } catch (e) {
+    return {
+      ok: false, latencyMs: Math.round(performance.now() - started),
+      error: e.name === 'AbortError' ? `Timeout after ${Math.round(timeoutMs / 1000)}s` : e.message,
+      timeout: e.name === 'AbortError'
+    };
+  } finally { clearTimeout(timer); }
+}
+
+/**
+ * Stream a chat completion (SSE). Callbacks, all optional:
+ * onToken(text) per content delta, onReasoning(text) per reasoning delta,
+ * onToolCall({index,id,name,argsDelta}) per tool-call fragment (argsDelta is
+ * the raw JSON fragment to append), onUsage(usage) if the gateway sends it.
+ * Throws on HTTP error.
+ */
+export async function streamChat({ model, messages, temperature, topP, maxTokens, apiKey, signal, onToken, onReasoning, onToolCall, onUsage }) {
   const res = await fetch('/v1/chat/completions', {
     method: 'POST', signal,
     headers: { 'content-type': 'application/json', ...(apiKey ? { authorization: `Bearer ${apiKey}` } : {}) },
-    body: JSON.stringify({ model, messages, temperature, stream: true })
+    body: JSON.stringify({
+      model, messages, temperature, stream: true,
+      ...(topP != null ? { top_p: topP } : {}),
+      ...(maxTokens ? { max_tokens: maxTokens } : {})
+    })
   });
   if (!res.ok) {
     let msg = `HTTP ${res.status}`;
@@ -210,9 +258,19 @@ export async function streamChat({ model, messages, temperature, apiKey, signal,
       if (payload === '[DONE]') return;
       try {
         const j = JSON.parse(payload);
-        const delta = j.choices?.[0]?.delta?.content || j.choices?.[0]?.text || '';
-        if (delta) onToken(delta);
         if (j.error?.message) throw new Error(j.error.message);
+        const delta = j.choices?.[0]?.delta || {};
+        const text = delta.content || j.choices?.[0]?.text || '';
+        if (text) onToken?.(text);
+        const reasoning = delta.reasoning_content || delta.reasoning || '';
+        if (reasoning) onReasoning?.(reasoning);
+        for (const tc of delta.tool_calls || []) {
+          onToolCall?.({
+            index: tc.index ?? 0, id: tc.id || '',
+            name: tc.function?.name || '', argsDelta: tc.function?.arguments || ''
+          });
+        }
+        if (j.usage) onUsage?.(j.usage);
       } catch (e) { if (e instanceof SyntaxError) continue; throw e; }
     }
   }

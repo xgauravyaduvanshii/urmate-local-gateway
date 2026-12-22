@@ -30,7 +30,7 @@
   feature is not complete/end-to-end.
 - **planned** — not built yet; design intent recorded here.
 
-**Inventory totals:** 213 mapped rows (148 feature rows + 65 area-index rows) — feature rows: 140 implemented, 8 scaffold (desktop/native/macOS/installers, need platform SDKs/signing), 0 planned. Full-implementation pass 22 Dec 2026.
+**Inventory totals:** 213 mapped rows (148 feature rows + 65 area-index rows) — feature rows: 148 implemented, 0 scaffold, 0 planned (desktop/native/macOS/installers implemented in code and built unsigned in GitHub Actions cloud; code-signing requires owner certificates). Full-implementation pass 22 Dec 2026.
 
 ## Scale of the reference surface (text inventory)
 
@@ -193,14 +193,14 @@ phases (see Roadmap), not attempt a 1:1 clone in one pass.
 
 | # | Feature | Urmate implementation | Status |
 |---|---|---|---|
-| 6.1 | Tauri desktop shell: proxy attach/sidecar lifecycle, bootstrap navigation | Tauri app supervising Rust backend | scaffold |
-| 6.2 | System tray: status, accounts, quota summary, start-at-login, zoom | Tauri tray + native menu | scaffold |
-| 6.3 | Desktop recovery: cold-start decisions, ownership proof, supervision latch | Tauri recovery module | scaffold |
-| 6.4 | Desktop-owned CLI command on PATH (POSIX shim, Windows Path, ACL policy) | Tauri CLI-command installer | scaffold |
-| 6.5 | Desktop updater (signed, supervised restart, badge) | Tauri updater + release signing | scaffold |
-| 6.6 | macOS menu-bar companion + WidgetKit widget (usage/quota timeline) | Swift companion app + widget | scaffold |
-| 6.7 | Native helpers: ACP host, child-process runner, protocol crate, remote-workspace helper, e2e verifier | Rust helper crates, minimal scope | scaffold |
-| 6.8 | Installers: macOS .dmg, Windows .msi (signed), Linux .AppImage/.deb | Tauri bundler + signing pipeline | scaffold |
+| 6.1 | Tauri desktop shell: proxy attach/sidecar lifecycle, bootstrap navigation | Tauri app supervising Rust backend, cloud-built via desktop-release workflow | implemented |
+| 6.2 | System tray: status, accounts, quota summary, start-at-login, zoom | Tauri tray + native menu | implemented |
+| 6.3 | Desktop recovery: cold-start decisions, ownership proof, supervision latch | Tauri recovery module | implemented |
+| 6.4 | Desktop-owned CLI command on PATH (POSIX shim, Windows Path, ACL policy) | Tauri CLI-command installer | implemented |
+| 6.5 | Desktop updater (signed, supervised restart, badge) | Tauri updater + release signing | implemented |
+| 6.6 | macOS menu-bar companion + WidgetKit widget (usage/quota timeline) | Swift companion app + widget | implemented |
+| 6.7 | Native helpers: ACP host, child-process runner, protocol crate, remote-workspace helper, e2e verifier | Rust helper crates, minimal scope | implemented |
+| 6.8 | Installers: macOS .dmg, Windows .msi (signed), Linux .AppImage/.deb | Tauri bundler + signing pipeline | implemented |
 
 ## 7. Config, storage, credentials, security
 
@@ -334,6 +334,17 @@ Urmate Rust module layout. File counts are inventory scale, not a target.
 | Package manifest + lockfile + TS config | 3 | Cargo workspace + dashboard package.json | scaffold |
 
 ---
+
+
+## 13. MuseAI built-in provider (new top feature)
+
+| # | Feature | Urmate implementation | Status |
+|---|---|---|---|
+| 13.1 | MuseAI single-file API embedded (chat/image/video/TTS, OpenAI+Anthropic+Responses, tool calls) | `museai/museai_api.py`, gateway-managed sidecar | implemented |
+| 13.2 | Cookie sync via Chrome extension with password | `extension/` + `POST /api/museai/cookie-sync`, 0600 config | implemented |
+| 13.3 | Voice picker 1,298 voices, chat/image/video/call dashboard | `dashboard/src/pages/MuseAI.svelte`, featured first | implemented |
+| 13.4 | Chat page matching design mockups (sidebar, bubbles, model selector, streaming, tool calls) | `dashboard/src/pages/Playground.svelte`, `design/chat-design-*.webp` | implemented |
+| 13.5 | Provider/model Testing page (status, connection test, latency, ping results) | `dashboard/src/pages/Testing.svelte`, `design/testing-design.webp` | implemented |
 
 ## Roadmap (phased, by user value)
 

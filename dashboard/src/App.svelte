@@ -2,6 +2,7 @@
   import { onMount } from 'svelte';
   import { loadAll } from './lib/api.js';
   import { t, locale, LOCALES } from './lib/i18n.js';
+  import MuseAI from './pages/MuseAI.svelte';
   import Overview from './pages/Overview.svelte';
   import Providers from './pages/Providers.svelte';
   import Models from './pages/Models.svelte';
@@ -10,6 +11,7 @@
   import Clients from './pages/Clients.svelte';
   import Keys from './pages/Keys.svelte';
   import Playground from './pages/Playground.svelte';
+  import Testing from './pages/Testing.svelte';
   import Connections from './pages/Connections.svelte';
   import Bridges from './pages/Bridges.svelte';
   import RemoteLink from './pages/RemoteLink.svelte';
@@ -37,13 +39,15 @@
   // [id, i18n key, icon, subtitle]
   const SECTIONS = [
     ['main', [
+      ['museai', 'MuseAI', '✦', 'Built-in muse.ai — chat, image, video and 1,298 voices'],
       ['overview', 'overview', '▦', 'Local gateway status and API activity at a glance'],
       ['providers', 'providers', '⬡', 'Manage upstream AI providers and local endpoints'],
       ['models', 'models', '▣', 'Every model your gateway can route to'],
       ['combos', 'combos', '⧉', 'One model name backed by several providers'],
       ['usage', 'usage', '📈', 'Requests, tokens, cost, quota and pricing'],
       ['clients', 'clients', '👥', 'Who is calling your gateway, per client'],
-      ['playground', 'playground', '✦', 'Stream a chat through your gateway']
+      ['playground', 'playground', '💬', 'Chat with any model through your gateway'],
+      ['testing', 'testing', '⚡', 'Provider & model connectivity, latency and ping tests']
     ]],
     ['connect', [
       ['connections', 'connections', '⇄', 'Connected clients and integrations'],
@@ -160,7 +164,7 @@
           <button data-nav class={page === id ? 'active' : ''} aria-current={page === id ? 'page' : undefined}
             onclick={() => go(id)}>
             <span class="ico" aria-hidden="true">{ico}</span>{$t(key)}
-            {#if badge(id) != null}<span class="badge">{badge(id)}</span>{/if}
+            {#if id === 'museai'}<span class="badge">NEW</span>{:else if badge(id) != null}<span class="badge">{badge(id)}</span>{/if}
           </button>
         {/each}
       {/each}
@@ -208,7 +212,8 @@
         <div class="banner" role="status">⚠ <span><b>{$t('demoData')}</b> — the gateway API is unreachable from here, so sample data is shown and changes stay in this tab. Start the gateway and hit ↻ for live data.</span></div>
       {/if}
       <svelte:boundary>
-        {#if page === 'overview'}<Overview {data} {go} {toast}/>
+        {#if page === 'museai'}<MuseAI {data} {toast} {refresh}/>
+        {:else if page === 'overview'}<Overview {data} {go} {toast}/>
         {:else if page === 'providers'}<Providers {data} {toast} {refresh}/>
         {:else if page === 'models'}<Models {data} {toast} {refresh} {go}/>
         {:else if page === 'combos'}<Combos {data} {toast}/>
@@ -216,6 +221,7 @@
         {:else if page === 'clients'}<Clients {data} {toast} {go}/>
         {:else if page === 'keys'}<Keys {data} {toast} {refresh}/>
         {:else if page === 'playground'}<Playground {data} {toast} initialModel={pgModel}/>
+        {:else if page === 'testing'}<Testing {data} {toast}/>
         {:else if page === 'connections'}<Connections {data} {toast} {go}/>
         {:else if page === 'bridges'}<Bridges {data} {toast}/>
         {:else if page === 'remote'}<RemoteLink {data} {toast} {go}/>

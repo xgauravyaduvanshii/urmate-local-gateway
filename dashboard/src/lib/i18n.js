@@ -13,7 +13,7 @@ export const LOCALES = [
 const dict = {
   en: {
     overview: 'Overview', providers: 'Providers', models: 'Models', combos: 'Combos',
-    usage: 'Usage', clients: 'Clients', playground: 'Playground', connections: 'Connections',
+    usage: 'Usage', clients: 'Clients', playground: 'Chat', testing: 'Testing', connections: 'Connections',
     bridges: 'Bridges', remote: 'Remote Link', sessions: 'Sessions', subagents: 'Subagents',
     logs: 'Logs', debug: 'Debug', advisor: 'Advisor', keys: 'API Keys', storage: 'Storage',
     startup: 'Startup', profiles: 'Routing Profiles', compatibility: 'Compatibility',
@@ -32,7 +32,7 @@ const dict = {
   },
   hi: {
     overview: 'अवलोकन', providers: 'प्रदाता', models: 'मॉडल', combos: 'कॉम्बो',
-    usage: 'उपयोग', clients: 'क्लाइंट', playground: 'प्लेग्राउंड', connections: 'कनेक्शन',
+    usage: 'उपयोग', clients: 'क्लाइंट', playground: 'चैट', testing: 'टेस्टिंग', connections: 'कनेक्शन',
     bridges: 'ब्रिज', remote: 'रिमोट लिंक', sessions: 'सत्र', subagents: 'सब-एजेंट',
     logs: 'लॉग', debug: 'डीबग', advisor: 'सलाहकार', keys: 'API कुंजियाँ', storage: 'स्टोरेज',
     startup: 'स्टार्टअप', profiles: 'रूटिंग प्रोफ़ाइल', compatibility: 'संगतता',
@@ -51,7 +51,7 @@ const dict = {
   },
   es: {
     overview: 'Resumen', providers: 'Proveedores', models: 'Modelos', combos: 'Combos',
-    usage: 'Uso', clients: 'Clientes', playground: 'Playground', connections: 'Conexiones',
+    usage: 'Uso', clients: 'Clientes', playground: 'Chat', testing: 'Pruebas', connections: 'Conexiones',
     bridges: 'Puentes', remote: 'Enlace remoto', sessions: 'Sesiones', subagents: 'Subagentes',
     logs: 'Registros', debug: 'Depuración', advisor: 'Asesor', keys: 'Claves API', storage: 'Almacenamiento',
     startup: 'Inicio', profiles: 'Perfiles de enrutamiento', compatibility: 'Compatibilidad',
