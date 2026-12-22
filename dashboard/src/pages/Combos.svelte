@@ -62,7 +62,7 @@
   };
 </script>
 
-<div class="row" style="margin-bottom:16px">
+<div class="row" style="margin-bottom:12px">
   <span class="pill pink">{combos.length} combos</span>
   <DemoPill {demo} endpoint="/api/combos"/>
   <span class="muted small">Call a combo as <code>"model": "combo/name"</code> — members fail over automatically.</span>
@@ -88,7 +88,7 @@
               <span class="muted small">· weight {m.weight} · priority {m.priority}</span></li>
           {/each}
         </ol>
-        <div class="row" style="margin-top:14px;border-top:1px solid rgba(255,255,255,.06);padding-top:14px">
+        <div class="row" style="margin-top:10px;border-top:1px solid rgba(255,255,255,.06);padding-top:14px">
           <span class="muted small">{fmtNum(c.requests || 0)} requests routed</span>
           <span class="right row" style="gap:6px">
             <button class="btn sm" onclick={async () => toast(await copyText(`combo/${c.name}`) ? 'Combo ID copied' : 'Copy failed')}>⧉ Copy ID</button>
@@ -134,7 +134,7 @@
         <div class="switch-row" style="margin-top:10px"><div><b>Enabled</b><div class="muted small">Route traffic immediately</div></div>
           <button class="toggle {drawer.form.enabled ? 'on' : ''} right" role="switch" aria-checked={drawer.form.enabled}
             aria-label="Enabled" onclick={() => (drawer.form.enabled = !drawer.form.enabled)}></button></div>
-        <button class="btn primary" style="width:100%;padding:14px;margin-top:16px" disabled={busy === 'save'} onclick={save}>
+        <button class="btn primary" style="width:100%;padding:14px;margin-top:12px" disabled={busy === 'save'} onclick={save}>
           {busy === 'save' ? 'Saving…' : drawer.mode === 'edit' ? 'Save changes' : 'Create combo'}</button>
         <button class="btn" style="width:100%;margin-top:10px" onclick={() => (drawer = null)}>Cancel</button>
       </div>

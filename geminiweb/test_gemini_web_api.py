@@ -9,6 +9,7 @@ is stubbed out for the HTTP tests. Run with:
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import sys
@@ -47,7 +48,7 @@ class PayloadTests(unittest.TestCase):
         self.assertEqual(inner[7], 1)
         self.assertEqual(inner[10], 1)
         self.assertEqual(inner[11], 0)
-        self.assertEqual(inner[17], [[4]])  # think level for 3.6 flash
+        self.assertEqual(inner[17], [[2]])  # medium thinking (Helium alias)
         self.assertEqual(inner[18], 0)
         self.assertEqual(inner[27], 1)
         self.assertEqual(inner[30], [4])
@@ -56,7 +57,7 @@ class PayloadTests(unittest.TestCase):
         self.assertEqual(inner[59], "test-uuid")
         self.assertEqual(inner[61], [])
         self.assertEqual(inner[68], 1)
-        self.assertEqual(inner[79], 1)  # mode for 3.6 flash
+        self.assertEqual(inner[79], 1)  # mode for Helium
 
     def test_inner_payload_refs_and_uuid_default(self):
         spec = api.resolve_model("gemini-auto")
@@ -168,31 +169,72 @@ class SapisidHashTests(unittest.TestCase):
 class ModelTests(unittest.TestCase):
     def test_model_table(self):
         expected = {
-            "gemini-3.6-flash": (1, 4),
-            "gemini-3.5-flash-thinking": (2, 0),
-            "gemini-3.1-pro": (3, 0),
-            "gemini-auto": (4, 0),
-            "gemini-flash-lite": (6, 0),
+            "gemini-auto": (4, 2, False),
+            "gemini-helium": (1, 2, False),
+            "gemini-neon": (2, 4, True),
+            "gemini-carbon": (3, 4, True),
         }
         self.assertEqual(set(api.MODELS), set(expected))
-        for model_id, (mode, think) in expected.items():
+        for model_id, (mode, think, locked) in expected.items():
             spec = api.resolve_model(model_id)
-            self.assertEqual((spec.mode, spec.think), (mode, think), model_id)
+            self.assertEqual((spec.mode, spec.think, spec.locked),
+                             (mode, think, locked), model_id)
+        self.assertEqual(api.MODELS["gemini-helium"].display_name, "Helium")
+        self.assertIn("Everyday", api.MODELS["gemini-helium"].description
+                      + api.MODELS["gemini-helium"].plan_badge)
+        self.assertIn("locked", api.MODELS["gemini-neon"].plan_badge)
+        self.assertIn("locked", api.MODELS["gemini-carbon"].plan_badge)
 
-    def test_think_suffix_overrides(self):
-        spec = api.resolve_model("gemini-3.6-flash@think=0")
-        self.assertEqual((spec.id, spec.mode, spec.think),
-                         ("gemini-3.6-flash", 1, 0))
-        spec = api.resolve_model("gemini-flash-lite@think=7")
-        self.assertEqual((spec.mode, spec.think), (6, 7))
+    def test_legacy_aliases_resolve_to_current_models(self):
+        aliases = {
+            "gemini-3.6-flash": "gemini-helium",
+            "gemini-flash-lite": "gemini-helium",
+            "gemini-3.5-flash-thinking": "gemini-neon",
+            "gemini-3.1-pro": "gemini-carbon",
+            "gemini-auto": "gemini-auto",
+        }
+        for alias, canonical in aliases.items():
+            self.assertEqual(api.resolve_model(alias).id, canonical, alias)
+
+    def test_thinking_levels(self):
+        self.assertEqual(api.THINKING_LEVELS,
+                         {"low": 0, "medium": 2, "high": 4})
+        for name, value in api.THINKING_LEVELS.items():
+            spec = api.resolve_model(f"gemini-helium@think={name}")
+            self.assertEqual(spec.think, value, name)
+            self.assertEqual(spec.thinking_level, name)
+        # Numeric suffix and effort argument keep working; suffix wins.
+        self.assertEqual(api.resolve_model("gemini-helium@think=7").think, 7)
+        self.assertEqual(
+            api.resolve_model("gemini-helium", effort="high").think, 4)
+        self.assertEqual(
+            api.resolve_model("gemini-helium@think=low",
+                              effort="high").think, 0)
+        self.assertEqual(api.extract_thinking_level(
+            {"reasoning_effort": "low"}), 0)
+        self.assertEqual(api.extract_thinking_level(
+            {"reasoning": {"effort": "medium"}}), 2)
+        self.assertEqual(api.extract_thinking_level(
+            {"thinking": {"type": "enabled", "budget_tokens": 16000}}), 4)
+        self.assertEqual(api.extract_thinking_level(
+            {"thinking": {"type": "disabled"}}), 0)
+        self.assertIsNone(api.extract_thinking_level({}))
 
     def test_default_and_unknown_model(self):
-        self.assertEqual(api.resolve_model(None).id, "gemini-3.6-flash")
-        self.assertEqual(api.resolve_model("").id, "gemini-3.6-flash")
+        self.assertEqual(api.resolve_model(None).id, "gemini-auto")
+        self.assertEqual(api.resolve_model("").id, "gemini-auto")
+        self.assertEqual(api.DEFAULT_MODEL, "gemini-auto")
         with self.assertRaises(api.InvalidRequestError):
             api.resolve_model("gemini-unknown")
         with self.assertRaises(api.InvalidRequestError):
-            api.resolve_model("gemini-3.1-pro@think=high")
+            api.resolve_model("gemini-carbon@think=bogus")
+
+    def test_model_metadata(self):
+        meta = api.model_metadata(api.MODELS["gemini-neon"])
+        self.assertEqual(meta["id"], "gemini-neon")
+        self.assertTrue(meta["locked"])
+        self.assertEqual(meta["thinking_levels"], ["low", "medium", "high"])
+        self.assertIn("gemini-3.5-flash-thinking", meta["aliases"])
 
 
 class ToolTests(unittest.TestCase):
@@ -386,14 +428,20 @@ class HttpTests(unittest.TestCase):
     def test_health_and_models_without_cookie(self):
         status, body = self.request("GET", "/health")
         self.assertEqual(status, 200)
-        self.assertEqual(json.loads(body), {
-            "ok": True, "cookie_configured": False,
-            "xsrf_configured": False})
+        health = json.loads(body)
+        self.assertEqual(health["ok"], True)
+        self.assertEqual(health["cookie_configured"], False)
+        self.assertEqual(health["xsrf_configured"], False)
+        self.assertEqual(health["default_model"], "gemini-auto")
+        self.assertEqual(health["models"], list(api.MODELS))
 
         status, body = self.request("GET", "/v1/models")
         self.assertEqual(status, 200)
-        ids = [m["id"] for m in json.loads(body)["data"]]
-        self.assertEqual(ids, list(api.MODELS))
+        entries = json.loads(body)["data"]
+        self.assertEqual([m["id"] for m in entries], list(api.MODELS))
+        neon = next(m for m in entries if m["id"] == "gemini-neon")
+        self.assertTrue(neon["locked"])
+        self.assertEqual(neon["thinking_levels"], ["low", "medium", "high"])
 
     def test_no_cookie_returns_clear_401(self):
         for path, payload in (
@@ -413,12 +461,12 @@ class HttpTests(unittest.TestCase):
     def test_chat_completion(self):
         self.configure_cookie()
         status, body = self.request("POST", "/v1/chat/completions", {
-            "model": "gemini-3.1-pro@think=2",
+            "model": "gemini-3.1-pro", "reasoning_effort": "medium",
             "messages": [{"role": "user", "content": "Hi"}],
         })
         self.assertEqual(status, 200)
         data = json.loads(body)
-        self.assertEqual(data["model"], "gemini-3.1-pro")
+        self.assertEqual(data["model"], "gemini-carbon")  # alias resolved
         self.assertEqual(data["choices"][0]["message"]["content"],
                          "Hello from Gemini")
         self.assertEqual(data["choices"][0]["finish_reason"], "stop")
@@ -523,6 +571,107 @@ class HttpTests(unittest.TestCase):
 
         status, _body = self.request("GET", "/v1/nope")
         self.assertEqual(status, 404)
+
+
+class SessionRefreshTests(unittest.TestCase):
+    """401/403 -> refresh XSRF/bl from the app page -> retry once."""
+
+    BOOTSTRAP = ('<script>window.WIZ_global_data = '
+                 '{"SNlM0e":"fresh-xsrf","cfb2h":"fresh-bl"};</script>')
+
+    class FakeResponse:
+        def __init__(self, body):
+            self._body = body if isinstance(body, bytes) else body.encode()
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            pass
+        def read(self):
+            return self._body
+
+    def make_client(self, outcomes, **config_kwargs):
+        calls = []
+
+        def opener(request, timeout=None):
+            calls.append(request)
+            outcome = outcomes[len(calls) - 1]
+            if isinstance(outcome, int):  # HTTP error status
+                raise urllib.error.HTTPError(
+                    request.full_url, outcome, "error", {},
+                    io.BytesIO(b"raw-upstream-secret-body"))
+            return self.FakeResponse(outcome)
+
+        config = api.Config(cookie="SAPISID=fake; SID=fake",
+                            xsrf_token="stale-xsrf", gemini_bl="stale-bl",
+                            **config_kwargs)
+        return api.GeminiWebClient(config, opener=opener), calls
+
+    def test_extract_bootstrap_tokens(self):
+        self.assertEqual(api.extract_bootstrap_tokens(self.BOOTSTRAP),
+                         ("fresh-xsrf", "fresh-bl"))
+        self.assertEqual(api.extract_bootstrap_tokens("<html></html>"),
+                         ("", ""))
+
+    def test_401_refreshes_tokens_and_retries_once(self):
+        client, calls = self.make_client(
+            [401, self.BOOTSTRAP, make_frame(["Recovered answer"])])
+        answer = client.generate("Hi", api.resolve_model("gemini-helium"))
+        self.assertEqual(answer, "Recovered answer")
+        self.assertEqual([c.get_method() for c in calls],
+                         ["POST", "GET", "POST"])
+        self.assertIn("/app", calls[1].full_url)
+        retry_form = urllib.parse.parse_qs(calls[2].data.decode())
+        self.assertEqual(retry_form["at"], ["fresh-xsrf"])
+        retry_query = urllib.parse.parse_qs(
+            urllib.parse.urlparse(calls[2].full_url).query)
+        self.assertEqual(retry_query["bl"], ["fresh-bl"])
+        # Cookie is unchanged and never appears in any message.
+        self.assertEqual(calls[2].headers.get("Cookie"),
+                         "SAPISID=fake; SID=fake")
+
+    def test_second_401_gives_resync_hint_without_raw_body(self):
+        client, calls = self.make_client([403, self.BOOTSTRAP, 401])
+        with self.assertRaises(api.SessionExpiredError) as ctx:
+            client.generate("Hi", api.resolve_model("gemini-auto"))
+        self.assertEqual(ctx.exception.status, 401)
+        self.assertEqual(ctx.exception.code, "session_expired")
+        self.assertIn("Re-sync", ctx.exception.message)
+        self.assertIn("extension", ctx.exception.message)
+        self.assertNotIn("raw-upstream-secret-body", ctx.exception.message)
+        self.assertNotIn("stale-xsrf", ctx.exception.message)
+        self.assertEqual(len(calls), 3)  # exactly one retry
+
+    def test_refresh_without_tokens_does_not_retry(self):
+        client, calls = self.make_client([401, "<html>sign in</html>"])
+        with self.assertRaises(api.SessionExpiredError):
+            client.generate("Hi", api.resolve_model("gemini-auto"))
+        self.assertEqual(len(calls), 2)
+
+    def test_missing_tokens_are_fetched_before_first_request(self):
+        calls = []
+        outcomes = [self.BOOTSTRAP, make_frame(["First try"])]
+
+        def opener(request, timeout=None):
+            calls.append(request)
+            return self.FakeResponse(outcomes[len(calls) - 1])
+
+        client = api.GeminiWebClient(
+            api.Config(cookie="SAPISID=fake; SID=fake"), opener=opener)
+        self.assertEqual(
+            client.generate("Hi", api.resolve_model("gemini-auto")),
+            "First try")
+        self.assertEqual([c.get_method() for c in calls], ["GET", "POST"])
+        form = urllib.parse.parse_qs(calls[1].data.decode())
+        self.assertEqual(form["at"], ["fresh-xsrf"])
+
+    def test_other_http_errors_are_not_retried_or_dumped(self):
+        client, calls = self.make_client([500])
+        with self.assertRaises(api.UpstreamError) as ctx:
+            client.generate("Hi", api.resolve_model("gemini-auto"))
+        self.assertEqual(ctx.exception.status, 502)
+        self.assertIn("HTTP 500", ctx.exception.message)
+        self.assertNotIn("raw-upstream-secret-body", ctx.exception.message)
+        self.assertEqual(len(calls), 1)
 
 
 if __name__ == "__main__":

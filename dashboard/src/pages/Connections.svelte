@@ -34,7 +34,7 @@
     : `OPENAI_BASE_URL=${origin}/v1\nOPENAI_API_KEY=<gateway key>`;
 </script>
 
-<div class="row" style="margin-bottom:16px">
+<div class="row" style="margin-bottom:12px">
   <div class="tabs" role="tablist" aria-label="Connections or integrations">
     <button role="tab" aria-selected={tab === 'connections'} class={tab === 'connections' ? 'active' : ''}
       onclick={() => (tab = 'connections')}>Connections {connections.length}</button>
@@ -59,14 +59,14 @@
             <span class="pill {c.blocked ? 'pink' : c.status === 'connected' ? '' : 'grey'} right">
               {c.blocked ? '⦸ Blocked' : c.status === 'connected' ? '● Connected' : '○ Idle'}</span>
           </div>
-          <div class="row small muted" style="margin-top:14px">
+          <div class="row small muted" style="margin-top:10px">
             <span>{fmtNum(c.requests)} requests</span><span>{fmtCompact(c.totalTokens)} tokens</span>
             <span>{fmtNum(c.errors || 0)} errors</span><span class="right">last seen {fmtRelative(c.lastSeen)}</span>
           </div>
           <div class="urlbox" style="margin-top:12px"><code>{snippet(c).split('\n')[0]}</code>
             <button class="iconbtn right" aria-label="Copy config for {c.name}"
               onclick={async () => toast(await copyText(snippet(c)) ? 'Config copied' : 'Copy failed')}>⧉</button></div>
-          <div class="row" style="margin-top:14px">
+          <div class="row" style="margin-top:10px">
             <button class="btn sm" onclick={() => go('clients')}>Client detail →</button>
             <button class="btn sm {c.blocked ? '' : 'danger'} right" onclick={() => toggleBlock(c)}>
               {c.blocked ? 'Unblock' : 'Block'}</button>

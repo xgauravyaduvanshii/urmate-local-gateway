@@ -177,7 +177,7 @@
   });
 </script>
 
-<div class="row" style="margin-bottom:16px">
+<div class="row" style="margin-bottom:12px">
   <p class="muted" style="margin:0">Check connectivity, latency and health across all configured providers and models.</p>
   <span class="right row" style="gap:10px">
     <div class="search" style="width:270px"><input placeholder="Search providers or models…" aria-label="Search providers or models" bind:value={query}/></div>
@@ -189,7 +189,7 @@
   </span>
 </div>
 
-<div class="grid g4" style="margin-bottom:18px">
+<div class="grid g4" style="margin-bottom:12px">
   <div class="card stat"><div class="lbl">Providers Online <span class="dot"></span></div>
     <div class="val">{onlineCount} <small>/ {providers.length}</small></div>
     <p class="muted small" style="margin:4px 0 0">{providers.length ? Math.round((onlineCount / providers.length) * 1000) / 10 : 0}% of configured providers</p></div>
@@ -328,14 +328,14 @@
   .dot.red{background:var(--red);box-shadow:0 0 12px var(--red)}
   .pill.red{background:rgba(255,59,48,.16);color:#ff8a80}
   .err-text{color:#ff8a80;white-space:normal !important}
-  .latency-chart{width:100%;height:170px;margin-top:14px}
+  .latency-chart{width:100%;height:170px;margin-top:10px}
   .pct-row{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;border-top:1px solid var(--border);padding-top:14px;margin-top:6px}
   .pct-row span{display:block;color:var(--faint);font-size:11.5px;letter-spacing:.8px;font-weight:700}
   .pct-row b{font-size:19px}
   .status-ico{display:inline-grid;place-items:center;width:22px;height:22px;border-radius:50%;border:1px solid var(--border);color:var(--faint);font-size:12px;margin-right:8px;vertical-align:middle}
   .status-ico.ok{color:var(--green);border-color:rgba(52,211,153,.5);background:rgba(52,211,153,.1)}
   .status-ico.bad{color:var(--amber);border-color:rgba(251,191,36,.5);background:rgba(251,191,36,.1)}
-  .status-bar{display:flex;align-items:center;gap:22px;flex-wrap:wrap;margin-top:18px;padding:15px 20px;font-size:14px}
+  .status-bar{display:flex;align-items:center;gap:22px;flex-wrap:wrap;margin-top:12px;padding:15px 20px;font-size:14px}
   .status-bar .muted{margin-left:auto}
   @media(max-width:1180px){.testing-grid{grid-template-columns:1fr}}
 </style>

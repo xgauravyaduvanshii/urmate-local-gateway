@@ -27,7 +27,8 @@ By Gaurav Kumar Yadav · [urmate.tech](https://urmate.tech) ·
    in the same browser.
 3. Open the extension popup: gateway URL `http://127.0.0.1:20200`
    (or your tunl URL), the same sync password, **Auto sync ON**, Save.
-4. Press **Sync now** / **Sync Gemini now** / **Sync Claude now** once to
+4. Press **Sync now** / **Sync Gemini now** / **Sync ChatGPT now** /
+   **Sync Claude now** once to
    verify. After that,
    cookie changes, browser starts and installs re-sync automatically:
    - muse.ai cookie → `POST /api/museai/cookie-sync`

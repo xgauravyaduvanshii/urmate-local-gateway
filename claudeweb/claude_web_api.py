@@ -37,9 +37,123 @@ except Exception:  # pragma: no cover - depends on environment
     _curl_requests = None
 
 PORT = int(os.environ.get("CLAUDEWEB_PORT", "8769"))
-MODELS = ["claude-sonnet-4", "claude-opus-4", "claude-3-7-sonnet",
-          "claude-3-5-sonnet", "claude-3-5-haiku"]
-DEFAULT_MODEL = MODELS[0]
+
+# Current claude.ai picker. ``id`` is the gateway-facing model id;
+# ``upstream_id`` is the model string sent to claude.ai (hyphenated
+# version, best-effort — the web picker does not publish API ids, and
+# plan gating is enforced upstream). ``plan_badge`` is display metadata
+# for pickers, not an entitlement check.
+EFFORT_LEVELS = ["low", "medium", "high", "extra", "max"]
+MODEL_CATALOG = [
+    {"id": "claude-sonnet-5.6", "display_name": "Sonnet 5.6",
+     "family": "sonnet", "version": "5.6", "plan_badge": "Pro",
+     "default": True, "aliases": ["claude-sonnet-4", "claude-3-7-sonnet",
+     "claude-3.7-sonnet", "claude-3-5-sonnet", "claude-3.5-sonnet",
+     "claude-sonnet-5-6"]},
+    {"id": "claude-haiku-5.5", "display_name": "Haiku 5.5",
+     "family": "haiku", "version": "5.5", "plan_badge": "Free",
+     "aliases": ["claude-3-5-haiku", "claude-3.5-haiku",
+     "claude-haiku-5-5"]},
+    {"id": "claude-fable-5.2", "display_name": "Fable 5.2",
+     "family": "fable", "version": "5.2", "plan_badge": "Max",
+     "aliases": ["claude-fable-5-2"]},
+    {"id": "claude-fable-5.1", "display_name": "Fable 5.1",
+     "family": "fable", "version": "5.1", "plan_badge": "Max",
+     "aliases": ["claude-fable-5-1"]},
+    {"id": "claude-fable-5", "display_name": "Fable 5",
+     "family": "fable", "version": "5", "plan_badge": "Max",
+     "aliases": []},
+    {"id": "claude-opus-5.6", "display_name": "Opus 5.6",
+     "family": "opus", "version": "5.6", "plan_badge": "Max",
+     "aliases": ["claude-opus-4", "claude-opus-5-6"]},
+    {"id": "claude-opus-5.5", "display_name": "Opus 5.5",
+     "family": "opus", "version": "5.5", "plan_badge": "Max",
+     "aliases": ["claude-opus-5-5"]},
+    {"id": "claude-opus-5", "display_name": "Opus 5",
+     "family": "opus", "version": "5", "plan_badge": "Max",
+     "aliases": []},
+    {"id": "claude-opus-4.8", "display_name": "Opus 4.8",
+     "family": "opus", "version": "4.8", "plan_badge": "Max",
+     "aliases": ["claude-opus-4-8"]},
+    {"id": "claude-opus-4.7", "display_name": "Opus 4.7",
+     "family": "opus", "version": "4.7", "plan_badge": "Max",
+     "aliases": ["claude-opus-4-7"]},
+    {"id": "claude-opus-4.6", "display_name": "Opus 4.6",
+     "family": "opus", "version": "4.6", "plan_badge": "Pro",
+     "aliases": ["claude-opus-4-6"]},
+    {"id": "claude-opus-3", "display_name": "Opus 3",
+     "family": "opus", "version": "3", "plan_badge": "Pro",
+     "aliases": ["claude-3-opus"]},
+]
+for _spec in MODEL_CATALOG:
+    _spec.setdefault("default", False)
+    _spec["upstream_id"] = _spec["id"].replace(".", "-")
+    _spec["effort_levels"] = list(EFFORT_LEVELS)
+MODELS = [spec["id"] for spec in MODEL_CATALOG]
+DEFAULT_MODEL = MODELS[0]  # claude-sonnet-5.6
+MODEL_ALIASES = {alias: spec["id"] for spec in MODEL_CATALOG
+                 for alias in spec["aliases"]}
+_SPECS = {spec["id"]: spec for spec in MODEL_CATALOG}
+
+def normalize_effort(value):
+    """Canonical effort level name, or '' when unset/unknown."""
+    text = str(value or "").strip().lower()
+    if text in EFFORT_LEVELS:
+        return text
+    return {"minimal": "low", "none": "low", "xhigh": "extra",
+            "extra-high": "extra", "maximum": "max"}.get(text, "")
+
+def extract_effort(payload):
+    """Effort from reasoning_effort / reasoning.effort / effort /
+    output_config.effort / thinking budget, in that order."""
+    if not isinstance(payload, dict):
+        return ""
+    for key in ("reasoning_effort", "effort"):
+        effort = normalize_effort(payload.get(key))
+        if effort:
+            return effort
+    for key in ("reasoning", "output_config"):
+        nested = payload.get(key)
+        if isinstance(nested, dict):
+            effort = normalize_effort(nested.get("effort"))
+            if effort:
+                return effort
+    thinking = payload.get("thinking")
+    if isinstance(thinking, dict):
+        if thinking.get("type") == "disabled":
+            return "low"
+        budget = thinking.get("budget_tokens")
+        if isinstance(budget, (int, float)):
+            return ("low" if budget <= 2048 else "medium" if budget <= 8192
+                    else "high" if budget <= 32768 else "extra")
+    return ""
+
+def resolve_model(model_id=None, effort=""):
+    """Resolve a model id/legacy alias plus optional effort.
+
+    Accepts an ``@effort=low|medium|high|extra|max`` suffix (``@think=``
+    too). Returns ``{id, upstream_id, effort, spec}``; unknown ids pass
+    through unchanged (as before) so newer upstream models still work.
+    """
+    raw = str(model_id or "").strip() or DEFAULT_MODEL
+    suffix_effort = ""
+    match = re.match(r"^(.+?)@(?:effort|think)=([a-z-]+)$", raw, re.I)
+    if match:
+        raw, suffix_effort = match.group(1), normalize_effort(match.group(2))
+    canonical = raw if raw in _SPECS else MODEL_ALIASES.get(raw, raw)
+    spec = _SPECS.get(canonical)
+    return {"id": canonical,
+            "upstream_id": spec["upstream_id"] if spec else canonical,
+            "effort": suffix_effort or normalize_effort(effort),
+            "spec": spec}
+
+def model_metadata(spec):
+    return {"id": spec["id"], "object": "model", "owned_by": "claudeweb",
+            "display_name": spec["display_name"], "family": spec["family"],
+            "version": spec["version"], "plan_badge": spec["plan_badge"],
+            "default": spec["default"],
+            "effort_levels": spec["effort_levels"],
+            "aliases": list(spec["aliases"])}
 BASE = "https://claude.ai"
 UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
@@ -221,7 +335,8 @@ class Client:
                                 "session. Sign in at claude.ai and re-sync "
                                 "cookies.", "no_organization")
         return self._org_id
-    def chat(self, model, prompt, on_delta=None):
+    def chat(self, model, prompt, on_delta=None, effort=""):
+        resolved = resolve_model(model, effort)
         org = self.org_id()
         chat_uuid = str(uuid.uuid4())
         with self._req("POST", f"/api/organizations/{org}/chat_conversations",
@@ -229,8 +344,12 @@ class Client:
             created = json.loads(r.read_all() or b"{}")
         chat_id = str(created.get("uuid") or created.get("id") or chat_uuid)
         body = {"prompt": prompt, "timezone": self.cfg["timezone"],
-                "model": model or DEFAULT_MODEL, "attachments": [],
+                "model": resolved["upstream_id"], "attachments": [],
                 "files": []}
+        if resolved["effort"]:
+            # Best-effort: only sent when explicitly requested, so the
+            # default request shape is unchanged.
+            body["effort"] = resolved["effort"]
         text = ""
         try:
             with self._req("POST",
@@ -287,22 +406,24 @@ class Handler(BaseHTTPRequestHandler):
                 "cookie_configured": bool(cfg["cookie"]),
                 "proxy_configured": bool(cfg["proxy"]),
                 "curl_cffi_available": _curl_requests is not None,
+                "default_model": DEFAULT_MODEL,
                 "models": MODELS})
         if self.path.rstrip("/") in ("/v1/models", "/models"):
             return self.send_json(200, {"object": "list", "data": [
-                {"id": m, "object": "model", "owned_by": "claudeweb"}
-                for m in MODELS]})
+                model_metadata(spec) for spec in MODEL_CATALOG]})
         return self.error_json(ApiError(404, "Not found."))
     def do_POST(self):
         try:
             body = self.body(); client = Client()
-            model = body.get("model") or DEFAULT_MODEL
+            resolved = resolve_model(body.get("model"),
+                                     extract_effort(body))
+            model, effort = resolved["id"], resolved["effort"]
             if self.path.rstrip("/") in ("/v1/chat/completions", "/chat/completions"):
                 prompt = (prompt_from_messages(body.get("messages"))
                           + tool_instruction(body.get("tools")))
                 if body.get("stream"):
-                    return self.stream_chat(client, model, prompt)
-                text = client.chat(model, prompt)
+                    return self.stream_chat(client, model, prompt, effort)
+                text = client.chat(model, prompt, effort=effort)
                 calls = parse_tool_calls(text) if body.get("tools") else None
                 msg = {"role": "assistant", "content": None if calls else text}
                 if calls: msg["tool_calls"] = calls
@@ -320,7 +441,7 @@ class Handler(BaseHTTPRequestHandler):
                     inp if isinstance(inp, list) else [])
                 if body.get("instructions"):
                     prompt = body["instructions"] + "\n" + prompt
-                text = client.chat(model, prompt + tool_instruction(body.get("tools")))
+                text = client.chat(model, prompt + tool_instruction(body.get("tools")), effort=effort)
                 calls = parse_tool_calls(text) if body.get("tools") else None
                 output = ([{"type": "function_call", "call_id": c["id"],
                             "name": c["function"]["name"],
@@ -340,7 +461,7 @@ class Handler(BaseHTTPRequestHandler):
                         system = "".join(x.get("text", "") for x in system
                                          if isinstance(x, dict))
                     prompt = str(system) + "\n" + prompt
-                text = client.chat(model, prompt + tool_instruction(body.get("tools")))
+                text = client.chat(model, prompt + tool_instruction(body.get("tools")), effort=effort)
                 calls = parse_tool_calls(text) if body.get("tools") else None
                 content = ([{"type": "tool_use", "id": c["id"],
                              "name": c["function"]["name"],
@@ -355,7 +476,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.error_json(ApiError(404, "Not found."))
         except ApiError as e: return self.error_json(e)
         except Exception as e: return self.error_json(ApiError(500, str(e)))
-    def stream_chat(self, client, model, prompt):
+    def stream_chat(self, client, model, prompt, effort=""):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Access-Control-Allow-Origin", "*")
@@ -370,7 +491,7 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.flush()
         try:
             emit({"role": "assistant"})
-            client.chat(model, prompt, on_delta=lambda d: emit({"content": d}))
+            client.chat(model, prompt, on_delta=lambda d: emit({"content": d}), effort=effort)
             emit({}, "stop")
         except ApiError as e:
             emit({"content": f"[Error: {e.message}]"}, "stop")

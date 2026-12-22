@@ -23,7 +23,7 @@
   }
 </script>
 
-<div class="row" style="margin-bottom:16px">
+<div class="row" style="margin-bottom:12px">
   <DemoPill {demo} endpoint="/api/compatibility"/>
   {#if checkedAt}<span class="muted small">Last checked {checkedAt}</span>{/if}
   <button class="btn primary right" disabled={checking} onclick={runChecks}>
@@ -32,10 +32,10 @@
 
 {#if loading || !compat}<div class="card empty">Loading…</div>
 {:else}
-  <div class="card" style="margin-bottom:18px">
+  <div class="card" style="margin-bottom:12px">
     <h3>Client × format matrix</h3>
     <p class="sub">“Translated” means the gateway converts the request/response shape for you — same models, any SDK.</p>
-    <div class="table-wrap" style="margin-top:14px">
+    <div class="table-wrap" style="margin-top:10px">
       <table class="matrix">
         <thead><tr><th>Client</th>{#each compat.formats as f}<th><code>{f}</code></th>{/each}<th>Notes</th></tr></thead>
         <tbody>{#each compat.clients as c}
@@ -49,7 +49,7 @@
         {/each}</tbody>
       </table>
     </div>
-    <div class="row small muted" style="margin-top:14px;gap:16px">
+    <div class="row small muted" style="margin-top:10px;gap:16px">
       <span><span class="pill">● Full</span> native</span>
       <span><span class="pill amber">◐ Translated</span> gateway converts</span>
       <span><span class="pill amber">◔ Partial</span> most features</span>
@@ -75,7 +75,7 @@
           </div>
         {/each}
       </div>
-      <button class="btn sm" style="margin-top:14px" onclick={() => go('bridges')}>Get connection snippets →</button>
+      <button class="btn sm" style="margin-top:10px" onclick={() => go('bridges')}>Get connection snippets →</button>
     </div>
   </div>
 {/if}

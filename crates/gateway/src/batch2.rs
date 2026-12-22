@@ -2238,6 +2238,67 @@ pub fn update_backup_dir(gateway_home: &FsPath) -> PathBuf {
     gateway_home.join("backups")
 }
 
+/// Manual-install fallback shown whenever an in-place update cannot
+/// write the install location (e.g. a per-machine Windows install under
+/// Program Files, where the gateway runs unelevated and no UAC prompt
+/// can be raised from a background process).
+pub fn manual_install_url() -> String {
+    format!("https://github.com/{UPDATE_REPO}/releases/latest")
+}
+
+fn is_install_permission_error(e: &std::io::Error) -> bool {
+    // PermissionDenied covers Unix EACCES and Windows ERROR_ACCESS_DENIED
+    // (5); 32 is Windows ERROR_SHARING_VIOLATION (running/locked exe).
+    e.kind() == std::io::ErrorKind::PermissionDenied
+        || matches!(e.raw_os_error(), Some(5) | Some(32))
+}
+
+fn install_permission_message(target: &FsPath, e: &std::io::Error) -> String {
+    format!(
+        "update install permission denied: cannot write {} ({e}).          The gateway is probably installed per-machine (e.g. Program Files)          or the running binary is locked. Close the gateway/desktop app and          either reinstall per-user (the NSIS installer needs no admin/UAC),          run the installer as administrator, or install manually: {}",
+        target.display(), manual_install_url())
+}
+
+fn map_install_error(target: &FsPath, e: std::io::Error) -> String {
+    if is_install_permission_error(&e) {
+        install_permission_message(target, &e)
+    } else {
+        e.to_string()
+    }
+}
+
+/// Move `tmp` (the new binary, staged beside `target`) into place.
+/// A plain rename over the target fails on Windows while that exe is
+/// running, so on failure rename the current binary aside first
+/// (Windows allows renaming a running exe), then rename the new one
+/// in, restoring the old binary if that fails. The aside copy is
+/// removed best-effort (a still-running old exe keeps it until exit;
+/// the backup dir already holds a rollback copy either way).
+fn swap_binary_into_place(tmp: &FsPath, target: &FsPath) -> Result<(), String> {
+    match std::fs::rename(tmp, target) {
+        Ok(()) => Ok(()),
+        Err(first) => {
+            if !target.is_file() {
+                return Err(map_install_error(target, first));
+            }
+            let aside = target.with_extension(format!("old-{}", std::process::id()));
+            let _ = std::fs::remove_file(&aside);
+            std::fs::rename(target, &aside)
+                .map_err(|e| map_install_error(target, e))?;
+            match std::fs::rename(tmp, target) {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(&aside);
+                    Ok(())
+                }
+                Err(e) => {
+                    let _ = std::fs::rename(&aside, target);
+                    Err(map_install_error(target, e))
+                }
+            }
+        }
+    }
+}
+
 /// Apply an update from a local file: back up current binary + config,
 /// then copy the new binary over `target_exe`. Returns backup dir.
 pub fn apply_update_from_file(
@@ -2264,13 +2325,13 @@ pub fn apply_update_from_file(
     }))?;
     // Copy via temp + rename so a crash mid-copy cannot truncate the binary.
     let tmp = target_exe.with_extension(format!("new-{}", std::process::id()));
-    std::fs::copy(source, &tmp).map_err(|e| e.to_string())?;
+    std::fs::copy(source, &tmp).map_err(|e| map_install_error(target_exe, e))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755));
     }
-    std::fs::rename(&tmp, target_exe).map_err(|e| e.to_string())?;
+    swap_binary_into_place(&tmp, target_exe)?;
     Ok(json!({"ok": true, "applied": source.display().to_string(),
               "target": target_exe.display().to_string(),
               "backup": backup.display().to_string(),
@@ -2287,13 +2348,13 @@ pub fn rollback_update(gateway_home: &FsPath, target_exe: &FsPath) -> Result<Val
     let binary = latest.join("ulg.bak");
     if binary.is_file() {
         let tmp = target_exe.with_extension(format!("rollback-{}", std::process::id()));
-        std::fs::copy(&binary, &tmp).map_err(|e| e.to_string())?;
+        std::fs::copy(&binary, &tmp).map_err(|e| map_install_error(target_exe, e))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755));
         }
-        std::fs::rename(&tmp, target_exe).map_err(|e| e.to_string())?;
+        swap_binary_into_place(&tmp, target_exe)?;
     }
     let config_bak = latest.join("config.json.bak");
     if config_bak.is_file() {
@@ -2595,6 +2656,7 @@ pub async fn update_check_value(state: &AppState, channel: &str)
         "os": os, "arch": arch,
         "target": update_target_triple(os, arch),
         "selfUpdateDisabled": self_update_disabled(),
+        "manualInstallUrl": manual_install_url(),
     });
     let Some(release) = fetch_release(&state.client, channel).await? else {
         let mut out = base;
@@ -2665,6 +2727,7 @@ async fn run_download_apply(state: Arc<AppState>, body: Value) {
         set_update_progress(state, json!({
             "stage": "error", "running": false, "error": msg,
             "failedStage": stage, "finishedAt": now_iso(),
+            "manualInstallUrl": manual_install_url(),
         }));
     };
     set_update_progress(&state, json!({
@@ -2810,6 +2873,7 @@ async fn run_download_apply(state: Arc<AppState>, body: Value) {
             let rolled = rollback_update(&state.home, &target);
             set_update_progress(&state, json!({
                 "stage": "error", "running": false, "failedStage": "applying",
+                "manualInstallUrl": manual_install_url(),
                 "error": format!("apply failed: {e}"),
                 "rolledBack": rolled.is_ok(),
                 "rollbackError": rolled.err(),
@@ -3607,6 +3671,18 @@ pub async fn proxy_status(State(state): State<Arc<AppState>>) -> Response {
         json_response(200, out)
     })
 }
+/// Update/rollback failure as JSON: 403 for install-permission failures
+/// (per-machine install / locked exe), with the manual-install link as
+/// a structured field the dashboard can render as a fallback button.
+fn update_error_response(message: &str) -> Response {
+    let status = if message.contains("install permission denied") { 403 } else { 400 };
+    json_response(status, json!({
+        "ok": false,
+        "error": {"message": message, "type": "update_error", "code": status},
+        "manualInstallUrl": manual_install_url(),
+    }))
+}
+
 pub async fn update_status(State(state): State<Arc<AppState>>) -> Response {
     state.with_inner(|inner| {
         let channel = inner.cfg.update.get("channel").and_then(|v| v.as_str()).unwrap_or("stable");
@@ -3624,6 +3700,7 @@ pub async fn update_status(State(state): State<Arc<AppState>>) -> Response {
             "restart": "POST /api/update/restart",
             "apply": "POST /api/update/apply {path: \"/local/path/to/ulg\"}",
             "rollback": "POST /api/update/rollback",
+            "manualInstallUrl": manual_install_url(),
         }))
     })
 }
@@ -3638,7 +3715,7 @@ pub async fn update_apply(State(state): State<Arc<AppState>>, bytes: Bytes) -> R
         .unwrap_or_else(|| PathBuf::from("ulg"));
     match apply_update_from_file(&state.home, &PathBuf::from(expand_env_refs(path)), &target) {
         Ok(v) => json_response(200, v),
-        Err(e) => error_response(400, &e),
+        Err(e) => update_error_response(&e),
     }
 }
 pub async fn update_rollback(State(state): State<Arc<AppState>>, bytes: Bytes) -> Response {
@@ -3648,7 +3725,7 @@ pub async fn update_rollback(State(state): State<Arc<AppState>>, bytes: Bytes) -
         .unwrap_or_else(|| PathBuf::from("ulg"));
     match rollback_update(&state.home, &target) {
         Ok(v) => json_response(200, v),
-        Err(e) => error_response(400, &e),
+        Err(e) => update_error_response(&e),
     }
 }
 pub async fn set_update_channel(State(state): State<Arc<AppState>>, bytes: Bytes) -> Response {
@@ -3750,6 +3827,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[test]
+    fn update_install_permission_message_has_manual_fallback() {
+        let err = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
+        assert!(is_install_permission_error(&err));
+        let msg = install_permission_message(FsPath::new("/opt/ulg"), &err);
+        assert!(msg.contains("install permission denied"), "{msg}");
+        assert!(msg.contains(&manual_install_url()), "{msg}");
+        assert!(manual_install_url().ends_with("/releases/latest"));
+        // Swap over an existing target leaves the new binary in place
+        // and no aside copy behind.
+        let root = std::env::temp_dir().join(format!("ulg-swap-{}", random_hex(6)));
+        std::fs::create_dir_all(&root).unwrap();
+        let target = root.join("ulg");
+        let tmp = root.join("ulg.new-1");
+        std::fs::write(&target, "old").unwrap();
+        std::fs::write(&tmp, "new").unwrap();
+        swap_binary_into_place(&tmp, &target).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "new");
+        let _ = std::fs::remove_dir_all(&root);
+    }
     #[test]
     fn update_version_compare() {
         assert!(version_gt("v0.3.0", "0.1.0"));

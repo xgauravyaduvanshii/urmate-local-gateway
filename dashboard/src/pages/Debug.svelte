@@ -51,7 +51,7 @@
   }
 </script>
 
-<div class="row" style="margin-bottom:16px">
+<div class="row" style="margin-bottom:12px">
   <span class="pill pink">Diagnostics</span>
   <DemoPill {demo} endpoint="/api/system/memory"/>
   <button class="btn sm right" onclick={exportDiagnostics}>⬇ Export diagnostics</button>
@@ -59,7 +59,7 @@
 
 {#if loading}<div class="card empty">Loading…</div>
 {:else}
-  <div class="grid g4" style="margin-bottom:18px">
+  <div class="grid g4" style="margin-bottom:12px">
     <div class="card stat"><div class="ico">▦</div><div class="lbl">Gateway RSS</div>
       <div class="val" style="font-size:30px">{fmtBytes(mem?.rssBytes)}</div>
       <span class="muted small">heap {fmtBytes(mem?.heapUsedBytes)} / {fmtBytes(mem?.heapTotalBytes)} ({fmtPct(heapPct)})</span>
@@ -76,10 +76,10 @@
       <span class="muted small">{data.overview.successRate}% success · {fmtNum(data.overview.requests)} requests</span></div>
   </div>
 
-  <div class="grid g2" style="margin-bottom:18px">
+  <div class="grid g2" style="margin-bottom:12px">
     <form class="card" onsubmit={send}>
       <h3>API explorer</h3><p class="sub">Call any management endpoint on this gateway.</p>
-      <div class="row" style="margin-top:16px;flex-wrap:nowrap">
+      <div class="row" style="margin-top:12px;flex-wrap:nowrap">
         <select style="width:110px;flex:none" bind:value={method} aria-label="HTTP method">
           {#each ['GET', 'POST', 'PUT', 'DELETE'] as m}<option value={m}>{m}</option>{/each}</select>
         <input bind:value={path} aria-label="Path" placeholder="/api/status" class="mono"/>
@@ -94,7 +94,7 @@
         <div class="field" style="margin-top:12px"><label for="dbg-body">JSON body</label>
           <textarea id="dbg-body" rows="4" class="mono" placeholder={'{ }'} bind:value={body}></textarea></div>
       {/if}
-      {#if response}<pre class="snippet" style="margin-top:14px;max-height:320px" role="status">{response}</pre>{/if}
+      {#if response}<pre class="snippet" style="margin-top:10px;max-height:320px" role="status">{response}</pre>{/if}
     </form>
 
     <div style="display:flex;flex-direction:column;gap:18px">

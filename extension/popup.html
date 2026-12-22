@@ -38,7 +38,7 @@
         <h2>Auto Cookie Sync</h2>
         <span id="syncBadge" class="badge off">● OFF</span>
       </div>
-      <p class="sub">Use your gateway URL (default http://127.0.0.1:20200) and the sync password set on the gateway. With auto-sync ON, muse.ai and Google/Gemini cookie changes are sent to your gateway automatically. Sync will not work without the password.</p>
+      <p class="sub">Use your gateway URL (default http://127.0.0.1:20200) and the sync password set on the gateway. With auto-sync ON, muse.ai, Google/Gemini, chatgpt.com and claude.ai cookie changes are sent to your gateway automatically. Sync will not work without the password.</p>
       <label class="field-label" for="projectUrl">Gateway URL</label>
       <div class="field"><span class="field-icon">🔗</span>
         <input id="projectUrl" type="text" placeholder="http://127.0.0.1:20200">
@@ -78,6 +78,21 @@
       <div class="sync-foot">
         <div id="geminiSyncStatus" class="sync-status"></div>
         <div id="geminiCookieCount" class="cookie-count"></div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <span class="card-icon">✦</span>
+        <h2>ChatGPT Web Sync</h2>
+        <span id="chatgptBadge" class="badge off">● OFF</span>
+      </div>
+      <p class="sub">Syncs your chatgpt.com cookies to <code>POST /api/chatgptweb/cookie-sync</code> on the same gateway URL + password above, under the same auto-sync toggle. Values are never shown here — counts only.</p>
+      <button id="openChatGptBtn" class="btn outline">↗ Open chatgpt.com</button>
+      <button id="syncChatGptBtn" class="btn gradient">✦ Sync ChatGPT now</button>
+      <div class="sync-foot">
+        <div id="chatgptSyncStatus" class="sync-status"></div>
+        <div id="chatgptCookieCount" class="cookie-count"></div>
       </div>
     </section>
 
@@ -141,7 +156,7 @@
 
   <footer>
     <a class="madeby" href="https://github.com/xgauravyaduvanshii" target="_blank" rel="noopener noreferrer">Made by xgauravyaduvanshii</a>
-    <span class="ver">v3.3.0 · urmate.tech</span>
+    <span class="ver">v3.4.0 · urmate.tech</span>
   </footer>
   <script src="popup.js"></script>
 </body>

@@ -32,7 +32,7 @@ from typing import Any, Iterable, Mapping, Optional, Sequence
 
 DEFAULT_PORT = 8767
 DEFAULT_HOST = "127.0.0.1"
-DEFAULT_MODEL = "gemini-3.6-flash"
+DEFAULT_MODEL = "gemini-auto"
 GEMINI_ORIGIN = "https://gemini.google.com"
 STREAM_GENERATE_PATH = (
     "/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate"
@@ -92,6 +92,31 @@ class UpstreamError(GeminiWebError):
     code = "upstream_error"
 
 
+RE_SYNC_HINT = (
+    "Re-sync your gemini.google.com session with the Urmate extension "
+    "(open gemini.google.com while signed in so the cookie, XSRF token "
+    "and build label are captured together), or refresh \"cookie\", "
+    "\"xsrf_token\" and \"gemini_bl\" in config.json, then retry."
+)
+
+
+class SessionExpiredError(GeminiWebError):
+    """Upstream rejected the session even after an XSRF/bl refresh."""
+
+    status = 401
+    error_type = "authentication_error"
+    code = "session_expired"
+
+    def __init__(self, upstream_status: int) -> None:
+        super().__init__(
+            f"Gemini web rejected the synced session (HTTP "
+            f"{upstream_status}) even after refreshing the XSRF token "
+            f"and build label once. The cookie is most likely expired "
+            f"or belongs to a different Google account than auth_user. "
+            + RE_SYNC_HINT
+        )
+
+
 class NotFoundError(GeminiWebError):
     status = 404
     error_type = "invalid_request_error"
@@ -105,58 +130,188 @@ class NotFoundError(GeminiWebError):
 
 @dataclass(frozen=True)
 class ModelSpec:
-    """A Gemini web model: upstream mode id plus thinking level."""
+    """A Gemini web model: upstream mode id plus thinking level.
+
+    ``mode`` is the numeric mode slot sent in the StreamGenerate payload.
+    The current web picker (Auto / Helium / Neon / Carbon) does not
+    publish mode numbers, so the slots below reuse the previously
+    observed ones as a best-effort mapping; ``locked`` models are
+    plan-gated in the web UI and may be rejected for accounts without
+    the required plan.
+    """
 
     id: str
     mode: int
     think: int = 0
     description: str = ""
+    display_name: str = ""
+    locked: bool = False
+    plan_badge: str = ""
+    aliases: tuple[str, ...] = ()
 
+    @property
+    def thinking_level(self) -> str:
+        for name, value in THINKING_LEVELS.items():
+            if value == self.think:
+                return name
+        return "custom"
+
+
+# Thinking levels offered by the web picker, mapped onto the numeric
+# ``think`` slot of the StreamGenerate payload. ``high`` keeps the value
+# the previous Flash default used.
+THINKING_LEVELS: dict[str, int] = {"low": 0, "medium": 2, "high": 4}
 
 MODELS: dict[str, ModelSpec] = {
     spec.id: spec
     for spec in (
-        ModelSpec("gemini-3.6-flash", mode=1, think=4,
-                  description="Gemini 3.6 Flash (web)"),
-        ModelSpec("gemini-3.5-flash-thinking", mode=2, think=0,
-                  description="Gemini 3.5 Flash Thinking (web)"),
-        ModelSpec("gemini-3.1-pro", mode=3, think=0,
-                  description="Gemini 3.1 Pro (web)"),
-        ModelSpec("gemini-auto", mode=4, think=0,
-                  description="Gemini Auto (web)"),
-        ModelSpec("gemini-flash-lite", mode=6, think=0,
-                  description="Gemini Flash-Lite (web)"),
+        ModelSpec("gemini-auto", mode=4, think=THINKING_LEVELS["medium"],
+                  display_name="Auto",
+                  description="Gemini Auto (web) — picks the model for you",
+                  aliases=("auto",)),
+        ModelSpec("gemini-helium", mode=1, think=THINKING_LEVELS["medium"],
+                  display_name="Helium",
+                  description="Gemini Helium (web) — everyday help",
+                  plan_badge="Everyday help",
+                  aliases=("helium", "gemini-3.6-flash",
+                           "gemini-flash", "gemini-flash-lite")),
+        ModelSpec("gemini-neon", mode=2, think=THINKING_LEVELS["high"],
+                  display_name="Neon",
+                  description="Gemini Neon (web) — deeper analysis",
+                  locked=True, plan_badge="Deeper analysis · locked",
+                  aliases=("neon", "gemini-3.5-flash-thinking",
+                           "gemini-flash-thinking")),
+        ModelSpec("gemini-carbon", mode=3, think=THINKING_LEVELS["high"],
+                  display_name="Carbon",
+                  description="Gemini Carbon (web) — code & complex tasks",
+                  locked=True, plan_badge="Code & complex · locked",
+                  aliases=("carbon", "gemini-3.1-pro", "gemini-pro")),
     )
 }
 
-_THINK_SUFFIX = re.compile(r"^(?P<base>.+?)@think=(?P<think>\d+)$")
+# Every previously published model id keeps working as an alias of the
+# current model it maps to.
+MODEL_ALIASES: dict[str, str] = {
+    alias: spec.id for spec in MODELS.values() for alias in spec.aliases
+}
+
+_THINK_SUFFIX = re.compile(
+    r"^(?P<base>.+?)@(?:think|thinking|effort)="
+    r"(?P<think>low|medium|high|\d+)$", re.IGNORECASE)
 
 
-def resolve_model(model_id: Optional[str]) -> ModelSpec:
-    """Resolve a model id, honouring an optional ``@think=N`` suffix.
+def _think_value(value: Any) -> Optional[int]:
+    """Map a thinking/effort value (name or number) to the think slot."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return int(value)
+    text = str(value).strip().lower()
+    if text in THINKING_LEVELS:
+        return THINKING_LEVELS[text]
+    if text in ("minimal", "none"):
+        return THINKING_LEVELS["low"]
+    if text in ("extra", "max", "xhigh"):
+        return THINKING_LEVELS["high"]
+    if text.isdigit():
+        return int(text)
+    return None
 
-    Examples: ``gemini-3.1-pro``, ``gemini-3.6-flash@think=0``.
+
+def extract_thinking_level(payload: Mapping[str, Any]) -> Optional[int]:
+    """Thinking level from a request payload, in any common spelling.
+
+    Honours OpenAI ``reasoning_effort`` / ``reasoning: {effort}`` and
+    Anthropic-style ``effort`` / ``thinking: {type, budget_tokens}``.
+    Returns ``None`` when the payload does not ask for a level.
+    """
+    for key in ("reasoning_effort", "effort", "thinking_level"):
+        value = _think_value(payload.get(key))
+        if value is not None:
+            return value
+    reasoning = payload.get("reasoning")
+    if isinstance(reasoning, Mapping):
+        value = _think_value(reasoning.get("effort"))
+        if value is not None:
+            return value
+    output_config = payload.get("output_config")
+    if isinstance(output_config, Mapping):
+        value = _think_value(output_config.get("effort"))
+        if value is not None:
+            return value
+    thinking = payload.get("thinking")
+    if isinstance(thinking, Mapping):
+        if thinking.get("type") == "disabled":
+            return THINKING_LEVELS["low"]
+        budget = thinking.get("budget_tokens")
+        if isinstance(budget, (int, float)) and not isinstance(budget, bool):
+            if budget <= 2048:
+                return THINKING_LEVELS["low"]
+            if budget <= 8192:
+                return THINKING_LEVELS["medium"]
+            return THINKING_LEVELS["high"]
+        if thinking.get("type") in ("enabled", "adaptive"):
+            return THINKING_LEVELS["medium"]
+    return None
+
+
+def resolve_model(model_id: Optional[str],
+                  effort: Any = None) -> ModelSpec:
+    """Resolve a model id (or legacy alias) to a current model.
+
+    Examples: ``gemini-carbon``, ``gemini-3.1-pro`` (alias of Carbon),
+    ``gemini-helium@think=high``, ``gemini-auto@think=0``. The optional
+    ``effort`` argument (a thinking-level name/number, e.g. from
+    ``reasoning_effort``) applies when no ``@think=`` suffix is present.
     A missing model id falls back to the default model.
     """
     if model_id is None or str(model_id).strip() == "":
-        return MODELS[DEFAULT_MODEL]
-    raw = str(model_id).strip()
-    think_override: Optional[int] = None
-    match = _THINK_SUFFIX.match(raw)
-    if match:
-        raw = match.group("base")
-        think_override = int(match.group("think"))
-    spec = MODELS.get(raw)
-    if spec is None:
-        known = ", ".join(MODELS)
-        raise InvalidRequestError(
-            f"Unknown model {model_id!r}. Supported models: {known}. "
-            "Append @think=N to override the thinking level."
-        )
-    if think_override is not None:
-        spec = ModelSpec(id=spec.id, mode=spec.mode, think=think_override,
-                         description=spec.description)
+        spec = MODELS[DEFAULT_MODEL]
+        think_override = _think_value(effort)
+    else:
+        raw = str(model_id).strip()
+        think_override = None
+        match = _THINK_SUFFIX.match(raw)
+        if match:
+            raw = match.group("base")
+            think_override = _think_value(match.group("think"))
+        if think_override is None:
+            think_override = _think_value(effort)
+        spec = MODELS.get(raw) or MODELS.get(MODEL_ALIASES.get(raw, ""))
+        if spec is None:
+            known = ", ".join(MODELS)
+            aliases = ", ".join(sorted(MODEL_ALIASES))
+            raise InvalidRequestError(
+                f"Unknown model {model_id!r}. Supported models: {known} "
+                f"(legacy aliases: {aliases}). Append @think=low|medium|"
+                "high to set the thinking level."
+            )
+    if think_override is not None and think_override != spec.think:
+        spec = ModelSpec(
+            id=spec.id, mode=spec.mode, think=think_override,
+            description=spec.description, display_name=spec.display_name,
+            locked=spec.locked, plan_badge=spec.plan_badge,
+            aliases=spec.aliases)
     return spec
+
+
+def model_metadata(spec: ModelSpec) -> dict[str, Any]:
+    """OpenAI-style model entry plus picker metadata."""
+    return {
+        "id": spec.id,
+        "object": "model",
+        "created": 0,
+        "owned_by": "gemini-web",
+        "display_name": spec.display_name or spec.id,
+        "description": spec.description,
+        "locked": spec.locked,
+        "plan_badge": spec.plan_badge,
+        "thinking_levels": list(THINKING_LEVELS),
+        "default_thinking_level": spec.thinking_level,
+        "aliases": list(spec.aliases),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -449,11 +604,12 @@ def parse_stream_generate_response(body: str) -> str:
     final answer.
     """
     if "BardErrorInfo" in body:
-        snippet = " ".join(body.split())[:300]
+        # Never echo the raw upstream body back to clients.
         raise UpstreamError(
-            "Gemini web returned an error (BardErrorInfo). The cookie or "
-            "XSRF token may be expired; refresh config.json and retry. "
-            f"Upstream detail: {snippet}"
+            "Gemini web returned an error (BardErrorInfo). The synced "
+            "session, XSRF token or build label may be stale, or the "
+            "selected model may be locked for this account's plan. "
+            + RE_SYNC_HINT
         )
     candidates: list[str] = []
     for line in body.splitlines():
@@ -467,55 +623,116 @@ def parse_stream_generate_response(body: str) -> str:
         candidates.extend(extract_frame_texts(frame))
     if not candidates:
         raise UpstreamError(
-            "Gemini web returned no readable answer text. The cookie or "
-            "XSRF token may be expired; refresh config.json and retry."
+            "Gemini web returned no readable answer text. The synced "
+            "session, XSRF token or build label may be stale. "
+            + RE_SYNC_HINT
         )
     return max(candidates, key=len)
+
+
+# The signed-in app page embeds fresh session tokens in its bootstrap
+# data: ``SNlM0e`` is the XSRF token sent as ``at`` and ``cfb2h`` is the
+# ``bl`` build label. Both rotate independently of the cookie, so a
+# synced pair goes stale while the cookie is still valid — the usual
+# cause of HTTP 401 from StreamGenerate.
+_BOOTSTRAP_XSRF = re.compile(r'"SNlM0e"\s*:\s*"([^"]+)"')
+_BOOTSTRAP_BL = re.compile(r'"cfb2h"\s*:\s*"([^"]+)"')
+
+
+def extract_bootstrap_tokens(html: str) -> tuple[str, str]:
+    """Return ``(xsrf_token, gemini_bl)`` from app-page HTML ('' if absent)."""
+    xsrf = _BOOTSTRAP_XSRF.search(html or "")
+    bl = _BOOTSTRAP_BL.search(html or "")
+    return (xsrf.group(1) if xsrf else "", bl.group(1) if bl else "")
 
 
 class GeminiWebClient:
     """Minimal client for the Gemini web StreamGenerate endpoint."""
 
-    def __init__(self, config: Config, timeout: float = 120.0) -> None:
+    def __init__(self, config: Config, timeout: float = 120.0,
+                 opener: Any = None) -> None:
         self.config = config
         self.timeout = timeout
+        self._opener = opener or urllib.request.urlopen
 
-    def generate(self, prompt: str, spec: ModelSpec) -> str:
-        if not self.config.cookie_configured:
-            raise CookieNotConfiguredError()
+    def _open(self, request: urllib.request.Request) -> bytes:
+        with self._opener(request, timeout=self.timeout) as response:
+            return response.read()
+
+    def refresh_session_tokens(self) -> bool:
+        """Re-read XSRF token + build label from the signed-in app page.
+
+        Updates the in-memory config only (the synced config file stays
+        owned by the gateway/extension). Returns True when at least one
+        fresh token was found. Never raises and never logs token values.
+        """
+        account_prefix = (f"/u/{self.config.auth_user}"
+                          if self.config.auth_user else "")
+        headers = build_headers(self.config)
+        headers["Accept"] = "text/html,application/xhtml+xml"
+        headers.pop("Content-Type", None)
+        request = urllib.request.Request(
+            f"{GEMINI_ORIGIN}{account_prefix}/app",
+            headers=headers, method="GET")
+        try:
+            html = self._open(request).decode("utf-8", "replace")
+        except Exception:
+            return False
+        xsrf_token, gemini_bl = extract_bootstrap_tokens(html)
+        if not xsrf_token and not gemini_bl:
+            return False
+        self.config = Config(
+            cookie=self.config.cookie,
+            xsrf_token=xsrf_token or self.config.xsrf_token,
+            gemini_bl=gemini_bl or self.config.gemini_bl,
+            auth_user=self.config.auth_user)
+        return True
+
+    def _generate_once(self, prompt: str, spec: ModelSpec) -> str:
         url = build_stream_generate_url(self.config)
         body = build_form_body(prompt, spec,
                                xsrf_token=self.config.xsrf_token)
         request = urllib.request.Request(
-            url,
-            data=body.encode("utf-8"),
-            headers=build_headers(self.config),
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(request,
-                                        timeout=self.timeout) as response:
-                raw = response.read()
-        except urllib.error.HTTPError as exc:
-            detail = ""
+            url, data=body.encode("utf-8"),
+            headers=build_headers(self.config), method="POST")
+        raw = self._open(request)
+        return parse_stream_generate_response(
+            raw.decode("utf-8", "replace"))
+
+    def generate(self, prompt: str, spec: ModelSpec) -> str:
+        if not self.config.cookie_configured:
+            raise CookieNotConfiguredError()
+        # Missing XSRF/bl (e.g. synced with no Gemini tab open): fetch
+        # fresh ones up front instead of failing the first request.
+        if not self.config.xsrf_configured or not self.config.gemini_bl:
+            self.refresh_session_tokens()
+        for attempt in (1, 2):
             try:
-                detail = exc.read().decode("utf-8", "replace")
-            except Exception:
-                detail = ""
-            detail = _redact(" ".join(detail.split())[:300], self.config)
-            message = f"Gemini web request failed with HTTP {exc.code}."
-            if detail:
-                message += f" Upstream detail: {detail}"
-            raise UpstreamError(message) from exc
-        except (urllib.error.URLError, OSError) as exc:
-            raise UpstreamError(
-                f"Could not reach Gemini web: {_redact(str(exc), self.config)}"
-            ) from exc
-        text = raw.decode("utf-8", "replace")
-        try:
-            return parse_stream_generate_response(text)
-        except UpstreamError as exc:
-            raise UpstreamError(_redact(exc.message, self.config)) from exc
+                return self._generate_once(prompt, spec)
+            except urllib.error.HTTPError as exc:
+                # Drain/close without ever surfacing the raw body.
+                try:
+                    exc.close()
+                except Exception:
+                    pass
+                if exc.code in (401, 403):
+                    # Stale XSRF/bl is the common cause: refresh both
+                    # from the app page and retry exactly once.
+                    if attempt == 1 and self.refresh_session_tokens():
+                        continue
+                    raise SessionExpiredError(exc.code) from exc
+                raise UpstreamError(
+                    f"Gemini web request failed with HTTP {exc.code}. "
+                    "Retry in a moment; if it persists, re-sync the "
+                    "session with the Urmate extension.") from exc
+            except UpstreamError as exc:
+                raise UpstreamError(
+                    _redact(exc.message, self.config)) from exc
+            except (urllib.error.URLError, OSError) as exc:
+                raise UpstreamError(
+                    "Could not reach Gemini web: "
+                    f"{_redact(str(exc), self.config)}") from exc
+        raise UpstreamError("Gemini web request failed.")  # unreachable
 
 
 def _timeout_from_env() -> float:
@@ -978,19 +1195,14 @@ class GeminiWebHandler(BaseHTTPRequestHandler):
                     "ok": True,
                     "cookie_configured": config.cookie_configured,
                     "xsrf_configured": config.xsrf_configured,
+                    "default_model": DEFAULT_MODEL,
+                    "models": list(MODELS),
                 })
             elif path == "/v1/models":
                 self._send_json(200, {
                     "object": "list",
-                    "data": [
-                        {
-                            "id": spec.id,
-                            "object": "model",
-                            "created": 0,
-                            "owned_by": "gemini-web",
-                        }
-                        for spec in MODELS.values()
-                    ],
+                    "data": [model_metadata(spec)
+                             for spec in MODELS.values()],
                 })
             elif path == "/":
                 self._send_json(200, {
@@ -1036,7 +1248,8 @@ class GeminiWebHandler(BaseHTTPRequestHandler):
 
     def _handle_chat_completions(self, payload: dict[str, Any]) -> None:
         config = self._config_or_401()
-        spec = resolve_model(payload.get("model"))
+        spec = resolve_model(payload.get("model"),
+                             effort=extract_thinking_level(payload))
         prompt = flatten_messages(payload.get("messages"))
         prompt, tools = prepare_prompt(prompt, payload)
         answer = generate_text(prompt, spec, config)
@@ -1116,7 +1329,8 @@ class GeminiWebHandler(BaseHTTPRequestHandler):
 
     def _handle_responses(self, payload: dict[str, Any]) -> None:
         config = self._config_or_401()
-        spec = resolve_model(payload.get("model"))
+        spec = resolve_model(payload.get("model"),
+                             effort=extract_thinking_level(payload))
         messages = responses_input_to_messages(payload)
         prompt = flatten_messages(messages,
                                   system=payload.get("instructions"))
@@ -1205,7 +1419,8 @@ class GeminiWebHandler(BaseHTTPRequestHandler):
 
     def _handle_messages(self, payload: dict[str, Any]) -> None:
         config = self._config_or_401()
-        spec = resolve_model(payload.get("model"))
+        spec = resolve_model(payload.get("model"),
+                             effort=extract_thinking_level(payload))
         prompt = flatten_messages(payload.get("messages"),
                                   system=payload.get("system"))
         prompt, tools = prepare_prompt(prompt, payload)

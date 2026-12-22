@@ -37,7 +37,7 @@
 <div class="grid g2">
   <div class="card">
     <h3>Gateway settings</h3><p class="sub">Saved to your local gateway config.</p>
-    <div style="margin-top:18px">
+    <div style="margin-top:12px">
       <div class="field"><label for="sdm">Default model (used when a request names none / a bare model)</label>
         <select id="sdm" bind:value={form.defaultModel}>
           <option value="">— first enabled provider —</option>
@@ -72,7 +72,7 @@
     <div class="card">
       <h3>Appearance & language</h3>
       <p class="sub">Stored in this browser only.</p>
-      <div class="grid g2" style="margin-top:16px">
+      <div class="grid g2" style="margin-top:12px">
         <div class="field"><label for="set-lang">{$t('language')}</label>
           <select id="set-lang" bind:value={$locale}>
             {#each LOCALES as [code, label]}<option value={code}>{label}</option>{/each}

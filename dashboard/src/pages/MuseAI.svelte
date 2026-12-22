@@ -281,7 +281,7 @@
   }
 </script>
 
-<div class="card" style="margin-bottom:18px;border-color:rgba(255,77,141,.45)">
+<div class="card" style="margin-bottom:12px;border-color:rgba(255,77,141,.45)">
   <div class="row">
     <div>
       <h3>✦ MuseAI <span class="pill pink">NEW · Top feature</span></h3>
@@ -294,12 +294,12 @@
   </div>
 
   {#if unreachable || data.demo}
-    <div class="banner" style="margin-top:14px" role="status">⚠ <span>The gateway API is unreachable,
+    <div class="banner" style="margin-top:10px" role="status">⚠ <span>The gateway API is unreachable,
       so MuseAI controls are unavailable here. Start the gateway and reload for live controls.</span></div>
   {:else if !status}
-    <p class="muted small" style="margin-top:14px">Loading MuseAI status…</p>
+    <p class="muted small" style="margin-top:10px">Loading MuseAI status…</p>
   {:else}
-    <div class="grid g4" style="margin-top:16px">
+    <div class="grid g4" style="margin-top:12px">
       <div><div class="muted small">Sidecar</div>
         <b>{running ? `Running · pid ${status.pid}` : 'Stopped'}</b>
         <div class="muted small mono">{status.baseUrl}</div></div>
@@ -314,7 +314,7 @@
         <div class="muted small mono" style="overflow:hidden;text-overflow:ellipsis">{selectedVoice?.name || status.voiceId}</div></div>
     </div>
 
-    <div class="row" style="margin-top:16px;flex-wrap:wrap;gap:8px">
+    <div class="row" style="margin-top:12px;flex-wrap:wrap;gap:8px">
       {#if running}
         <button class="btn" disabled={busy} onclick={stop}>{busy === 'stop' ? 'Stopping…' : '■ Stop MuseAI'}</button>
       {:else}
@@ -333,19 +333,19 @@
   {/if}
 </div>
 
-<div class="grid g2" style="margin-bottom:18px" id="museai-setup">
+<div class="grid g2" style="margin-bottom:12px" id="museai-setup">
   <div class="card">
     <h3>Cookie sync</h3>
     <p class="sub">Set a password here, install the <b>Urmate MuseAI Cookie Sync</b> extension
       (<code>extension/</code> in this repo), log in at muse.ai, and enter the same password with
       gateway URL <code>{location.origin}</code>. Your cookie then stays synced automatically —
       it is stored only in <code>~/.urmate-gateway/museai/</code> and never shown here.</p>
-    <div class="field" style="margin-top:14px"><label for="mai-pw">Sync password</label>
+    <div class="field" style="margin-top:10px"><label for="mai-pw">Sync password</label>
       <input id="mai-pw" type="password" bind:value={syncPassword} autocomplete="new-password"
         placeholder={status?.syncPasswordSet ? 'Set a new password…' : 'At least 6 characters'}/></div>
     <button class="btn primary sm" disabled={busy || syncPassword.length < 6} onclick={savePassword}>
       {busy === 'password' ? 'Saving…' : status?.syncPasswordSet ? 'Change password' : 'Set password'}</button>
-    <div class="field" style="margin-top:18px"><label for="mai-port">Sidecar port</label>
+    <div class="field" style="margin-top:12px"><label for="mai-port">Sidecar port</label>
       <input id="mai-port" type="number" min="1024" max="65535" bind:value={port}/></div>
     <button class="btn sm" disabled={busy} onclick={savePort}>Save port</button>
     <span class="muted small">Python 3 + <code>pip install cryptography</code> required.</span>
@@ -391,7 +391,7 @@
   </div>
 
   {#if tab === 'chat'}
-    <div class="chat" style="margin-top:14px">
+    <div class="chat" style="margin-top:10px">
       {#each chatMessages as m}
         <div class="msg {m.role}">
           {#each parts(m.content) as p}
@@ -412,19 +412,19 @@
     </div>
 
   {:else if tab === 'image'}
-    <div class="row" style="margin-top:14px;gap:8px">
+    <div class="row" style="margin-top:10px;gap:8px">
       <input style="flex:1" placeholder="Describe the image…" bind:value={imagePrompt}
         onkeydown={(e) => e.key === 'Enter' && generateImage()} aria-label="Image prompt"/>
       <button class="btn primary" disabled={imaging || !imagePrompt.trim()} onclick={generateImage}>
         {imaging ? 'Generating…' : 'Generate image'}</button>
     </div>
-    {#if imaging}<div class="empty" style="margin-top:14px"><div class="big">🖼</div>Generating your image — this can take a little while…</div>
+    {#if imaging}<div class="empty" style="margin-top:10px"><div class="big">🖼</div>Generating your image — this can take a little while…</div>
     {:else if imageResult}
-      <img src={imageResult} alt={imagePrompt} style="max-width:100%;border-radius:18px;margin-top:14px;display:block"/>
-    {:else}<div class="empty" style="margin-top:14px"><div class="big">🖼</div>Generated images appear here and are saved under <code>~/.urmate-gateway/museai/generated/</code>.</div>{/if}
+      <img src={imageResult} alt={imagePrompt} style="max-width:100%;border-radius:18px;margin-top:10px;display:block"/>
+    {:else}<div class="empty" style="margin-top:10px"><div class="big">🖼</div>Generated images appear here and are saved under <code>~/.urmate-gateway/museai/generated/</code>.</div>{/if}
 
   {:else if tab === 'video'}
-    <div class="row" style="margin-top:14px;gap:8px">
+    <div class="row" style="margin-top:10px;gap:8px">
       <input style="flex:1" placeholder="Describe the video…" bind:value={videoPrompt}
         onkeydown={(e) => e.key === 'Enter' && generateVideo()} aria-label="Video prompt"/>
       <button class="btn primary" disabled={videoing || !videoPrompt.trim()} onclick={generateVideo}>
@@ -433,18 +433,18 @@
     {#if videoStatus}<p class="muted small" style="margin-top:12px" role="status">{videoStatus}</p>{/if}
     {#if videoResult}
       <!-- svelte-ignore a11y_media_has_caption (generated clip, no caption track exists) -->
-      <video src={videoResult} controls style="max-width:100%;border-radius:18px;margin-top:14px;display:block"></video>
-    {:else if !videoing}<div class="empty" style="margin-top:14px"><div class="big">🎬</div>Video generation runs as an async job and can take a few minutes.</div>{/if}
+      <video src={videoResult} controls style="max-width:100%;border-radius:18px;margin-top:10px;display:block"></video>
+    {:else if !videoing}<div class="empty" style="margin-top:10px"><div class="big">🎬</div>Video generation runs as an async job and can take a few minutes.</div>{/if}
 
   {:else if tab === 'call'}
-    <p class="sub" style="margin-top:14px">Talk to MuseAI: your microphone is transcribed in the
+    <p class="sub" style="margin-top:10px">Talk to MuseAI: your microphone is transcribed in the
       browser, MuseAI replies, and the reply is spoken in the selected voice
       (<b>{selectedVoice?.name || status?.voiceId || 'default'}</b>). The loop continues until you hang up.</p>
     {#if !sttSupported}
       <div class="banner" style="margin-top:12px" role="status">⚠ <span>Speech recognition is not
         supported in this browser — open the dashboard in Chrome to use Call.</span></div>
     {/if}
-    <div class="row" style="margin-top:14px;gap:8px">
+    <div class="row" style="margin-top:10px;gap:8px">
       {#if callActive}
         <button class="btn primary" onclick={endCall}>■ Hang up</button>
         <span class="pill pink" role="status">
@@ -455,7 +455,7 @@
         {#if callLog.length}<button class="btn" onclick={() => (callLog = [])}>Clear transcript</button>{/if}
       {/if}
     </div>
-    <div class="chat" style="margin-top:14px">
+    <div class="chat" style="margin-top:10px">
       {#each callLog as m}
         <div class="msg {m.role}"><span style="white-space:pre-wrap">{m.content}</span></div>
       {:else}

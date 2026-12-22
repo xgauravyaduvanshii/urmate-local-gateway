@@ -33,7 +33,7 @@
   ];
 </script>
 
-<div class="row" style="margin-bottom:16px"><DemoPill {demo} endpoint="/api/tray"/></div>
+<div class="row" style="margin-bottom:12px"><DemoPill {demo} endpoint="/api/tray"/></div>
 
 {#if loading || !cfg}<div class="card empty">Loading…</div>
 {:else}
@@ -45,7 +45,7 @@
           <div><b>Show tray icon</b><div class="muted small">Hide it and the gateway still runs in the background</div></div>
           <button class="toggle {cfg.showIcon ? 'on' : ''} right" role="switch" aria-checked={cfg.showIcon}
             aria-label="Show tray icon" onclick={() => { cfg.showIcon = !cfg.showIcon; save(`Tray icon ${cfg.showIcon ? 'shown' : 'hidden'}`); }}></button></div>
-        <div class="grid g2" style="margin-top:16px">
+        <div class="grid g2" style="margin-top:12px">
           <div class="field"><label for="tray-style">Icon style</label>
             <select id="tray-style" bind:value={cfg.iconStyle} onchange={() => save('Icon style saved')}>
               <option value="gradient">Gradient U</option><option value="mono">Monochrome</option>
@@ -84,7 +84,7 @@
 
     <div class="card" style="align-self:start">
       <h3>Preview</h3><p class="sub">Live mock of your tray menu</p>
-      <div style="margin-top:18px;border:1px solid var(--border);border-radius:18px;padding:10px;background:rgba(0,0,0,.4);opacity:{cfg.showIcon ? 1 : .35}">
+      <div style="margin-top:12px;border:1px solid var(--border);border-radius:18px;padding:10px;background:rgba(0,0,0,.4);opacity:{cfg.showIcon ? 1 : .35}">
         <div class="row" style="padding:8px 10px">
           <span class="logo" style="width:26px;height:26px;border-radius:8px;font-size:14px">U</span>
           <b class="small">Urmate Local Gateway</b>

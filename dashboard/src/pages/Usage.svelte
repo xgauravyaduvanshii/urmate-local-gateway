@@ -36,7 +36,7 @@
   }
 </script>
 
-<div class="row" style="margin-bottom:16px">
+<div class="row" style="margin-bottom:12px">
   <div class="tabs" role="tablist" aria-label="Range">
     {#each [['24h', '24h'], ['7d', '7 days'], ['14d', '14 days'], ['30d', '30 days']] as [id, label]}
       <button role="tab" aria-selected={range === id} class={range === id ? 'active' : ''}
@@ -49,7 +49,7 @@
 
 {#if !usage}<div class="card empty">{$t('loading')}</div>
 {:else}
-  <div class="grid g4" style="margin-bottom:18px">
+  <div class="grid g4" style="margin-bottom:12px">
     <div class="card stat"><div class="ico">⚡</div><div class="lbl">{$t('requests')}</div>
       <div class="val">{fmtNum(totals.requests)}</div>
       <span class="muted small">{fmtNum(totals.errors)} {$t('errors')} · {fmtPct(totals.requests ? 1 - totals.errors / totals.requests : 1)} ok</span></div>
@@ -64,7 +64,7 @@
       <span class="muted small">local models cost $0</span></div>
   </div>
 
-  <div class="grid" style="grid-template-columns:2fr 1fr;margin-bottom:18px" id="usage-mid">
+  <div class="grid" style="grid-template-columns:2fr 1fr;margin-bottom:12px" id="usage-mid">
     <div class="card">
       <div class="row"><div><h3>Timeline</h3><p class="sub">Per-day activity, {range} window</p></div>
         <span class="right row" style="gap:6px">
@@ -93,7 +93,7 @@
     <div class="card">
       <div class="row"><h3>{$t('quota')}</h3><span class="muted small right">budgets & rate limits</span></div>
       {#each quota as q}
-        <div style="margin-top:16px">
+        <div style="margin-top:12px">
           <div class="row"><b class="small">{q.label || q.provider}</b>
             <span class="right small {q.limit && q.used >= q.limit ? 'sev-high' : 'muted'}">
               {q.unit === 'USD' ? fmtMoney(q.used) : fmtNum(q.used)}{q.limit ? ` / ${q.unit === 'USD' ? fmtMoney(q.limit) : fmtNum(q.limit)}` : ' · unlimited'}

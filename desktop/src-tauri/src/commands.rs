@@ -142,6 +142,21 @@ pub fn open_dashboard(app: tauri::AppHandle) {
     crate::tray::show_main_window(&app);
 }
 
+/// Manual-install fallback for update failures. The Windows NSIS
+/// installer is per-user (`installMode: currentUser` in
+/// tauri.conf.json), so the signed updater needs no admin/UAC; but a
+/// per-machine (MSI / Program Files) install, a declined UAC prompt or
+/// a locked running exe can still block it — then this link is the
+/// way out instead of a bare OS error.
+pub const MANUAL_INSTALL_URL: &str =
+    "https://github.com/xgauravyaduvanshii/urmate-local-gateway/releases/latest";
+
+fn update_install_failure(e: impl std::fmt::Display) -> String {
+    format!(
+        "update install failed: {e}. If Windows blocked the installer          (per-machine install, declined UAC prompt, or the app is still          running), close Urmate Local Gateway and install manually from          {MANUAL_INSTALL_URL} — the NSIS installer there is per-user and          needs no administrator rights (run it as administrator only for          a per-machine install)."
+    )
+}
+
 /// Shared update check (command + tray + periodic task). Records the
 /// pending version in state so the tray badge/tooltip can show it.
 /// Installing is always a deliberate user action, never silent.
@@ -152,7 +167,7 @@ pub fn open_dashboard(app: tauri::AppHandle) {
 /// clear "not configured" error instead of failing obscurely.
 pub async fn check_for_updates_inner(app: &tauri::AppHandle) -> Result<Option<String>, String> {
     let updater = app.updater().map_err(|e| {
-        format!("updater not configured in this build (release builds inject the signing key in CI): {e}")
+        format!("updater not configured in this build (release builds inject the signing key in CI): {e}. Install manually from {MANUAL_INSTALL_URL}")
     })?;
     match updater.check().await {
         Ok(Some(update)) => {
@@ -182,7 +197,7 @@ pub async fn check_for_updates(app: tauri::AppHandle) -> Result<Option<String>, 
 #[tauri::command]
 pub async fn install_update(app: tauri::AppHandle) -> Result<(), String> {
     let updater = app.updater().map_err(|e| {
-        format!("updater not configured in this build (release builds inject the signing key in CI): {e}")
+        format!("updater not configured in this build (release builds inject the signing key in CI): {e}. Install manually from {MANUAL_INSTALL_URL}")
     })?;
     let update = updater
         .check()
@@ -201,7 +216,7 @@ pub async fn install_update(app: tauri::AppHandle) -> Result<(), String> {
             || crate::log::line("update download finished, installing"),
         )
         .await
-        .map_err(|e| format!("update install failed: {e}"))?;
+        .map_err(update_install_failure)?;
     crate::shutdown_cleanly(&app);
     app.restart();
 }

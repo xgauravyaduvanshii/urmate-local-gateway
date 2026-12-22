@@ -20,8 +20,45 @@ class T(unittest.TestCase):
         self.assertEqual(calls[0]["function"]["name"],"exec")
         self.assertIsNone(api.parse_tool_calls("plain text"))
     def test_models(self):
-        self.assertEqual(api.DEFAULT_MODEL, "claude-sonnet-4")
-        self.assertIn("claude-opus-4", api.MODELS)
+        self.assertEqual(api.DEFAULT_MODEL, "claude-sonnet-5.6")
+        self.assertEqual(api.MODELS, [
+            "claude-sonnet-5.6", "claude-haiku-5.5", "claude-fable-5.2",
+            "claude-fable-5.1", "claude-fable-5", "claude-opus-5.6",
+            "claude-opus-5.5", "claude-opus-5", "claude-opus-4.8",
+            "claude-opus-4.7", "claude-opus-4.6", "claude-opus-3"])
+        badges = {m["id"]: m["plan_badge"] for m in api.MODEL_CATALOG}
+        self.assertTrue(all(badges.values()))
+        self.assertEqual(badges["claude-sonnet-5.6"], "Pro")
+        self.assertEqual(api.EFFORT_LEVELS,
+                         ["low", "medium", "high", "extra", "max"])
+    def test_aliases_and_effort(self):
+        self.assertEqual(api.resolve_model("claude-sonnet-4")["id"],
+                         "claude-sonnet-5.6")
+        self.assertEqual(api.resolve_model("claude-opus-4")["id"],
+                         "claude-opus-5.6")
+        self.assertEqual(api.resolve_model("claude-3-7-sonnet")["id"],
+                         "claude-sonnet-5.6")
+        self.assertEqual(api.resolve_model("claude-3-5-sonnet")["id"],
+                         "claude-sonnet-5.6")
+        self.assertEqual(api.resolve_model("claude-3-5-haiku")["id"],
+                         "claude-haiku-5.5")
+        r = api.resolve_model("claude-fable-5.2@effort=max")
+        self.assertEqual((r["id"], r["upstream_id"], r["effort"]),
+                         ("claude-fable-5.2", "claude-fable-5-2", "max"))
+        self.assertEqual(api.resolve_model(None)["id"], "claude-sonnet-5.6")
+        self.assertEqual(api.resolve_model("claude-future-9")["id"],
+                         "claude-future-9")  # unknown passes through
+        self.assertEqual(api.extract_effort({"reasoning_effort": "extra"}),
+                         "extra")
+        self.assertEqual(api.extract_effort(
+            {"output_config": {"effort": "max"}}), "max")
+        self.assertEqual(api.extract_effort(
+            {"thinking": {"type": "enabled", "budget_tokens": 4096}}),
+            "medium")
+        meta = api.model_metadata(api.MODEL_CATALOG[0])
+        self.assertEqual(meta["plan_badge"], "Pro")
+        self.assertTrue(meta["default"])
+        self.assertIn("claude-sonnet-4", meta["aliases"])
     def test_no_cookie_401(self):
         old = os.environ.pop("CLAUDEWEB_COOKIE", None)
         os.environ["CLAUDEWEB_CONFIG"] = "/nonexistent/claudeweb-config.json"
@@ -64,7 +101,14 @@ class T(unittest.TestCase):
         self.assertEqual(deltas, ["Hel", "lo"])
         self.assertEqual([c[0] for c in calls], ["GET", "POST", "POST", "DELETE"])
         completion_body = calls[2][2]
-        self.assertEqual(completion_body["model"], "claude-sonnet-4")
+        # Legacy alias resolves to the current model upstream.
+        self.assertEqual(completion_body["model"], "claude-sonnet-5-6")
+        self.assertNotIn("effort", completion_body)
         self.assertEqual(completion_body["attachments"], [])
+        # Explicit effort is forwarded.
+        calls.clear()
+        client.chat("claude-opus-5.6", "hi", effort="extra")
+        self.assertEqual(calls[1][2]["model"], "claude-opus-5-6")
+        self.assertEqual(calls[1][2]["effort"], "extra")
         self.assertIn("/organizations/org-9/", calls[1][1])
 if __name__=="__main__": unittest.main()

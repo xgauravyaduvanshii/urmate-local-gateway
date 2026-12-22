@@ -55,7 +55,7 @@
   </li>
 {/snippet}
 
-<div class="row" style="margin-bottom:16px">
+<div class="row" style="margin-bottom:12px">
   <span class="pill pink">{agents.filter(a => a.status === 'running').length} running</span>
   <span class="muted small">{agents.length} subagents in this workspace</span>
   <DemoPill {demo} endpoint="/api/subagents"/>
@@ -66,12 +66,12 @@
     <h3>Agent tree</h3><p class="sub">Parent orchestrators and the subagents they spawned</p>
     {#if loading}<div class="empty">Loading…</div>
     {:else if roots.length}
-      <ul class="tree root" style="margin-top:14px">{#each roots as a (a.id)}{@render node(a)}{/each}</ul>
+      <ul class="tree root" style="margin-top:10px">{#each roots as a (a.id)}{@render node(a)}{/each}</ul>
     {:else}<div class="empty"><div class="big">✦</div>No subagents yet. Spawn one →</div>{/if}
   </div>
   <form class="card" style="align-self:start" onsubmit={spawn}>
     <h3>Spawn subagent</h3><p class="sub">Runs against your gateway like any client.</p>
-    <div style="margin-top:16px">
+    <div style="margin-top:12px">
       <div class="field"><label for="sa-name">Name</label><input id="sa-name" placeholder="researcher" bind:value={form.name}/></div>
       <div class="field"><label for="sa-model">Model</label>
         <select id="sa-model" bind:value={form.model}>

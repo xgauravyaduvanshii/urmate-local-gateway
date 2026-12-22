@@ -24,11 +24,11 @@
   const labels = { curl: 'cURL', javascript: 'JavaScript', python: 'Python', anthropic: 'Anthropic format', env: 'Env vars / tools' };
 </script>
 
-<div class="card" style="margin-bottom:18px">
+<div class="card" style="margin-bottom:12px">
   <div class="row"><div><h3>Bridge any client to your gateway</h3>
     <p class="sub">One local endpoint speaks OpenAI Chat, OpenAI Responses and Anthropic Messages — route every tool through your providers.</p></div>
     <span class="pill pink right mono">{origin}</span></div>
-  <div class="grid g3" style="margin-top:18px">
+  <div class="grid g3" style="margin-top:12px">
     {#each [['POST', '/v1/chat/completions', 'OpenAI Chat Completions'], ['POST', '/v1/responses', 'OpenAI Responses API'], ['POST', '/v1/messages', 'Anthropic Messages'], ['GET', '/v1/models', 'List connected models'], ['GET', '/healthz', 'Health check'], ['model', model, 'Your default model']] as [m, p, d]}
       <div style="border:1px solid var(--border);border-radius:16px;padding:14px;background:rgba(0,0,0,.28)">
         <span class="pill pink">{m}</span> <code class="small">{p}</code>
@@ -39,10 +39,10 @@
 </div>
 
 <div class="card">
-  <div class="row" style="margin-bottom:16px">
+  <div class="row" style="margin-bottom:12px">
     <div class="tabs">{#each tabs as t}<button class={tab === t ? "active" : ""} onclick={() => (tab = t)}>{labels[t] || t}</button>{/each}</div>
     <button class="btn sm primary right" onclick={async () => toast(await copyText(snippets[tab] || '') ? 'Snippet copied' : 'Copy failed')}>⧉ Copy snippet</button>
   </div>
   <pre class="snippet">{snippets[tab]}</pre>
-  <p class="muted small" style="margin-top:14px">Swap the model for any <code>provider/model</code> from the Models page. If gateway auth is on, use a key from API Keys; provider keys never leave this machine.</p>
+  <p class="muted small" style="margin-top:10px">Swap the model for any <code>provider/model</code> from the Models page. If gateway auth is on, use a key from API Keys; provider keys never leave this machine.</p>
 </div>

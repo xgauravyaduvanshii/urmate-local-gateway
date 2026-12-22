@@ -130,7 +130,18 @@ fn write_private(path: &Path, contents: &str) -> Result<(), String> {
 
 /// Set the shared extension sync-password hash (one password for all
 /// four web sidecars; set from the MuseAI page, propagated here).
+/// The shared extension sync-password hash as stored for MuseAI
+/// (empty when never set). Other sidecars fall back to this in
+/// cookie-sync so a missed propagation cannot cause a spurious 403.
+pub fn shared_sync_password_hash(home: &Path) -> String {
+    load_settings(home).sync_password_hash
+}
+
 pub fn set_shared_sync_password_hash(home: &Path, hash: &str) {
+    // Never wipe a stored hash with an empty one.
+    if hash.is_empty() {
+        return;
+    }
     let mut s = load_settings(home);
     if s.sync_password_hash != hash {
         s.sync_password_hash = hash.to_string();

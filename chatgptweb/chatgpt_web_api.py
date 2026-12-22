@@ -17,7 +17,108 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 PORT = int(os.environ.get("CHATGPTWEB_PORT", "8768"))
-MODELS = ["auto", "gpt-4o", "gpt-4o-mini", "o4-mini", "gpt-4.1"]
+
+# Current picker (verified from the chatgpt.com model menu, Dec 2026):
+# Latest (default) plus GPT-6.2 Astra/Sol, GPT-6.1 Terra, GPT-6 Luna,
+# and older GPT-6 Sol, GPT-6.1 Sol, GPT-6 Astra, GPT-5.6 Sol/Terra/Luna.
+# Effort levels include Extra High. Every previously published id keeps
+# working as an alias; plan gating is enforced upstream.
+EFFORT_LEVELS = ["low", "medium", "high", "extra-high"]
+MODEL_CATALOG = [
+    {"id": "latest", "display_name": "Latest", "plan_badge": "Default",
+     "default": True, "aliases": ["auto", "chatgpt-auto", "default"]},
+    {"id": "gpt-6.2-astra", "display_name": "GPT-6.2 Astra",
+     "plan_badge": "Plus", "thinking": True,
+     "aliases": ["gpt-5.2-thinking", "o4-mini", "gpt-6-2-astra"]},
+    {"id": "gpt-6.2-sol", "display_name": "GPT-6.2 Sol",
+     "plan_badge": "Plus", "aliases": ["gpt-5.2", "gpt-4o", "gpt-6-2-sol"]},
+    {"id": "gpt-6.1-terra", "display_name": "GPT-6.1 Terra",
+     "plan_badge": "Plus", "aliases": ["gpt-5.1", "gpt-4.1", "gpt-6-1-terra"]},
+    {"id": "gpt-6-luna", "display_name": "GPT-6 Luna",
+     "plan_badge": "Free",
+     "aliases": ["gpt-5.2-mini", "gpt-4o-mini", "gpt-6-0-luna"]},
+    {"id": "gpt-6-sol", "display_name": "GPT-6 Sol",
+     "plan_badge": "Older", "aliases": ["gpt-5", "gpt-6-0-sol"]},
+    {"id": "gpt-6.1-sol", "display_name": "GPT-6.1 Sol",
+     "plan_badge": "Older", "aliases": ["gpt-6-1-sol"]},
+    {"id": "gpt-6-astra", "display_name": "GPT-6 Astra",
+     "plan_badge": "Older", "thinking": True, "aliases": ["gpt-6-0-astra"]},
+    {"id": "gpt-5.6-sol", "display_name": "GPT-5.6 Sol",
+     "plan_badge": "Older", "aliases": ["gpt-5-6-sol"]},
+    {"id": "gpt-5.6-terra", "display_name": "GPT-5.6 Terra",
+     "plan_badge": "Older", "aliases": ["gpt-5-6-terra"]},
+    {"id": "gpt-5.6-luna", "display_name": "GPT-5.6 Luna",
+     "plan_badge": "Older", "aliases": ["gpt-5-mini", "gpt-5-6-luna"]},
+]
+for _spec in MODEL_CATALOG:
+    _spec.setdefault("default", False)
+    _spec.setdefault("thinking", False)
+    _spec["verified"] = True
+    _spec["effort_levels"] = list(EFFORT_LEVELS)
+MODELS = [spec["id"] for spec in MODEL_CATALOG]
+DEFAULT_MODEL = MODELS[0]  # latest
+MODEL_ALIASES = {alias: spec["id"] for spec in MODEL_CATALOG
+                 for alias in spec["aliases"]}
+_SPECS = {spec["id"]: spec for spec in MODEL_CATALOG}
+
+def normalize_effort(value):
+    """Canonical reasoning-effort level, or '' when unset/unknown."""
+    text = str(value or "").strip().lower()
+    if text in EFFORT_LEVELS:
+        return text
+    return {"minimal": "low", "none": "low", "extra": "extra-high",
+            "extra_high": "extra-high", "extrahigh": "extra-high",
+            "max": "extra-high", "xhigh": "extra-high"}.get(text, "")
+
+def extract_effort(payload):
+    """Effort from reasoning_effort / reasoning.effort / effort /
+    output_config.effort / thinking budget, in that order."""
+    if not isinstance(payload, dict):
+        return ""
+    for key in ("reasoning_effort", "effort"):
+        effort = normalize_effort(payload.get(key))
+        if effort:
+            return effort
+    for key in ("reasoning", "output_config"):
+        nested = payload.get(key)
+        if isinstance(nested, dict):
+            effort = normalize_effort(nested.get("effort"))
+            if effort:
+                return effort
+    thinking = payload.get("thinking")
+    if isinstance(thinking, dict):
+        if thinking.get("type") == "disabled":
+            return "low"
+        budget = thinking.get("budget_tokens")
+        if isinstance(budget, (int, float)):
+            return "low" if budget <= 2048 else "medium" if budget <= 8192 else "extra-high"
+    return ""
+
+def resolve_model(model_id=None, effort=""):
+    """Resolve a model id/legacy alias plus optional effort.
+
+    Accepts an ``@effort=low|medium|high|extra-high`` suffix (``@think=`` too).
+    Returns ``{id, upstream_id, effort, spec}``; unknown ids pass
+    through unchanged (as before) so newer upstream models still work.
+    """
+    raw = str(model_id or "").strip() or DEFAULT_MODEL
+    suffix_effort = ""
+    match = re.match(r"^(.+?)@(?:effort|think)=([a-z-]+)$", raw, re.I)
+    if match:
+        raw, suffix_effort = match.group(1), normalize_effort(match.group(2))
+    canonical = raw if raw in _SPECS else MODEL_ALIASES.get(raw, raw)
+    spec = _SPECS.get(canonical)
+    return {"id": canonical, "upstream_id": canonical,
+            "effort": suffix_effort or normalize_effort(effort),
+            "spec": spec}
+
+def model_metadata(spec):
+    return {"id": spec["id"], "object": "model", "owned_by": "chatgptweb",
+            "display_name": spec["display_name"],
+            "plan_badge": spec["plan_badge"], "default": spec["default"],
+            "thinking": spec["thinking"], "verified": spec["verified"],
+            "effort_levels": spec["effort_levels"],
+            "aliases": list(spec["aliases"])}
 UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 
 class ApiError(Exception):
@@ -77,7 +178,9 @@ class Client:
         return self._token
     def headers(self):
         return {"Authorization": "Bearer " + self.token()}
-    def chat(self, model, prompt, on_delta=None):
+    def chat(self, model, prompt, on_delta=None, effort=""):
+        resolved = resolve_model(model, effort)
+        model = resolved["upstream_id"]
         h = self.headers()
         with self._req("POST", "/backend-api/sentinel/chat-requirements", {}, h) as r:
             reqs = json.loads(r.read() or b"{}")
@@ -86,7 +189,7 @@ class Client:
             h["Openai-Sentinel-Proof-Token"] = proof_token(pow_["seed"], pow_["difficulty"])
         if reqs.get("token"):
             h["Openai-Sentinel-Chat-Requirements-Token"] = reqs["token"]
-        body = {"action": "next", "model": model or "auto",
+        body = {"action": "next", "model": model or DEFAULT_MODEL,
                 "messages": [{"id": str(uuid.uuid4()), "author": {"role": "user"},
                               "content": {"content_type": "text", "parts": [prompt]},
                               "create_time": time.time()}],
@@ -94,7 +197,11 @@ class Client:
                 "parent_message_id": "client-created-root",
                 "enable_message_followups": False, "supports_buffering": True,
                 "supported_encodings": ["v1"],
-                "suggestions": ["reason"] if re.match(r"^o\d", model or "") else []}
+                "suggestions": ["reason"] if (re.match(r"^o\d", model or "")
+                    or (resolved["spec"] or {}).get("thinking")) else []}
+        if resolved["effort"]:
+            # Best-effort: only sent when explicitly requested.
+            body["reasoning_effort"] = resolved["effort"]
         text = ""
         with self._req("POST", "/backend-api/conversation", body, {**h, "Accept": "text/event-stream"}) as r:
             for raw in r:
@@ -174,19 +281,20 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path in ("/health", "/healthz"):
             cfg = load_config()
-            return self.send_json(200, {"ok": True, "feature": "chatgptweb", "cookie_configured": bool(cfg["cookie"]), "models": MODELS})
+            return self.send_json(200, {"ok": True, "feature": "chatgptweb", "cookie_configured": bool(cfg["cookie"]), "default_model": DEFAULT_MODEL, "models": MODELS})
         if self.path.rstrip("/") in ("/v1/models", "/models"):
-            return self.send_json(200, {"object": "list", "data": [{"id": m, "object": "model", "owned_by": "chatgptweb"} for m in MODELS]})
+            return self.send_json(200, {"object": "list", "data": [model_metadata(spec) for spec in MODEL_CATALOG]})
         return self.error_json(ApiError(404, "Not found."))
     def do_POST(self):
         try:
             body = self.body(); client = Client()
-            model = body.get("model") or "auto"
+            resolved = resolve_model(body.get("model"), extract_effort(body))
+            model, effort = resolved["id"], resolved["effort"]
             if self.path.rstrip("/") in ("/v1/chat/completions", "/chat/completions"):
                 prompt = prompt_from_messages(body.get("messages")) + tool_instruction(body.get("tools"))
                 if body.get("stream"):
-                    return self.stream_chat(client, model, prompt)
-                text = client.chat(model, prompt)
+                    return self.stream_chat(client, model, prompt, effort)
+                text = client.chat(model, prompt, effort=effort)
                 calls = parse_tool_calls(text) if body.get("tools") else None
                 msg = {"role": "assistant", "content": None if calls else text}
                 if calls: msg["tool_calls"] = calls
@@ -198,7 +306,7 @@ class Handler(BaseHTTPRequestHandler):
                 inp = body.get("input")
                 prompt = inp if isinstance(inp, str) else prompt_from_messages(inp if isinstance(inp, list) else [])
                 if body.get("instructions"): prompt = body["instructions"] + "\n" + prompt
-                text = client.chat(model, prompt + tool_instruction(body.get("tools")))
+                text = client.chat(model, prompt + tool_instruction(body.get("tools")), effort=effort)
                 calls = parse_tool_calls(text) if body.get("tools") else None
                 output = ([{"type": "function_call", "call_id": c["id"], "name": c["function"]["name"],
                             "arguments": c["function"]["arguments"]} for c in calls] if calls else
@@ -208,7 +316,7 @@ class Handler(BaseHTTPRequestHandler):
             if self.path.rstrip("/") == "/v1/messages":
                 prompt = prompt_from_messages(body.get("messages"))
                 if body.get("system"): prompt = str(body["system"]) + "\n" + prompt
-                text = client.chat(model, prompt + tool_instruction(body.get("tools")))
+                text = client.chat(model, prompt + tool_instruction(body.get("tools")), effort=effort)
                 calls = parse_tool_calls(text) if body.get("tools") else None
                 content = ([{"type": "tool_use", "id": c["id"], "name": c["function"]["name"],
                              "input": json.loads(c["function"]["arguments"] or "{}")} for c in calls] if calls else
@@ -219,7 +327,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.error_json(ApiError(404, "Not found."))
         except ApiError as e: return self.error_json(e)
         except Exception as e: return self.error_json(ApiError(500, str(e)))
-    def stream_chat(self, client, model, prompt):
+    def stream_chat(self, client, model, prompt, effort=""):
         self.send_response(200); self.send_header("Content-Type", "text/event-stream")
         self.send_header("Access-Control-Allow-Origin", "*"); self.end_headers()
         cid = "chatcmpl-" + uuid.uuid4().hex[:12]
@@ -229,7 +337,7 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode()); self.wfile.flush()
         try:
             emit({"role": "assistant"})
-            client.chat(model, prompt, on_delta=lambda d: emit({"content": d}))
+            client.chat(model, prompt, on_delta=lambda d: emit({"content": d}), effort=effort)
             emit({}, "stop")
         except ApiError as e:
             emit({"content": f"[Error: {e.message}]"}, "stop")

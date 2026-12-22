@@ -38,7 +38,7 @@
   ];
 </script>
 
-<div class="row" style="margin-bottom:16px"><DemoPill {demo} endpoint="/api/startup"/></div>
+<div class="row" style="margin-bottom:12px"><DemoPill {demo} endpoint="/api/startup"/></div>
 
 {#if loading || !cfg}<div class="card empty">Loading…</div>
 {:else}
@@ -52,7 +52,7 @@
               aria-label={label} onclick={() => save({ [key]: !cfg[key] }, `${label}: ${!cfg[key] ? 'on' : 'off'}`)}></button></div>
         {/each}
       </div>
-      <div class="grid g2" style="margin-top:16px">
+      <div class="grid g2" style="margin-top:12px">
         <div class="field"><label for="su-host">Bind host on boot</label><input id="su-host" bind:value={cfg.bind.host}/></div>
         <div class="field"><label for="su-port">Port on boot</label><input id="su-port" type="number" min="1" max="65535" bind:value={cfg.bind.port}/></div>
       </div>
@@ -65,13 +65,13 @@
         <div class="row"><h3>Background service</h3>
           <span class="pill {cfg.service?.running ? '' : 'amber'} right">
             {cfg.service?.running ? '● Running' : cfg.service?.installed ? '○ Installed, stopped' : '○ Not installed'}</span></div>
-        <dl class="kv" style="margin-top:16px">
+        <dl class="kv" style="margin-top:12px">
           <dt>Service</dt><dd><code>{cfg.service?.name || 'urmate-local-gateway'}</code></dd>
           {#if cfg.service?.pid}<dt>PID</dt><dd>{cfg.service.pid}</dd>{/if}
           {#if cfg.service?.since}<dt>Running since</dt><dd>{fmtRelative(cfg.service.since)}</dd>{/if}
           <dt>Endpoint</dt><dd><code>http://{cfg.bind.host}:{cfg.bind.port}</code></dd>
         </dl>
-        <div class="row" style="margin-top:16px;gap:8px">
+        <div class="row" style="margin-top:12px;gap:8px">
           {#if !cfg.service?.installed}
             <button class="btn primary" disabled={busy === 'install'} onclick={() => serviceAction('install')}>Install service</button>
           {:else}

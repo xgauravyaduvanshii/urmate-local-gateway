@@ -62,7 +62,7 @@ Environment variables take precedence over `config.json`:
 
 | Endpoint | Description |
 | --- | --- |
-| `GET /health` | `{"ok": true, "cookie_configured": bool, "xsrf_configured": bool}` |
+| `GET /health` | `{"ok": true, "cookie_configured": bool, "xsrf_configured": bool, "default_model": str, "models": [...]}` |
 | `GET /v1/models` | OpenAI-style model list |
 | `POST /v1/chat/completions` | OpenAI chat completions, including `stream: true` (SSE deltas) and tool calling |
 | `POST /v1/responses` | OpenAI Responses API (basic), including streaming events and function calls |
@@ -74,17 +74,51 @@ work without a cookie so the gateway can probe the sidecar before setup.
 
 ### Models
 
-| Model id | Upstream mode | Default thinking level |
-| --- | --- | --- |
-| `gemini-3.6-flash` | 1 | 4 |
-| `gemini-3.5-flash-thinking` | 2 | 0 |
-| `gemini-3.1-pro` | 3 | 0 |
-| `gemini-auto` | 4 | 0 |
-| `gemini-flash-lite` | 6 | 0 |
+The current Gemini web picker:
 
-Append `@think=N` to any model id to override the thinking level, for
-example `gemini-3.1-pro@think=2`. When `model` is omitted,
-`gemini-3.6-flash` is used.
+| Model id | Display name | Locked | Default thinking |
+| --- | --- | --- | --- |
+| `gemini-auto` (default) | Auto | no | medium |
+| `gemini-helium` | Helium — everyday help | no | medium |
+| `gemini-neon` | Neon — deeper analysis | yes | high |
+| `gemini-carbon` | Carbon — code & complex tasks | yes | high |
+
+Locked models are plan-gated in the web UI; accounts without the
+required plan may get an upstream error for Neon/Carbon. `GET
+/v1/models` returns this metadata (`display_name`, `locked`,
+`plan_badge`, `thinking_levels`, `aliases`) for pickers.
+
+Thinking levels are `low`, `medium` and `high`. Set one per request
+with a suffix (`gemini-carbon@think=low`), or with `reasoning_effort` /
+`reasoning: {effort}` (OpenAI style) or `effort` / `thinking:
+{budget_tokens}` (Anthropic style). The legacy numeric `@think=N`
+suffix still works.
+
+Previously published ids keep working as aliases and resolve to the
+current models (responses report the current id):
+`gemini-3.6-flash` and `gemini-flash-lite` → `gemini-helium`,
+`gemini-3.5-flash-thinking` → `gemini-neon`, `gemini-3.1-pro` →
+`gemini-carbon`, `gemini-auto` stays `gemini-auto`. When `model` is
+omitted, `gemini-auto` is used.
+
+### Session expiry (HTTP 401) and token refresh
+
+The XSRF token (`at`) and build label (`bl`) rotate independently of
+the cookie, so a synced pair goes stale while the cookie is still
+valid — that is the usual cause of an upstream HTTP 401/403. The
+sidecar handles it automatically: if the XSRF token or build label is
+missing it fetches fresh ones from the signed-in app page before the
+first request, and on an upstream 401/403 it refreshes both once and
+retries the request exactly once. Refreshed tokens are kept in memory
+only; the synced config file is not rewritten.
+
+If the request is still rejected after the refresh, the sidecar
+returns HTTP 401 `session_expired` with a re-sync hint (never a raw
+upstream body): re-sync with the Urmate extension while
+`gemini.google.com` is open and signed in — so cookie, XSRF token and
+build label are captured together — or refresh `cookie`, `xsrf_token`
+and `gemini_bl` in `config.json`, then retry. Also check `auth_user`
+matches the Google account the cookie belongs to.
 
 ### Examples
 
@@ -93,16 +127,16 @@ curl http://127.0.0.1:8767/health
 
 curl http://127.0.0.1:8767/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -d '{"model": "gemini-3.6-flash",
+  -d '{"model": "gemini-helium",
        "messages": [{"role": "user", "content": "Hello"}]}'
 
 curl http://127.0.0.1:8767/v1/responses \
   -H 'Content-Type: application/json' \
-  -d '{"model": "gemini-3.1-pro", "input": "Hello"}'
+  -d '{"model": "gemini-carbon@think=high", "input": "Hello"}'
 
 curl http://127.0.0.1:8767/v1/messages \
   -H 'Content-Type: application/json' \
-  -d '{"model": "gemini-3.6-flash", "max_tokens": 1024,
+  -d '{"model": "gemini-auto", "max_tokens": 1024,
        "messages": [{"role": "user", "content": "Hello"}]}'
 ```
 

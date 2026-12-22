@@ -32,7 +32,7 @@
       <p class="sub">{data.authEnabled ? 'Auth is ON — clients must send a key.' : 'Auth is OFF — anyone who can reach the gateway can call it. Create a key to turn auth on.'}</p></div>
       <span class="pill {data.authEnabled ? '' : 'amber'} right">{data.authEnabled ? '● Auth enabled' : '○ Auth disabled'}</span></div>
     {#if created}
-      <div class="banner" style="margin-top:16px;border-color:rgba(255,77,141,.5);background:rgba(255,46,99,.1);color:#ffd7e4">
+      <div class="banner" style="margin-top:12px;border-color:rgba(255,77,141,.5);background:rgba(255,46,99,.1);color:#ffd7e4">
         <div style="min-width:0"><b>Your new key (shown once):</b><br/><code style="word-break:break-all">{created}</code></div>
         <button class="btn sm primary right" onclick={async () => toast(await copyText(created) ? 'Key copied' : 'Copy failed')}>⧉ Copy</button>
         <button class="iconbtn" onclick={() => (created = '')}>✕</button>
@@ -48,10 +48,10 @@
   </div>
   <div class="card">
     <h3>Create a key</h3><p class="sub">Leave blank to auto-generate a strong key.</p>
-    <div class="field" style="margin-top:16px"><label for="ck">Custom key (optional)</label>
+    <div class="field" style="margin-top:12px"><label for="ck">Custom key (optional)</label>
       <input id="ck" placeholder="ulg-…" bind:value={custom} autocomplete="off"/></div>
     <button class="btn primary" style="width:100%;padding:13px" disabled={busy} onclick={create}>{busy ? 'Creating…' : '+ Create key'}</button>
-    <p class="muted small" style="margin-top:14px">Clients send it as <code>Authorization: Bearer &lt;key&gt;</code> or <code>x-api-key: &lt;key&gt;</code>. Provider keys stay on this machine and are never exposed to clients.</p>
+    <p class="muted small" style="margin-top:10px">Clients send it as <code>Authorization: Bearer &lt;key&gt;</code> or <code>x-api-key: &lt;key&gt;</code>. Provider keys stay on this machine and are never exposed to clients.</p>
   </div>
 </div>
 <style>@media(max-width:1000px){#keys-grid{grid-template-columns:1fr !important}}</style>

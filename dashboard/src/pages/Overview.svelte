@@ -64,7 +64,7 @@
     : `${Math.floor(o.uptimeSeconds / 60)}m`);
 </script>
 
-<div class="card" style="margin-bottom:18px;border-color:rgba(255,77,141,.45)">
+<div class="card" style="margin-bottom:12px;border-color:rgba(255,77,141,.45)">
   <div class="row">
     <div>
       <h3>✦ MuseAI <span class="pill pink">NEW · Top feature</span></h3>
@@ -75,38 +75,38 @@
     </div>
     <button class="btn primary right" onclick={() => go('museai')}>Open MuseAI →</button>
   </div>
-  <div class="row" style="margin-top:14px;flex-wrap:wrap;gap:8px">
+  <div class="row" style="margin-top:10px;flex-wrap:wrap;gap:8px">
     <span class="pill">💬 Chat + tools</span><span class="pill">🖼 Image</span>
     <span class="pill">🎬 Video</span><span class="pill">🎙 1,298 voices</span>
     <span class="pill">📞 Voice call</span><span class="pill">🍪 Cookie auto-sync extension</span>
   </div>
 </div>
 
-<div class="card" style="margin-bottom:18px;border-color:rgba(120,160,255,.45)">
+<div class="card" style="margin-bottom:12px;border-color:rgba(120,160,255,.45)">
   <div class="row">
     <div>
       <h3>✦ Gemini Web <span class="pill pink">NEW · Top feature</span></h3>
       <p class="sub">Built-in gemini.google.com API, managed by this gateway — your own
         Gemini session as an OpenAI provider, no API key. Sync cookies with the extension,
-        start it once and <code>geminiweb/gemini-3.6-flash</code> routes for every client.</p>
+        start it once and <code>geminiweb/gemini-auto</code> routes for every client.</p>
     </div>
     <button class="btn primary right" onclick={() => go('geminiweb')}>Open Gemini Web →</button>
   </div>
 </div>
 
-<div class="card" style="margin-bottom:18px;border-color:rgba(80,220,180,.45)">
+<div class="card" style="margin-bottom:12px;border-color:rgba(80,220,180,.45)">
   <div class="row">
     <div>
       <h3>✦ ChatGPT Web <span class="pill pink">NEW · Top feature</span></h3>
       <p class="sub">Built-in chatgpt.com API, managed by this gateway — your own
         ChatGPT session as an OpenAI provider, no API key. Sync cookies with the extension,
-        start it once and <code>chatgptweb/auto</code> routes for every client.</p>
+        start it once and <code>chatgptweb/latest</code> routes for every client.</p>
     </div>
     <button class="btn primary right" onclick={() => go('chatgptweb')}>Open ChatGPT Web →</button>
   </div>
 </div>
 
-<div class="card" style="margin-bottom:18px;border-color:rgba(255,150,80,.45)">
+<div class="card" style="margin-bottom:12px;border-color:rgba(255,150,80,.45)">
   <div class="row">
     <div>
       <h3>✦ Claude Web <span class="pill pink">NEW · Top feature</span></h3>
@@ -118,7 +118,7 @@
   </div>
 </div>
 
-<div class="grid g4" style="margin-bottom:18px">
+<div class="grid g4" style="margin-bottom:12px">
   <div class="card stat"><div class="ico">⚡</div><div class="lbl">Requests</div>
     <div class="val">{fmt(o.requests)}</div>
     <span class="pill">{o.successRate}% success</span> <span class="muted small">{fmt(o.errors)} errors</span></div>
@@ -134,7 +134,7 @@
 </div>
 
 {#if !gsDismissed && gsDone < steps.length}
-  <div class="card" style="margin-bottom:18px">
+  <div class="card" style="margin-bottom:12px">
     <div class="row"><div><h3>Getting started</h3>
       <p class="sub">{gsDone} of {steps.length} done — a working gateway in five steps</p></div>
       <span class="pill pink right">{Math.round(gsDone / steps.length * 100)}%</span>
@@ -154,14 +154,14 @@
 {/if}
 
 {#if failures.total}
-  <div class="card" style="margin-bottom:18px;border-color:rgba(255,59,48,.35)">
+  <div class="card" style="margin-bottom:12px;border-color:rgba(255,59,48,.35)">
     <div class="row"><div><h3>Recent failures</h3>
       <p class="sub">{fmt(failures.total)} error{failures.total === 1 ? '' : 's'} in the log window, grouped by status and model</p></div>
       <span class="right row" style="gap:6px">
         <button class="btn sm" onclick={() => go('advisor')}>Ask Advisor</button>
         <button class="btn sm primary" onclick={() => go('logs')}>Open Logs →</button>
       </span></div>
-    <div class="grid g2" style="margin-top:14px">
+    <div class="grid g2" style="margin-top:10px">
       <div>
         {#each failures.groups as g}
           <div class="row" style="padding:9px 0;border-bottom:1px solid rgba(255,255,255,.05)">
@@ -183,7 +183,7 @@
   </div>
 {/if}
 
-<div class="grid" style="grid-template-columns:2fr 1fr;margin-bottom:18px" id="ov-mid">
+<div class="grid" style="grid-template-columns:2fr 1fr;margin-bottom:12px" id="ov-mid">
   <div class="card">
     <div class="row"><div><h3>API usage</h3><p class="sub">Requests {o.series.length > 12 ? 'per hour' : 'per day'}</p></div>
       <span class="pill pink right">{fmt(o.requests)} total</span></div>
@@ -229,7 +229,7 @@
     <div class="row"><h3>Top models</h3><button class="iconbtn right" onclick={() => go('models')}>View all →</button></div>
     {#if o.topModels.length}
       {#each o.topModels as m}
-        <div style="margin-top:18px">
+        <div style="margin-top:12px">
           <div class="row"><span class="avatar" style="width:34px;height:34px;font-size:14px;border-radius:11px">{(m.id.split('/').pop() || '?')[0].toUpperCase()}</span>
             <code class="small" style="overflow:hidden;text-overflow:ellipsis">{m.id}</code>
             <b class="right">{fmt(m.requests)}</b></div>
@@ -245,7 +245,7 @@
     <div class="row"><div><h3>Provider connections</h3><p class="sub">Local and remote endpoints</p></div>
       <button class="iconbtn right" onclick={() => go('providers')}>Manage providers →</button></div>
     {#if data.providers.length}
-      <div class="grid g2" style="margin-top:16px">
+      <div class="grid g2" style="margin-top:12px">
         {#each data.providers.slice(0, 4) as p}
           <div style="border:1px solid var(--border);border-radius:18px;padding:16px;background:rgba(0,0,0,.25)">
             <div class="row"><span class="avatar" style="border-radius:12px">{p.name[0]}</span>

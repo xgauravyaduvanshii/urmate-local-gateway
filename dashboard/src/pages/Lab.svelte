@@ -12,11 +12,11 @@
   });
   const shown = $derived(items.filter(i => JSON.stringify(i).toLowerCase().includes(q.toLowerCase())));
 </script>
-<div class="row" style="margin-bottom:16px"><DemoPill {demo} endpoint="/api/lab"/>
+<div class="row" style="margin-bottom:12px"><DemoPill {demo} endpoint="/api/lab"/>
 <input class="input" placeholder="Search…" bind:value={q} aria-label="Search" style="max-width:280px;margin-left:auto"/></div>
 <div class="card"><h3>Lab</h3><p class="sub">Compatibility lab evidence runs</p>
 {#if !shown.length}<div class="empty">No entries yet.</div>{:else}
 <div class="table-wrap"><table><thead><tr><th>ID</th><th>Name</th><th>Status / detail</th></tr></thead><tbody>
 {#each shown as i}<tr><td class="mono">{i.id || i.name || '—'}</td><td>{i.name || i.model || i.provider || '—'}</td><td class="muted">{i.status || i.detail || i.description || ''}</td></tr>{/each}
 </tbody></table></div>{/if}
-<details style="margin-top:14px"><summary class="muted small">Raw API response</summary><pre class="mono small" style="white-space:pre-wrap">{JSON.stringify(raw, null, 2)}</pre></details></div>
+<details style="margin-top:10px"><summary class="muted small">Raw API response</summary><pre class="mono small" style="white-space:pre-wrap">{JSON.stringify(raw, null, 2)}</pre></details></div>

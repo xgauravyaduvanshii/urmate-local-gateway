@@ -48,7 +48,7 @@
   }
 </script>
 
-<div class="row" style="margin-bottom:16px">
+<div class="row" style="margin-bottom:12px">
   <DemoPill {demo} endpoint="/api/storage"/>
   <span class="right row" style="gap:8px">
     <button class="btn sm" onclick={exportConfig}>⬇ Backup config</button>
@@ -59,7 +59,7 @@
 
 {#if loading || !store}<div class="card empty">{$t('loading')}</div>
 {:else}
-  <div class="grid g3" style="margin-bottom:18px">
+  <div class="grid g3" style="margin-bottom:12px">
     <div class="card stat"><div class="ico">▤</div><div class="lbl">Gateway data</div>
       <div class="val" style="font-size:32px">{fmtBytes(store.totalBytes)}</div>
       <span class="muted small">logs, sessions, cache, config</span></div>
@@ -75,7 +75,7 @@
     <div class="card">
       <h3>By category</h3><p class="sub">Where gateway data lives</p>
       <Breakdown {rows} empty="No stored data yet."/>
-      <div style="margin-top:18px;border-top:1px solid rgba(255,255,255,.06);padding-top:14px">
+      <div style="margin-top:12px;border-top:1px solid rgba(255,255,255,.06);padding-top:14px">
         {#each store.categories.filter(c => ['logs', 'cache', 'sessions'].includes(c.id)) as c}
           <div class="switch-row"><div><b>Clear {c.label.toLowerCase()}</b>
               <div class="muted small">Frees {fmtBytes(c.bytes)}</div></div>
@@ -86,7 +86,7 @@
     </div>
     <div class="card" style="align-self:start">
       <h3>Retention</h3><p class="sub">Old data is pruned automatically when auto-cleanup is on.</p>
-      <div style="margin-top:16px">
+      <div style="margin-top:12px">
         <div class="grid g2">
           <div class="field"><label for="ret-log">Keep logs (days)</label>
             <input id="ret-log" type="number" min="1" max="365" bind:value={store.retention.logDays}/></div>
@@ -99,7 +99,7 @@
           <button class="toggle {store.retention.autoCleanup ? 'on' : ''} right" role="switch"
             aria-checked={store.retention.autoCleanup} aria-label="Auto-cleanup"
             onclick={() => (store.retention.autoCleanup = !store.retention.autoCleanup)}></button></div>
-        <button class="btn primary" style="width:100%;padding:13px;margin-top:14px" onclick={saveRetention}>Save retention</button>
+        <button class="btn primary" style="width:100%;padding:13px;margin-top:10px" onclick={saveRetention}>Save retention</button>
         <p class="muted small" style="margin-top:12px">Provider API keys are never included in backups — re-enter them after an import.</p>
       </div>
     </div>

@@ -27,7 +27,7 @@
   }
 </script>
 
-<div class="row" style="margin-bottom:16px">
+<div class="row" style="margin-bottom:12px">
   <div class="tabs" aria-label="Filter by status">
     {#each [['all', $t('all')], ['active', 'Active'], ['idle', 'Idle'], ['ended', 'Ended'], ['error', 'Error']] as [id, label]}
       <button class={status === id ? 'active' : ''} aria-pressed={status === id} onclick={() => (status = id)}>{label}</button>
@@ -37,7 +37,7 @@
   <div class="search right" style="width:260px"><input placeholder="Search sessions…" bind:value={query} aria-label="Search sessions"/></div>
 </div>
 
-<div class="grid g4" style="margin-bottom:18px">
+<div class="grid g4" style="margin-bottom:12px">
   {#each [['Active', sessions.filter(s => s.status === 'active').length, '●'],
           ['Idle', sessions.filter(s => s.status === 'idle').length, '◐'],
           ['Messages', sessions.reduce((a, s) => a + (s.messages || 0), 0), '✉'],
@@ -92,7 +92,7 @@
           {/each}
         </div>
       {:else}<p class="muted small">No transcript stored for this session (privacy retention may have cleared it).</p>{/if}
-      <div class="row" style="margin-top:18px">
+      <div class="row" style="margin-top:12px">
         <button class="btn sm" onclick={() => exportOne(detail)}>⬇ Export JSON</button>
         {#if detail.status === 'active' || detail.status === 'idle'}
           <button class="btn sm danger right" onclick={() => terminate(detail)}>Terminate session</button>{/if}

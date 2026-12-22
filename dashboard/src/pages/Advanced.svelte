@@ -46,17 +46,17 @@
   ];
 </script>
 
-<div class="row" style="margin-bottom:16px">
+<div class="row" style="margin-bottom:12px">
   <DemoPill {demo} endpoint="/api/advanced"/>
   <button class="btn sm right" onclick={() => { download('ulg-advanced.json', raw); toast('Config downloaded'); }}>⬇ Export config</button>
 </div>
 
 {#if loading || !cfg}<div class="card empty">Loading…</div>
 {:else}
-  <div class="grid g2" style="margin-bottom:18px">
+  <div class="grid g2" style="margin-bottom:12px">
     <div class="card">
       <h3>Request handling</h3><p class="sub">Timeouts, retries and concurrency for upstream calls</p>
-      <div style="margin-top:16px">
+      <div style="margin-top:12px">
         <div class="grid g2">
           <div class="field"><label for="adv-timeout">Timeout (ms)</label>
             <input id="adv-timeout" type="number" min="1000" step="1000" bind:value={cfg.timeoutMs}/></div>
@@ -70,7 +70,7 @@
         <div class="switch-row"><div><b>Response cache</b><div class="muted small">Exact-match cache for repeated prompts</div></div>
           <button class="toggle {cfg.cacheEnabled ? 'on' : ''} right" role="switch" aria-checked={cfg.cacheEnabled}
             aria-label="Response cache" onclick={() => (cfg.cacheEnabled = !cfg.cacheEnabled)}></button></div>
-        <button class="btn primary" style="margin-top:14px" onclick={() => save()}>Save request handling</button>
+        <button class="btn primary" style="margin-top:10px" onclick={() => save()}>Save request handling</button>
       </div>
       <h3 style="margin-top:26px">Feature flags</h3>
       <div style="margin-top:6px">
@@ -100,7 +100,7 @@
 
       <div class="card">
         <h3>Raw config</h3><p class="sub">The advanced section as JSON — validated before saving</p>
-        <textarea class="mono" rows="10" style="margin-top:14px;font-size:13px" bind:value={raw}
+        <textarea class="mono" rows="10" style="margin-top:10px;font-size:13px" bind:value={raw}
           aria-label="Raw advanced config JSON" spellcheck="false"></textarea>
         {#if rawErr}<p class="sev-high small" role="alert">{rawErr}</p>{/if}
         <div class="row" style="margin-top:12px">
@@ -111,7 +111,7 @@
 
       <div class="card" style="border-color:rgba(255,59,48,.4)">
         <h3>Danger zone</h3><p class="sub">Irreversible — you will be asked to confirm</p>
-        <div class="row" style="margin-top:14px;gap:8px">
+        <div class="row" style="margin-top:10px;gap:8px">
           <button class="btn danger" onclick={() => danger('clear-cache')}>Clear response cache</button>
           <button class="btn danger" onclick={() => danger('reset')}>Reset all settings</button>
         </div>

@@ -24,7 +24,7 @@ use crate::server::{error_response, json_response, parse_body, AppState};
 use crate::util::now_iso;
 
 pub const PROVIDER_ID: &str = "chatgptweb";
-pub const MODELS: [&str; 5] = ["auto", "gpt-4o", "gpt-4o-mini", "o4-mini", "gpt-4.1"];
+pub const MODELS: [&str; 11] = ["latest", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna", "gpt-6-sol", "gpt-6.1-sol", "gpt-6-astra", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"];
 pub const DEFAULT_PORT: u16 = 8768;
 
 #[derive(Default)]
@@ -86,6 +86,9 @@ fn save_settings(home: &Path, s: &Settings) -> Result<(), String> {
 /// Set the shared extension sync-password hash (one password for all
 /// four web sidecars; set from the MuseAI page, propagated here).
 pub fn set_shared_sync_password_hash(home: &Path, hash: &str) {
+    // Never wipe a stored hash with an empty one (a sidecar whose
+    // password was never set must not clear the shared password).
+    if hash.is_empty() { return; }
     let mut s = load_settings(home);
     if s.sync_password_hash != hash {
         s.sync_password_hash = hash.to_string();
@@ -259,10 +262,13 @@ pub async fn api_config(State(state): State<Arc<AppState>>, bytes: Bytes) -> Res
         settings.port = p as u16;
     }
     if let Err(e) = save_settings(&state.home, &settings) { return error_response(500, &e); }
-    // One shared sync password for all four web sidecars.
-    crate::museai::set_shared_sync_password_hash(&state.home, &settings.sync_password_hash);
-    crate::geminiweb::set_shared_sync_password_hash(&state.home, &settings.sync_password_hash);
-    crate::claudeweb::set_shared_sync_password_hash(&state.home, &settings.sync_password_hash);
+    // One shared sync password for all four web sidecars. Only
+    // propagate a set hash: an empty one would wipe the others.
+    if !settings.sync_password_hash.is_empty() {
+        crate::museai::set_shared_sync_password_hash(&state.home, &settings.sync_password_hash);
+        crate::geminiweb::set_shared_sync_password_hash(&state.home, &settings.sync_password_hash);
+        crate::claudeweb::set_shared_sync_password_hash(&state.home, &settings.sync_password_hash);
+    }
     if port_changed && child_status(&state).0 {
         stop_sidecar(&state);
         if let Err(e) = start_sidecar(&state, &settings) { return error_response(502, &e); }
@@ -282,6 +288,10 @@ pub async fn api_sync_password(State(state): State<Arc<AppState>>, bytes: Bytes)
     let mut settings = load_settings(&state.home);
     settings.sync_password_hash = hash_password(password);
     if let Err(e) = save_settings(&state.home, &settings) { return error_response(500, &e); }
+    // One shared sync password for all four web sidecars.
+    crate::museai::set_shared_sync_password_hash(&state.home, &settings.sync_password_hash);
+    crate::geminiweb::set_shared_sync_password_hash(&state.home, &settings.sync_password_hash);
+    crate::claudeweb::set_shared_sync_password_hash(&state.home, &settings.sync_password_hash);
     json_response(200, status_payload(&state))
 }
 
@@ -305,6 +315,16 @@ pub async fn api_cookie_sync(State(state): State<Arc<AppState>>, bytes: Bytes) -
         Ok(v) => v, Err(_) => return sync_error(400, "Request body is not valid JSON."),
     };
     let mut settings = load_settings(&state.home);
+    if settings.sync_password_hash.is_empty() {
+        // Fall back to the shared MuseAI hash (the password is set on
+        // the MuseAI page and propagated; a sidecar that missed the
+        // propagation must not 403 a correctly-passworded sync).
+        let shared = crate::museai::shared_sync_password_hash(&state.home);
+        if !shared.is_empty() {
+            settings.sync_password_hash = shared;
+            let _ = save_settings(&state.home, &settings);
+        }
+    }
     if settings.sync_password_hash.is_empty() {
         return sync_error(403, "Cookie sync is not set up yet. Set a sync password on the MuseAI page first.");
     }

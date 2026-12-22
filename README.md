@@ -59,8 +59,10 @@ OpenAI-compatible provider — no API key needed. The gateway runs the
 bundled sidecar (`chatgptweb/chatgpt_web_api.py`, pure Python stdlib) and
 registers it right after MuseAI and Gemini Web.
 
-- **Models**: `chatgptweb/auto`, `gpt-4o`, `gpt-4o-mini`, `o4-mini`,
-  `gpt-4.1` — Chat Completions with streaming + tool calling, Responses
+- **Models**: `chatgptweb/latest` (default), `gpt-6.2-astra`,
+  `gpt-6.2-sol`, `gpt-6.1-terra`, `gpt-6-luna` + older GPT-6/5.6
+  Sol/Terra/Luna, effort up to `extra-high`; old ids (`auto`,
+  `gpt-4o`, `o4-mini`, ...) keep working as aliases — Chat Completions with streaming + tool calling, Responses
   and Anthropic Messages shapes on the sidecar
 - **Dashboard ChatGPT Web page**: start/stop, status, sync-password setup
   and a test chat

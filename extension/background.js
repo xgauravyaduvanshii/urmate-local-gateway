@@ -1,8 +1,9 @@
 "use strict";
 // Urmate Cookie Sync — background worker.
-// When the muse.ai or Google/Gemini cookies change, send them to your
-// Urmate Local Gateway (POST /api/museai/cookie-sync and
-// POST /api/geminiweb/cookie-sync) — only if auto-sync is ON and the
+// When the muse.ai, Google/Gemini, chatgpt.com or claude.ai cookies
+// change, send them to your Urmate Local Gateway
+// (POST /api/{museai,geminiweb,chatgptweb,claudeweb}/cookie-sync,
+// payload { password, cookie, ... }) — only if auto-sync is ON and the
 // gateway URL + sync password are set (a manual popup sync is explicit,
 // so it runs even with auto-sync OFF). Cookies/tokens go only to the
 // gateway URL you entered, and their values are never logged or stored
@@ -28,6 +29,31 @@ async function postJson(base, path, payload) {
   });
   const d = await r.json().catch(() => ({}));
   return { status: r.status, ok: !!d.ok, data: d };
+}
+
+// Gateway URL as entered may carry trailing slashes/spaces; the sync
+// routes are exact paths, so normalize before appending one.
+function normalizeBase(url) {
+  return String(url || "").trim().replace(/\/+$/, "");
+}
+
+// Human-readable failure from a gateway sync response. The gateway
+// returns { ok:false, error:"..." }: 403 = no sync password stored for
+// that sidecar yet (set/re-set it on the dashboard MuseAI page — that
+// propagates one shared password to all four), 401 = wrong password.
+// Surfacing the message (never cookie/password values) beats a bare
+// "HTTP 403" the user cannot act on.
+function syncFailure(r) {
+  const msg = (r.data && ((r.data.error && r.data.error.message) ||
+    r.data.error)) || "";
+  let hint = "";
+  if (r.status === 403) {
+    hint = " — set (or re-set) the sync password on the gateway " +
+      "MuseAI page, save the same password here, then sync again";
+  } else if (r.status === 401) {
+    hint = " — check the password saved here matches the gateway";
+  }
+  return "fail: HTTP " + r.status + (msg ? " " + msg : "") + hint;
 }
 
 async function recordStatus(prefix, result) {
@@ -61,7 +87,7 @@ async function syncNow(reason, force) {
     return;
   }
   try {
-    const base = s.projectUrl.replace(/\/$/, "");
+    const base = normalizeBase(s.projectUrl);
     let r = await postJson(base, "/api/museai/cookie-sync",
       { password: s.password, cookie });
     if (r.status === 404) {
@@ -175,7 +201,7 @@ async function syncGeminiNow(reason, force) {
   }
   const { xsrfToken, geminiBl, tabFound } = await readGeminiTokens();
   try {
-    const base = s.projectUrl.replace(/\/$/, "");
+    const base = normalizeBase(s.projectUrl);
     const r = await postJson(base, "/api/geminiweb/cookie-sync", {
       password: s.password,
       cookie,
@@ -188,7 +214,7 @@ async function syncGeminiNow(reason, force) {
       (tabFound ? "" : ", no gemini tab open");
     await recordStatus("lastGemini", r.ok
       ? "ok (" + reason + ", " + detail + ")"
-      : "fail: HTTP " + r.status + " (" + detail + ")");
+      : syncFailure(r) + " (" + detail + ")");
   } catch (e) {
     await recordStatus("lastGemini",
       "fail: " + (e && e.message ? e.message : e));
@@ -213,7 +239,7 @@ async function syncChatGptNow(reason, force) {
   const cookie = cookies.map((c) => c.name + "=" + c.value).join("; ");
   const device = cookies.find((c) => c.name === "Oai-Device-Id");
   try {
-    const base = s.projectUrl.replace(/\/$/, "");
+    const base = normalizeBase(s.projectUrl);
     const r = await postJson(base, "/api/chatgptweb/cookie-sync", {
       password: s.password, cookie,
       deviceId: device ? device.value : "",
@@ -221,7 +247,7 @@ async function syncChatGptNow(reason, force) {
     });
     await recordStatus("lastChatGpt", r.ok
       ? "ok (" + reason + ", " + cookies.length + " cookies)"
-      : "fail: HTTP " + r.status);
+      : syncFailure(r));
   } catch (e) {
     await recordStatus("lastChatGpt", "fail: " + (e && e.message ? e.message : e));
   }
@@ -244,7 +270,7 @@ async function syncClaudeNow(reason, force) {
   cookies.sort((a, b) => a.name.localeCompare(b.name));
   const cookie = cookies.map((c) => c.name + "=" + c.value).join("; ");
   try {
-    const base = s.projectUrl.replace(/\/$/, "");
+    const base = normalizeBase(s.projectUrl);
     const r = await postJson(base, "/api/claudeweb/cookie-sync", {
       password: s.password, cookie,
       timezone: (typeof Intl !== "undefined" &&
@@ -252,7 +278,7 @@ async function syncClaudeNow(reason, force) {
     });
     await recordStatus("lastClaude", r.ok
       ? "ok (" + reason + ", " + cookies.length + " cookies)"
-      : "fail: HTTP " + r.status);
+      : syncFailure(r));
   } catch (e) {
     await recordStatus("lastClaude",
       "fail: " + (e && e.message ? e.message : e));

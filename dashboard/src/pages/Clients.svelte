@@ -45,13 +45,13 @@
 
 {#if loading}<div class="card empty">{$t('loading')}</div>
 {:else if selected}
-  <div class="row" style="margin-bottom:16px">
+  <div class="row" style="margin-bottom:12px">
     <button class="btn sm" onclick={back}>← All clients</button>
     <DemoPill {demo} endpoint="/api/connections"/>
     <span class="pill {selected.blocked ? 'pink' : selected.status === 'connected' ? '' : 'grey'} right">
       {selected.blocked ? '⦸ Blocked' : selected.status === 'connected' ? '● Connected' : '○ Idle'}</span>
   </div>
-  <div class="grid g4" style="margin-bottom:18px">
+  <div class="grid g4" style="margin-bottom:12px">
     <div class="card stat"><div class="ico">{(selected.name || '?')[0]}</div><div class="lbl">{selected.name}</div>
       <div class="val" style="font-size:24px">{selected.id}</div>
       <span class="muted small">{selected.kind} · {selected.format} · since {fmtDate(selected.firstSeen)}</span></div>
@@ -65,19 +65,19 @@
       <div class="val">{fmtNum(selected.errors || 0)}</div>
       <button class="pill pink" style="border:none;cursor:pointer" onclick={() => go('logs')}>Inspect in Logs →</button></div>
   </div>
-  <div class="grid" style="grid-template-columns:1fr 1fr;margin-bottom:18px" id="client-mid">
+  <div class="grid" style="grid-template-columns:1fr 1fr;margin-bottom:12px" id="client-mid">
     <div class="card"><h3>Models used</h3><p class="sub">Share of this client's requests</p>
       <Breakdown rows={modelRows} empty="No model usage for this client yet."/></div>
     <div class="card">
       <h3>Controls</h3><p class="sub">Applied to this client only</p>
-      <div class="field" style="margin-top:16px"><label for="rl">Rate limit (requests / minute, blank = none)</label>
+      <div class="field" style="margin-top:12px"><label for="rl">Rate limit (requests / minute, blank = none)</label>
         <input id="rl" type="number" min="1" bind:value={selected.rateLimitPerMin} placeholder="No limit"/></div>
       <button class="btn primary" onclick={saveLimit}>Save rate limit</button>
       <div class="switch-row" style="margin-top:8px">
         <div><b>Block client</b><div class="muted small">Reject every request from {selected.id} with 403</div></div>
         <button class="toggle {selected.blocked ? 'on' : ''} right" role="switch" aria-checked={selected.blocked}
           aria-label="Block {selected.name}" onclick={toggleBlock}></button></div>
-      <dl class="kv" style="margin-top:14px">
+      <dl class="kv" style="margin-top:10px">
         <dt>Client ID</dt><dd><code>{selected.id}</code></dd>
         <dt>Format</dt><dd>{selected.format}</dd>
         <dt>First seen</dt><dd>{fmtDate(selected.firstSeen)}</dd>
@@ -99,7 +99,7 @@
     {:else}<div class="empty">No recent requests recorded for this client.</div>{/if}
   </div>
 {:else}
-  <div class="row" style="margin-bottom:16px">
+  <div class="row" style="margin-bottom:12px">
     <span class="pill pink">{list.length} clients</span>
     <DemoPill {demo} endpoint="/api/connections"/>
     <div class="search right" style="width:260px"><input placeholder="Search clients…" bind:value={query} aria-label="Search clients"/></div>

@@ -94,7 +94,7 @@
   }
 </script>
 
-<div class="row" style="margin-bottom:16px">
+<div class="row" style="margin-bottom:12px">
   <DemoPill {demo} endpoint="/api/remote-link"/>
   {#if remote}<span class="pill {remote.enabled ? '' : 'grey'}">{remote.enabled ? '● Link online' : '○ Link off'}</span>{/if}
 </div>
@@ -105,7 +105,7 @@
     <div class="banner">⚠ <span><b>No gateway key.</b> Remote Link stays locked until auth is on.
       <button class="btn sm primary" style="margin-left:8px" onclick={() => go('keys')}>Create a key</button></span></div>
   {/if}
-  <div class="card" style="margin-bottom:16px">
+  <div class="card" style="margin-bottom:12px">
     <div class="row"><div><h3>Built-in tunl tunnel</h3>
       <p class="sub">One click gives this gateway a stable public HTTPS URL
         (<code>https://&lt;subdomain&gt;.tunl.cloud</code>) — nothing to install or set up by hand.
@@ -116,11 +116,11 @@
           : tunl?.starting ? '◌ Starting…' : '○ Tunnel off'}</span></div>
 
     {#if tunl && !tunl.nodeAvailable}
-      <div class="banner" style="margin-top:14px">⚠ <span><b>Node.js 20+ not found.</b>
+      <div class="banner" style="margin-top:10px">⚠ <span><b>Node.js 20+ not found.</b>
         The built-in tunnel needs Node.js (it runs the tunl SDK). Install Node.js, then start the tunnel.</span></div>
     {/if}
     {#if tunl?.lastError && !tunl.running}
-      <div class="banner" style="margin-top:14px">⚠ <span>{tunl.lastError}</span></div>
+      <div class="banner" style="margin-top:10px">⚠ <span>{tunl.lastError}</span></div>
     {/if}
     {#if tunl?.logTail?.length && !tunl.running}
       <details style="margin-top:10px">
@@ -130,7 +130,7 @@
     {/if}
 
     {#if tunl?.running && tunl.url}
-      <div class="urlbox" style="margin-top:16px"><span>🔗</span><code>{tunl.url}</code>
+      <div class="urlbox" style="margin-top:12px"><span>🔗</span><code>{tunl.url}</code>
         <button class="btn sm primary right"
           onclick={async () => toast(await copyText(tunl.url) ? 'Tunnel URL copied' : 'Copy failed')}>⧉ Copy URL</button></div>
       <p class="muted small" style="margin-top:10px">
@@ -140,7 +140,7 @@
         with your gateway key.</p>
     {/if}
 
-    <div class="grid g2" style="margin-top:16px">
+    <div class="grid g2" style="margin-top:12px">
       <div class="field"><label for="tunl-token">tunl token
         {tunl?.tokenConfigured ? `(saved${tunl.tokenSource === 'env' ? ' via TUNNEL_TOKEN' : ''} — leave blank to keep)` : '(required once)'}</label>
         <input id="tunl-token" type="password" autocomplete="off" bind:value={tunlToken}
@@ -156,7 +156,7 @@
           {#if tunl && !tunl.installed && !tunl.sdkBundled} SDK not installed yet — first start installs it automatically.{/if}</p></div>
     </div>
 
-    <div class="row" style="margin-top:14px;gap:10px">
+    <div class="row" style="margin-top:10px;gap:10px">
       {#if tunl?.running}
         <button class="btn primary" disabled={tunlBusy === 'stop'} onclick={tunlStop}>
           {tunlBusy === 'stop' ? 'Stopping…' : 'Stop tunnel'}</button>
@@ -186,16 +186,16 @@
           aria-label="Enable remote link" disabled={busy === 'toggle'} onclick={toggle}></button></div>
 
       {#if remote.enabled && remote.url}
-        <div class="urlbox" style="margin-top:18px"><span>🔗</span><code>{remote.url}/v1</code>
+        <div class="urlbox" style="margin-top:12px"><span>🔗</span><code>{remote.url}/v1</code>
           <button class="btn sm primary right" onclick={async () => toast(await copyText(`${remote.url}/v1`) ? 'Remote URL copied' : 'Copy failed')}>⧉ Copy</button></div>
         <p class="muted small" style="margin-top:10px">
           Use it as the base URL in any client, with your gateway key.
           {#if remote.expiresAt}Expires {fmtDate(remote.expiresAt)} ({fmtRelative(remote.expiresAt)}).{/if}</p>
       {:else}
-        <p class="muted" style="margin-top:16px">Turn the link on to get a shareable HTTPS endpoint for your phone, laptop or a teammate.</p>
+        <p class="muted" style="margin-top:12px">Turn the link on to get a shareable HTTPS endpoint for your phone, laptop or a teammate.</p>
       {/if}
 
-      <div class="grid g2" style="margin-top:16px">
+      <div class="grid g2" style="margin-top:12px">
         <div class="field"><label for="rl-expiry">Link expiry</label>
           <select id="rl-expiry" bind:value={expiry}>
             <option value="1h">1 hour</option><option value="24h">24 hours</option>

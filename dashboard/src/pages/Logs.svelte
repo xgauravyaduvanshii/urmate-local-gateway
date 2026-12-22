@@ -62,7 +62,7 @@
     ['client', 'Client'], ['path', 'Path'], ['status', 'Status'], ['latency', 'Latency'], ['tokens', 'Tokens']];
 </script>
 
-<div class="row" style="margin-bottom:14px">
+<div class="row" style="margin-bottom:10px">
   <div class="tabs" aria-label="Filter by level">
     {#each [['all', `All ${counts.all}`], ['info', `Info ${counts.info}`], ['warn', `Warn ${counts.warn}`], ['error', `Errors ${counts.error}`]] as [id, label]}
       <button class={level === id ? 'active' : ''} aria-pressed={level === id} onclick={() => (level = id)}>{label}</button>
@@ -78,7 +78,7 @@
   </span>
 </div>
 
-<div class="row" style="margin-bottom:16px;gap:8px">
+<div class="row" style="margin-bottom:12px;gap:8px">
   <select style="width:auto" bind:value={statusClass} aria-label="Filter by status">
     <option value="all">Any status</option><option value="2xx">2xx success</option>
     <option value="4xx">4xx client error</option><option value="5xx">5xx server error</option>
@@ -144,7 +144,7 @@
       </dl>
       <h4 style="margin:0 0 10px">Raw record</h4>
       <pre class="snippet">{JSON.stringify(detail, null, 2)}</pre>
-      <button class="btn" style="width:100%;margin-top:16px"
+      <button class="btn" style="width:100%;margin-top:12px"
         onclick={async () => toast(await copyText(JSON.stringify(detail, null, 2)) ? 'Entry copied' : 'Copy failed')}>
         ⧉ Copy JSON</button>
     </div>

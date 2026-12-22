@@ -8,7 +8,9 @@
   let unreachable = $state(false);
   let busy = $state('');
   let port = $state(8767);
-  let model = $state('gemini-3.6-flash');
+  let model = $state('gemini-auto');
+  let refreshing = $state(false);
+  let thinking = $state('medium');
   let chatInput = $state('');
   let chatMessages = $state([]);
   let chatting = $state(false);
@@ -30,14 +32,53 @@
       status = await api('/api/geminiweb/status');
       unreachable = false;
       port = status.port;
-    } catch { unreachable = true; }
+      return true;
+    } catch { unreachable = true; return false; }
   }
   onMount(loadStatus);
+
+  // Reload status + model list (mirrors the MuseAI page refresh button).
+  async function refreshStatus() {
+    if (refreshing) return;
+    refreshing = true;
+    const ok = await loadStatus();
+    refreshing = false;
+    if (ok) { refresh?.(); toast?.('Gemini Web status refreshed'); }
+    else toast?.('Could not reach the gateway — is it running?', true);
+  }
+
+  const CATALOG = [
+    { id: 'gemini-auto', label: 'Auto', badge: 'Default' },
+    { id: 'gemini-helium', label: 'Helium' },
+    { id: 'gemini-neon', label: 'Neon', locked: true, badge: 'Locked' },
+    { id: 'gemini-carbon', label: 'Carbon', locked: true, badge: 'Locked' }
+  ];
+  // API models may be plain ids or objects with label/plan/locked metadata;
+  // merge them over the catalog so badges and locked state always render.
+  function normModel(m) {
+    if (typeof m === 'string') return { id: m, label: m };
+    const id = m.id || m.name || m.model || '';
+    return { id, label: m.label || m.displayName || m.name || id,
+      locked: !!(m.locked || m.disabled), badge: m.badge || m.plan || '' };
+  }
+  const models = $derived.by(() => {
+    const byId = new Map(CATALOG.map((m) => [m.id, { ...m }]));
+    for (const raw of status?.models || []) {
+      const m = normModel(raw);
+      if (!m.id) continue;
+      const known = byId.get(m.id);
+      byId.set(m.id, known
+        ? { ...known, ...m, label: m.label !== m.id ? m.label : known.label,
+            badge: m.badge || known.badge, locked: m.locked || !!known.locked }
+        : m);
+    }
+    return [...byId.values()];
+  });
 
   async function act(name, fn, okMsg) {
     busy = name;
     try { await fn(); await loadStatus(); refresh?.(); if (okMsg) toast?.(okMsg); }
-    catch (e) { toast?.(e.message || String(e)); }
+    catch (e) { toast?.(e.message || String(e), true); }
     busy = '';
   }
 
@@ -49,7 +90,7 @@
     chatting = true;
     try {
       const r = await api('/api/geminiweb/chat', { method: 'POST', body: {
-        model, messages: chatMessages.map(m => ({ role: m.role, content: m.content }))
+        model, thinkingLevel: thinking, reasoning_effort: thinking, messages: chatMessages.map(m => ({ role: m.role, content: m.content }))
       }});
       const reply = r?.choices?.[0]?.message?.content || '(empty reply)';
       chatMessages = [...chatMessages, { role: 'assistant', content: reply }];
@@ -61,12 +102,23 @@
 </script>
 
 <div class="page-head">
+  <div>
   <h2>Gemini Web <span class="badge new">NEW</span></h2>
-  <p>Your own gemini.google.com session as an OpenAI-compatible provider — no API key needed. Sync cookies with the companion extension, start the sidecar, and route <code>geminiweb/gemini-3.6-flash</code> from any client.</p>
+  <p>Your own gemini.google.com session as an OpenAI-compatible provider — no API key needed. Sync cookies with the companion extension, start the sidecar, and route <code>geminiweb/gemini-auto</code> from any client.</p>
+  </div>
+  <button class="btn sm refresh-btn" disabled={refreshing} onclick={refreshStatus}
+    title="Reload Gemini Web status and models" aria-label="Refresh Gemini Web status">
+    <span class="spin-ico {refreshing ? 'spin' : ''}" aria-hidden="true">↻</span>
+    {refreshing ? 'Refreshing…' : 'Refresh status'}</button>
 </div>
 
 {#if unreachable}
-  <div class="card empty">Gateway API unreachable — start the gateway and refresh.</div>
+  <div class="card empty">Gateway API unreachable — start the gateway, then retry.
+    <div class="row" style="justify-content:center;margin-top:10px">
+      <button class="btn sm refresh-btn" disabled={refreshing} onclick={refreshStatus}>
+        <span class="spin-ico {refreshing ? 'spin' : ''}" aria-hidden="true">↻</span>
+        {refreshing ? 'Refreshing…' : 'Retry'}</button>
+    </div></div>
 {:else if status}
   <div class="card">
     <div class="row">
@@ -84,7 +136,18 @@
       <label>Port <input type="number" bind:value={port} min="1024" max="65535" style="width:90px"></label>
       <button class="btn" disabled={busy} onclick={() => act('port', () => api('/api/geminiweb/config', { method: 'POST', body: { port } }), 'Port saved')}>Save port</button>
     </div>
-    <p>Models: {#each status.gatewayModels as m}<code>{m}</code> {/each}</p>
+    <div class="model-list" aria-label="Gemini Web models">
+      {#each models as m (m.id)}
+        <button class="model-chip {model === m.id ? 'selected' : ''} {m.locked ? 'locked' : ''}"
+          disabled={m.locked} aria-pressed={model === m.id}
+          title={m.locked ? `${m.label} is locked on your plan` : `Use ${m.label}`}
+          onclick={() => (model = m.id)}>
+          {#if m.locked}<span aria-hidden="true">🔒</span>{/if}{m.label}
+          <code>geminiweb/{m.id}</code>
+          {#if m.badge}<span class="badge {m.locked ? 'locked' : m.badge === 'Default' ? 'new' : 'plan'}">{m.badge}</span>{/if}
+        </button>
+      {/each}
+    </div>
   </div>
 
   <div class="card">
@@ -95,9 +158,18 @@
   <div class="card">
     <h3>Test chat</h3>
     <div class="row">
-      <select bind:value={model}>
-        {#each status.models as m}<option value={m}>{m}</option>{/each}
+      <select bind:value={model} aria-label="Model" style="max-width:320px">
+        {#each models as m (m.id)}
+          <option value={m.id} disabled={m.locked}>{m.locked ? '🔒 ' : ''}{m.label}{m.badge ? ` · ${m.badge}` : ''}</option>
+        {/each}
       </select>
+      <span class="seg-label" id="geminiweb-seg">Thinking</span>
+      <span class="segmented" role="group" aria-labelledby="geminiweb-seg">
+        {#each [['low', 'Low'], ['medium', 'Medium'], ['high', 'High']] as [value, label]}
+          <button class={thinking === value ? 'active' : ''} aria-pressed={thinking === value}
+            onclick={() => (thinking = value)}>{label}</button>
+        {/each}
+      </span>
     </div>
     <div class="chat-log">
       {#each chatMessages as m}
@@ -112,12 +184,15 @@
     </div>
     {#if !status.running}<p>Start Gemini Web above to test chat.</p>{/if}
   </div>
+{:else}
+  <div class="card empty" role="status"><span class="spin" style="display:inline-block" aria-hidden="true">↻</span>
+    Loading Gemini Web status…</div>
 {/if}
 
 <style>
-  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin: 10px 0; }
-  .chat-log { display: flex; flex-direction: column; gap: 8px; margin: 12px 0; max-height: 420px; overflow-y: auto; overflow-x: hidden; }
-  .bubble { padding: 10px 14px; border-radius: 16px; white-space: pre-wrap; max-width: 100%; overflow-wrap: anywhere; word-break: break-word; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 8px 0; }
+  .chat-log { display: flex; flex-direction: column; gap: 7px; margin: 10px 0; max-height: 380px; overflow-y: auto; overflow-x: hidden; }
+  .bubble { padding: 8px 12px; border-radius: 13px; white-space: pre-wrap; max-width: 100%; overflow-wrap: anywhere; word-break: break-word; }
   .bubble.user { align-self: flex-end; background: rgba(255,45,85,.18); }
   .bubble.assistant { align-self: flex-start; background: rgba(255,255,255,.06); }
 </style>

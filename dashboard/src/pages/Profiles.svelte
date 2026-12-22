@@ -50,7 +50,7 @@
     form: { ...structuredClone(p), fallbackText: (p.fallback || []).join(', ') } });
 </script>
 
-<div class="row" style="margin-bottom:16px">
+<div class="row" style="margin-bottom:12px">
   <span class="pill pink">{profiles.length} profiles</span>
   <DemoPill {demo} endpoint="/api/profiles"/>
   <span class="muted small">One active profile decides where every request goes.</span>
@@ -77,7 +77,7 @@
         {#if p.fallback?.length}
           <p class="muted small" style="margin-top:10px">Fallback chain: {#each p.fallback as f, i}<code>{f}</code>{i < p.fallback.length - 1 ? ' → ' : ''}{/each}</p>
         {/if}
-        <div class="row" style="margin-top:14px;border-top:1px solid rgba(255,255,255,.06);padding-top:14px">
+        <div class="row" style="margin-top:10px;border-top:1px solid rgba(255,255,255,.06);padding-top:14px">
           <button class="btn sm" onclick={() => openEdit(p)}>Edit</button>
           <button class="btn sm" onclick={() => duplicate(p)}>Duplicate</button>
           <button class="btn sm danger right" disabled={p.active} onclick={() => remove(p)}>Delete</button>
@@ -109,7 +109,7 @@
           </div>
         {/each}
         <button class="btn sm" onclick={() => { drawer.form.rules.push({ match: '', target: '', effort: 'medium' }); drawer = drawer; }}>+ Add rule</button>
-        <div class="field" style="margin-top:16px"><label for="pf-fb">Fallback chain (comma separated)</label>
+        <div class="field" style="margin-top:12px"><label for="pf-fb">Fallback chain (comma separated)</label>
           <input id="pf-fb" bind:value={drawer.form.fallbackText} placeholder="combo/fast, ollama/llama3.1"/></div>
         <button class="btn primary" style="width:100%;padding:14px;margin-top:8px" onclick={save}>
           {drawer.mode === 'edit' ? 'Save changes' : 'Create profile'}</button>

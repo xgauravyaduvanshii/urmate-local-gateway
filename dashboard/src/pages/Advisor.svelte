@@ -35,7 +35,7 @@
   }
 </script>
 
-<div class="row" style="margin-bottom:16px">
+<div class="row" style="margin-bottom:12px">
   <span class="pill pink">{visible.filter(r => !r.applied).length} open recommendations</span>
   {#if saving}<span class="pill">≈ {fmtMoney(saving)}/mo potential saving</span>{/if}
   <DemoPill {demo} endpoint="/api/advisor"/>
@@ -74,16 +74,16 @@
   <form class="card" style="align-self:start" onsubmit={ask}>
     <h3>Ask the advisor</h3>
     <p class="sub">Answers from your local usage, quota and routing data. Nothing leaves this machine unless a provider model is configured for it.</p>
-    <div class="field" style="margin-top:16px"><label for="adv-q">Question</label>
+    <div class="field" style="margin-top:12px"><label for="adv-q">Question</label>
       <textarea id="adv-q" rows="3" placeholder="Why are Gemini requests failing? How do I cut cost?"
         bind:value={question}></textarea></div>
     <button class="btn primary" style="width:100%;padding:13px" type="submit" disabled={asking}>
       {asking ? 'Thinking…' : 'Ask'}</button>
     {#if answer}
-      <div class="msg assistant" style="max-width:100%;margin-top:16px" role="status">
+      <div class="msg assistant" style="max-width:100%;margin-top:12px" role="status">
         <div class="who">Advisor</div>{answer}</div>
     {/if}
-    <div class="row" style="margin-top:14px;gap:6px">
+    <div class="row" style="margin-top:10px;gap:6px">
       {#each ['Cut my cost', 'Fix rate limits', 'Fastest setup?'] as q}
         <button type="button" class="btn sm" onclick={() => (question = q)}>{q}</button>
       {/each}

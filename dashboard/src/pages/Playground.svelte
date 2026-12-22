@@ -678,7 +678,7 @@
       {/if}
 
       {#if pinnedModels.length}
-        <div class="side-label" style="margin-top:18px">PINNED MODELS</div>
+        <div class="side-label" style="margin-top:12px">PINNED MODELS</div>
         {#each pinnedModels as id (id)}
           <button class="pin-model {model === id ? 'active' : ''}" onclick={() => (model = id)}>
             <span class="dot"></span>
@@ -1027,7 +1027,7 @@
   .param label b{color:var(--rose);float:right}
 
   .messages{display:flex;flex-direction:column;gap:22px;overflow-y:auto;padding:24px 26px;min-height:420px;max-height:62vh}
-  .chips{display:flex;gap:8px;flex-wrap:wrap;justify-content:center;margin-top:18px}
+  .chips{display:flex;gap:8px;flex-wrap:wrap;justify-content:center;margin-top:12px}
   .chip{background:var(--panel2);border:1px solid var(--border);color:var(--muted);border-radius:999px;padding:8px 14px;font-size:13px}
   .chip:hover{color:#fff;border-color:rgba(255,77,141,.55)}
   .msg-row{display:flex;gap:12px;align-items:flex-start}

@@ -221,6 +221,17 @@
     upd = { ...upd, stage: 'error',
       error: 'Gateway did not come back after restart — check update-restart.log in the gateway home, or roll back with: ulg update --rollback' };
   }
+  // Manual fallback when automatic install cannot write (permissions,
+  // read-only install dir, …): direct asset link if the API gave one,
+  // otherwise the matching GitHub release page.
+  const updManualUrl = $derived(
+    upd.asset?.downloadUrl || upd.asset?.url || upd.asset?.browserDownloadUrl
+    || upd.asset?.browser_download_url
+    || (upd.latest
+      ? `https://github.com/xgauravyaduvanshii/urmate-local-gateway/releases/tag/v${upd.latest}`
+      : 'https://github.com/xgauravyaduvanshii/urmate-local-gateway/releases/latest'));
+  const updPermHint = $derived(/permission|denied|read-only|readonly|eacces|eperm|not permitted/i
+    .test(upd.error || ''));
   const updLabel = $derived(
     upd.stage === 'checking' ? 'Checking for updates…'
     : upd.stage === 'available' ? `Update available: v${upd.latest}`
@@ -276,6 +287,13 @@
     collapsed = !collapsed;
     try { localStorage.setItem('ulg-sidebar-collapsed', collapsed ? '1' : '0'); } catch { /* noop */ }
   }
+  // Collapsed rail has no visible toggle button: the logo itself expands
+  // (hover/focus reveals the expand icon). Expanded, it goes to Overview;
+  // the visible collapse button stays next to it.
+  function brandLogoClick() {
+    if (collapsed && window.innerWidth > 860) toggleSidebar();
+    else go('overview');
+  }
 
   // Recent chats: titles from the Chat page's localStorage history.
   let recentChats = $state([]);
@@ -310,7 +328,13 @@
   {/if}
   <aside class="side {navOpen ? 'open' : ''}" aria-label="Sidebar">
     <div class="brand">
-      <img class="logo" src="./logo.png" alt="" aria-hidden="true"/>
+      <button class="brand-logo" onclick={brandLogoClick}
+        aria-label={collapsed ? 'Expand sidebar' : 'Urmate Local Gateway — Overview'}
+        aria-expanded={!collapsed}
+        title={collapsed ? 'Expand sidebar' : 'Urmate Local Gateway — Overview'}>
+        <img class="logo" src="./logo.png" alt="" aria-hidden="true"/>
+        <span class="expand-ico" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><path d="M9.5 4.5v15M13 9.5l3 2.5-3 2.5"/></svg></span>
+      </button>
       <div class="brand-text"><span class="brand-name">Urmate</span>
         <span class="brand-sub">Local Gateway</span></div>
       {#if data?.overview?.version}<span class="ver">v{data.overview.version}</span>{/if}
@@ -389,13 +413,28 @@
             <button class="btn primary sm" onclick={applyUpdate}>Download &amp; restart</button>
             <button class="btn sm" onclick={() => (upd = { ...upd, stage: 'available' })}>Cancel</button>
           </div>
+          <a class="update-sub" href={updManualUrl} target="_blank" rel="noreferrer">
+            Or download v{upd.latest} manually ↗</a>
         {:else if upd.stage === 'applied'}
-          {#if upd.error}<p class="update-sub update-err">{upd.error}</p>{/if}
+          {#if upd.error}<p class="update-sub update-err" role="alert">{upd.error}</p>{/if}
           <button class="btn primary sm update-action" onclick={() => restartGateway(true)}>
             Restart anyway</button>
+          <div class="update-manual">
+            <p class="update-sub">If restart keeps failing, install manually: download the
+              release, replace the gateway binary, then start it again.</p>
+            <a class="btn sm update-action" href={updManualUrl} target="_blank" rel="noreferrer">
+              Download manually ↗</a>
+          </div>
         {:else if upd.stage === 'error'}
-          <p class="update-sub update-err">{upd.error}</p>
-          <button class="btn sm update-action" onclick={checkUpdate}>Retry check</button>
+          <p class="update-sub update-err" role="alert">{upd.error}</p>
+          <div class="update-manual">
+            <p class="update-sub">{updPermHint
+              ? 'Automatic install could not write to the install folder (permission denied). Download the release manually, replace the gateway binary (or run the gateway from a folder you own), then restart it.'
+              : 'You can still update manually: download the release, replace the gateway binary, then restart it.'}</p>
+            <a class="btn primary sm update-action" href={updManualUrl} target="_blank" rel="noreferrer">
+              Download manually ↗</a>
+            <button class="btn sm update-action" onclick={checkUpdate}>Retry check</button>
+          </div>
         {:else if upd.stage === 'uptodate' && upd.note}
           <p class="update-sub">{upd.note}</p>
         {/if}
@@ -452,7 +491,7 @@
     </div>
 
     {#if !data}
-      <div class="card empty" style="padding:90px 20px" role="status"><div class="big">✦</div>{$t('loading')}</div>
+      <div class="card empty" style="padding:56px 20px" role="status"><div class="big">✦</div>{$t('loading')}</div>
     {:else}
       {#if data.demo}
         <div class="banner" role="status">⚠ <span><b>{$t('demoData')}</b> — the gateway API is unreachable from here, so sample data is shown and changes stay in this tab. Start the gateway and hit ↻ for live data.</span></div>

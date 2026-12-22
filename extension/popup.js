@@ -96,11 +96,13 @@ document.getElementById("copyConfigBtn").addEventListener("click", () =>
 const syncStatusEl = document.getElementById("syncStatus");
 const geminiSyncStatusEl = document.getElementById("geminiSyncStatus");
 const claudeSyncStatusEl = document.getElementById("claudeSyncStatus");
+const chatgptSyncStatusEl = document.getElementById("chatgptSyncStatus");
 async function loadSyncSettings() {
   const s = await chrome.storage.local.get(
     ["projectUrl", "password", "autoSync", "lastSync", "lastSyncResult",
      "lastGeminiSync", "lastGeminiSyncResult",
-     "lastClaudeSync", "lastClaudeSyncResult", "tunlToken"]);
+     "lastClaudeSync", "lastClaudeSyncResult",
+     "lastChatGptSync", "lastChatGptSyncResult", "tunlToken"]);
   document.getElementById("projectUrl").value = s.projectUrl || "http://127.0.0.1:20200";
   document.getElementById("syncPassword").value = s.password || "";
   document.getElementById("autoSync").checked = !!s.autoSync;
@@ -113,13 +115,17 @@ async function loadSyncSettings() {
   claudeSyncStatusEl.textContent = s.lastClaudeSync ?
     "Last Claude sync: " + s.lastClaudeSync + " - " +
       (s.lastClaudeSyncResult || "") : "";
+  chatgptSyncStatusEl.textContent = s.lastChatGptSync ?
+    "Last ChatGPT sync: " + s.lastChatGptSync + " - " +
+      (s.lastChatGptSyncResult || "") : "";
 }
 const badgeEl = document.getElementById("syncBadge");
 const geminiBadgeEl = document.getElementById("geminiBadge");
 const claudeBadgeEl = document.getElementById("claudeBadge");
+const chatgptBadgeEl = document.getElementById("chatgptBadge");
 function refreshBadge() {
   const on = document.getElementById("autoSync").checked;
-  for (const el of [badgeEl, geminiBadgeEl, claudeBadgeEl]) {
+  for (const el of [badgeEl, geminiBadgeEl, claudeBadgeEl, chatgptBadgeEl]) {
     el.textContent = on ? "● ON" : "● OFF";
     el.className = "badge " + (on ? "on" : "off");
   }
@@ -228,6 +234,40 @@ document.getElementById("syncClaudeBtn").addEventListener("click", async () => {
   await loadSyncSettings();
   refreshBadge();
   refreshClaudeCount();
+});
+
+// --- ChatGPT Web sync (same gateway URL + password + auto-sync toggle) ---
+// Cookie values/names are never shown — masked count only.
+async function refreshChatGptCount() {
+  const el = document.getElementById("chatgptCookieCount");
+  try {
+    const cookies = await chrome.cookies.getAll({ domain: "chatgpt.com" });
+    el.textContent = "ChatGPT cookies: " + cookies.length + " found";
+  } catch (e) {
+    el.textContent = "";
+  }
+}
+refreshChatGptCount();
+
+document.getElementById("openChatGptBtn").addEventListener("click", async () => {
+  const tabs = await chrome.tabs.query({ url: "https://chatgpt.com/*" });
+  if (tabs.length && tabs[0].id != null) {
+    await chrome.tabs.update(tabs[0].id, { active: true });
+    if (tabs[0].windowId != null) {
+      await chrome.windows.update(tabs[0].windowId, { focused: true });
+    }
+  } else {
+    await chrome.tabs.create({ url: "https://chatgpt.com/" });
+  }
+  window.close();
+});
+
+document.getElementById("syncChatGptBtn").addEventListener("click", async () => {
+  chatgptSyncStatusEl.textContent = "Syncing ChatGPT...";
+  await chrome.runtime.sendMessage({ type: "syncChatGptNow" });
+  await loadSyncSettings();
+  refreshBadge();
+  refreshChatGptCount();
 });
 
 // --- Tunl login setup ---
