@@ -103,6 +103,245 @@ pub fn get_preset(id: &str) -> Option<&'static Preset> {
     PRESETS.iter().find(|x| x.id == id)
 }
 
+// ---------- Built-in OAuth presets ----------
+//
+// One-click sign-in presets seeded in code and merged with the user's
+// `oauthProviders` config (a user entry with the same id overrides the
+// preset). Rules these presets follow:
+//
+// * NO client secrets, ever. Only public-client flows: PKCE (S256) or
+//   RFC 8628 device code, where the client id alone identifies the app.
+// * A client id is only seeded where the provider's flow is genuinely a
+//   public-client flow open to this app: OpenAI's documented dynamic
+//   registration for open-source apps (`dynamic_agent_client`, the real
+//   client id is issued per user at sign-in), OpenRouter's
+//   no-registration PKCE flow (no client id at all), and the shared
+//   public device-flow clients xAI / Kimi Code / Qwen Code ship in
+//   their CLIs (consent screens may name that product family; we send
+//   truthful attribution where the provider supports it, e.g. xAI's
+//   `referrer`).
+// * Where reuse is prohibited or a secret/own registration is required
+//   (Anthropic Claude Code client, Google Gemini CLI client, GitHub,
+//   Hugging Face), the preset is an own-app template: endpoints and
+//   scopes prefilled, client id blank, Connect disabled until the user
+//   registers their own app and pastes its client id. Nothing is faked.
+
+use crate::config::{Config, OAuthProvider};
+
+#[derive(Debug, Clone)]
+pub struct OAuthPreset {
+    pub id: &'static str,
+    pub name: &'static str,
+    /// "chatgpt-dynamic" | "openrouter-pkce" | "device" | "pkce" |
+    /// "own-app-device" | "own-app-pkce"
+    pub flow: &'static str,
+    pub auth_url: &'static str,
+    pub token_url: &'static str,
+    pub device_url: &'static str,
+    /// Public client id; empty for OpenRouter (none exists) and for
+    /// own-app templates (the user supplies their own).
+    pub client_id: &'static str,
+    pub scopes: &'static [&'static str],
+    pub description: &'static str,
+    /// Where the flow/endpoints were verified (public docs/source).
+    pub source_url: &'static str,
+    /// Where the user registers their own app (own-app templates).
+    pub setup_url: &'static str,
+    pub requires_own_app: bool,
+    /// Device flow also carries a PKCE challenge (Qwen).
+    pub device_pkce: bool,
+    /// Extra form fields for the device-authorization request.
+    pub device_params: &'static [(&'static str, &'static str)],
+    /// Extra form fields for every token request (exchange + refresh).
+    pub token_params: &'static [(&'static str, &'static str)],
+}
+
+impl OAuthPreset {
+    pub fn to_provider(&self) -> OAuthProvider {
+        OAuthProvider {
+            id: self.id.to_string(),
+            name: self.name.to_string(),
+            auth_url: self.auth_url.to_string(),
+            token_url: self.token_url.to_string(),
+            device_url: self.device_url.to_string(),
+            client_id: self.client_id.to_string(),
+            client_secret_env: String::new(),
+            scopes: self.scopes.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+    /// True when Connect can start without the user configuring anything.
+    pub fn one_click(&self) -> bool {
+        !self.requires_own_app
+    }
+}
+
+const fn op(
+    id: &'static str, name: &'static str, flow: &'static str,
+    auth_url: &'static str, token_url: &'static str, device_url: &'static str,
+    client_id: &'static str, scopes: &'static [&'static str],
+    description: &'static str, source_url: &'static str,
+) -> OAuthPreset {
+    OAuthPreset {
+        id, name, flow, auth_url, token_url, device_url, client_id, scopes,
+        description, source_url, setup_url: "", requires_own_app: false,
+        device_pkce: false, device_params: &[], token_params: &[],
+    }
+}
+
+pub static OAUTH_PRESETS: &[OAuthPreset] = &[
+    // OpenAI Sign in with ChatGPT, open-source dynamic registration:
+    // `dynamic_agent_client` is only the first-time entrypoint; the
+    // callback issues a per-user client id which we store with the
+    // token and reuse for exchange/refresh/re-sign-in. Loopback
+    // redirect must be http://127.0.0.1:<port>/auth/callback.
+    op("chatgpt", "ChatGPT (Sign in with ChatGPT)", "chatgpt-dynamic",
+       "https://auth.openai.com/api/accounts/authorize",
+       "https://auth.openai.com/api/accounts/oauth/token", "",
+       "dynamic_agent_client",
+       &["openid", "profile", "email", "offline_access", "resource.invoke", "chatgpt.tokens.use.direct"],
+       "One click: OpenAI registers this app for your ChatGPT account at first sign-in (no client id or secret to paste) and issues it a client id. Browser and gateway must be on the same machine (loopback callback). ChatGPT plan usage needs an eligible Plus/Pro plan.",
+       "https://developers.openai.com/siwc/token-sharing-open-source/sign-in"),
+    // OpenRouter: no client registration at all; PKCE exchange returns
+    // an API key, which Connect also saves into the OpenRouter provider.
+    op("openrouter", "OpenRouter", "openrouter-pkce",
+       "https://openrouter.ai/auth",
+       "https://openrouter.ai/api/v1/auth/keys", "",
+       "", &[],
+       "One click: OpenRouter's PKCE sign-in needs no client id or secret. It returns an API key, which is saved into your OpenRouter provider so models work immediately.",
+       "https://openrouter.ai/docs/guides/overview/auth/oauth"),
+    // xAI: shared public Grok CLI device-flow client (no secret, no
+    // per-app registration program). `referrer` is xAI's requested
+    // attribution so logins name this app, not Grok CLI.
+    OAuthPreset {
+        device_params: &[("referrer", "urmate-local-gateway")],
+        ..op("xai-grok", "xAI Grok", "device",
+       "https://auth.x.ai/oauth2/authorize",
+       "https://auth.x.ai/oauth2/token",
+       "https://auth.x.ai/oauth2/device/code",
+       "b1a00492-073a-47ea-816f-4c329264a828",
+       &["openid", "profile", "email", "offline_access", "grok-cli:access", "api:access"],
+       "One click device-code sign-in with your SuperGrok / X Premium account, using xAI's shared public Grok CLI client (no secret; the consent screen may name Grok). We identify this app to xAI with referrer=urmate-local-gateway.",
+       "https://pkg.go.dev/github.com/router-for-me/CLIProxyAPI/v7@v7.2.78/internal/auth/xai")
+    },
+    // Kimi Code: public device-flow client from Moonshot's kimi-cli;
+    // the endpoint requires X-Msh-* device headers (added by the
+    // gateway with a stable per-install device id).
+    op("kimi-code", "Kimi Code", "device",
+       "",
+       "https://auth.kimi.com/api/oauth/token",
+       "https://auth.kimi.com/api/oauth/device_authorization",
+       "17e5f671-d194-4dfb-9706-5516cb48c098",
+       &[],
+       "One click device-code sign-in with your Kimi account (Kimi Code membership), using the public Kimi Code device-flow client (no secret).",
+       "https://github.com/anomalyco/opencode/issues/12156"),
+    // Qwen Code: current subscription device flow at auth.qwen.ai with
+    // the qwen-code-cli public client; device request carries PKCE.
+    OAuthPreset {
+        device_pkce: true,
+        ..op("qwen-code", "Qwen Code", "device",
+       "",
+       "https://auth.qwen.ai/api/oauth/token",
+       "https://auth.qwen.ai/api/oauth/device/code",
+       "qwen-code-cli",
+       &["model:invoke", "profile:read"],
+       "One click device-code sign-in with your Qwen account (Plus/Pro subscription for Qwen Code), using the public qwen-code-cli device-flow client with PKCE (no secret).",
+       "https://npm.io/package/opencode-qwen-plugin")
+    },
+    // ---- Own-app templates: endpoints/scopes prefilled, the user
+    // registers their own app and pastes only its client id. ----
+    OAuthPreset {
+        requires_own_app: true,
+        setup_url: "https://github.com/settings/applications/new",
+        ..op("github", "GitHub (your own app)", "own-app-device",
+       "https://github.com/login/oauth/authorize",
+       "https://github.com/login/oauth/access_token",
+       "https://github.com/login/device/code",
+       "", &["read:user"],
+       "Optional, your own app: GitHub has no shared public client for third-party apps. Register a GitHub OAuth/GitHub App, enable Device Flow, then Edit this preset and paste its client id (device flow needs no secret).",
+       "https://github.com/settings/applications/new")
+    },
+    OAuthPreset {
+        requires_own_app: true,
+        setup_url: "https://huggingface.co/settings/applications/new",
+        ..op("huggingface", "Hugging Face (your own app)", "own-app-device",
+       "https://huggingface.co/oauth/authorize",
+       "https://huggingface.co/oauth/token",
+       "https://huggingface.co/oauth/device",
+       "", &["openid", "profile", "inference-api"],
+       "Optional, your own app: create a public (no-secret) Hugging Face OAuth app, then Edit this preset and paste its client id. Device flow is preferred; no secret needed for a public app.",
+       "https://huggingface.co/docs/hub/oauth")
+    },
+    OAuthPreset {
+        requires_own_app: true,
+        setup_url: "https://console.cloud.google.com/apis/credentials",
+        ..op("google-gemini", "Google / Gemini (your own app)", "own-app-pkce",
+       "https://accounts.google.com/o/oauth2/v2/auth",
+       "https://oauth2.googleapis.com/token", "",
+       "", &["openid", "email", "profile", "https://www.googleapis.com/auth/cloud-platform"],
+       "Optional, your own app: Google's Gemini CLI client is not for third-party reuse (and its token exchange needs that client's secret, which we never ship). Create your own Google Cloud OAuth client, register the redirect URI shown above, then Edit this preset and paste its client id; if Google requires a secret for your client type, set it in an env var and name it in Client secret env.",
+       "https://console.cloud.google.com/apis/credentials")
+    },
+    OAuthPreset {
+        requires_own_app: true,
+        setup_url: "https://platform.claude.com/docs/en/manage-claude/oauth-apps/linked-billing/set-up-your-app",
+        ..op("anthropic", "Anthropic Claude (your own app)", "own-app-pkce",
+       "https://auth.claude.com/oauth/authorize",
+       "https://auth.claude.com/v1/oauth/token", "",
+       "", &["openid", "profile", "email", "offline_access", "billing:attribution"],
+       "Optional, your own app: Anthropic prohibits reusing the Claude Code client in third-party tools, so it is not seeded. Create your own Claude Platform OAuth app (beta; exact-match HTTPS redirect URI, so register a tunnel/HTTPS callback), then Edit this preset and paste its client id.",
+       "https://platform.claude.com/docs/en/manage-claude/oauth-apps/linked-billing/set-up-your-app")
+    },
+];
+
+pub fn get_oauth_preset(id: &str) -> Option<&'static OAuthPreset> {
+    OAUTH_PRESETS.iter().find(|x| x.id == id)
+}
+
+/// One OAuth provider as the gateway sees it: a built-in preset, a user
+/// override of a preset, or a purely user-configured provider.
+#[derive(Debug, Clone)]
+pub struct MergedOAuthProvider {
+    pub provider: OAuthProvider,
+    pub preset: Option<&'static OAuthPreset>,
+    /// True when a user `oauthProviders` entry replaces the preset.
+    pub overridden: bool,
+}
+
+/// Built-in presets merged with user `oauthProviders`; a user entry with
+/// a preset's id wins, user-only entries follow in config order.
+pub fn merged_oauth_providers(cfg: &Config) -> Vec<MergedOAuthProvider> {
+    let mut out: Vec<MergedOAuthProvider> = Vec::new();
+    for preset in OAUTH_PRESETS {
+        match cfg.oauth_providers.iter().find(|p| p.id == preset.id) {
+            Some(user) => out.push(MergedOAuthProvider {
+                provider: user.clone(),
+                preset: Some(preset),
+                overridden: true,
+            }),
+            None => out.push(MergedOAuthProvider {
+                provider: preset.to_provider(),
+                preset: Some(preset),
+                overridden: false,
+            }),
+        }
+    }
+    for user in &cfg.oauth_providers {
+        if get_oauth_preset(&user.id).is_none() {
+            out.push(MergedOAuthProvider {
+                provider: user.clone(),
+                preset: None,
+                overridden: false,
+            });
+        }
+    }
+    out
+}
+
+pub fn find_oauth_provider(cfg: &Config, id: &str) -> Option<MergedOAuthProvider> {
+    merged_oauth_providers(cfg).into_iter().find(|m| m.provider.id == id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -135,5 +374,71 @@ mod tests {
         assert!(!local.requires_api_key);
         assert_eq!(get_preset("openai-responses").unwrap().adapter, "responses");
         assert_eq!(get_preset("anthropic").unwrap().env_key, "ANTHROPIC_API_KEY");
+    }
+
+    #[test]
+    fn oauth_presets_are_public_client_only() {
+        let mut seen = HashSet::new();
+        for preset in OAUTH_PRESETS {
+            assert!(seen.insert(preset.id), "duplicate oauth preset {}", preset.id);
+            assert!(preset.token_url.starts_with("https://"), "{}", preset.id);
+            assert!(!preset.source_url.is_empty(), "{} needs a source", preset.id);
+            let provider = preset.to_provider();
+            // No secret is ever seeded, in any form.
+            assert!(provider.client_secret_env.is_empty(), "{}", preset.id);
+            if preset.requires_own_app {
+                // Own-app templates ship no client id to impersonate.
+                assert!(preset.client_id.is_empty(), "{}", preset.id);
+                assert!(!preset.setup_url.is_empty(), "{}", preset.id);
+                assert!(!preset.one_click(), "{}", preset.id);
+            } else if preset.id != "openrouter" {
+                // One-click presets carry a public client id (OpenRouter
+                // genuinely has none).
+                assert!(!preset.client_id.is_empty(), "{}", preset.id);
+            }
+            if preset.flow.contains("device") {
+                assert!(preset.device_url.starts_with("https://"), "{}", preset.id);
+            }
+        }
+        // The prohibited/secret-bearing clients are NOT seeded.
+        for preset in OAUTH_PRESETS {
+            assert!(!preset.client_id.contains("9d1c250a"), "Claude Code client seeded");
+            assert!(!preset.client_id.contains("apps.googleusercontent.com"), "Gemini CLI client seeded");
+            assert!(!preset.client_id.contains("Iv1."), "Copilot/VS Code client seeded");
+        }
+        assert_eq!(get_oauth_preset("chatgpt").unwrap().client_id, "dynamic_agent_client");
+        assert!(get_oauth_preset("openrouter").unwrap().client_id.is_empty());
+        assert!(get_oauth_preset("qwen-code").unwrap().device_pkce);
+    }
+
+    #[test]
+    fn oauth_presets_merge_with_user_overrides() {
+        let mut cfg = Config::default();
+        let merged = merged_oauth_providers(&cfg);
+        assert_eq!(merged.len(), OAUTH_PRESETS.len());
+        assert!(merged.iter().all(|m| m.preset.is_some() && !m.overridden));
+
+        // A user entry with a preset id overrides it in place; a
+        // user-only entry is appended.
+        cfg.oauth_providers.push(OAuthProvider {
+            id: "xai-grok".into(), name: "My xAI".into(),
+            token_url: "https://auth.x.ai/oauth2/token".into(),
+            device_url: "https://auth.x.ai/oauth2/device/code".into(),
+            client_id: "my-own-client".into(), ..Default::default()
+        });
+        cfg.oauth_providers.push(OAuthProvider {
+            id: "custom".into(), name: "Custom".into(),
+            auth_url: "https://example.com/authorize".into(),
+            token_url: "https://example.com/token".into(),
+            client_id: "abc".into(), ..Default::default()
+        });
+        let merged = merged_oauth_providers(&cfg);
+        assert_eq!(merged.len(), OAUTH_PRESETS.len() + 1);
+        let xai = merged.iter().find(|m| m.provider.id == "xai-grok").unwrap();
+        assert!(xai.overridden && xai.provider.client_id == "my-own-client");
+        let custom = merged.last().unwrap();
+        assert!(custom.preset.is_none() && custom.provider.id == "custom");
+        assert!(find_oauth_provider(&cfg, "chatgpt").is_some());
+        assert!(find_oauth_provider(&cfg, "nope").is_none());
     }
 }

@@ -18,7 +18,7 @@ use urmate_gateway::config::{
 use urmate_gateway::batch2;
 use urmate_gateway::features::{proxy_from_env_cfg, validate_base_url};
 use urmate_gateway::mgmt::capabilities_payload;
-use urmate_gateway::presets::{get_preset, PRESETS};
+use urmate_gateway::presets::{get_preset, merged_oauth_providers, PRESETS};
 use urmate_gateway::server::{aggregate_models, resolve_route, serve, AppState};
 use urmate_gateway::translate::{
     parse_client_request, parse_upstream_response, ClientFormat,
@@ -1772,11 +1772,14 @@ fn account_action(action: &AccountAction) -> Result<(), String> {
                         "paused": p.paused || p.paused_until_unix > urmate_gateway::util::now_unix(),
                     })).collect::<Vec<_>>(),
                     "pools": cfg.account_pools,
-                    "oauth": cfg.oauth_providers.iter().map(|p| json!({
-                        "id": p.id, "name": p.name, "siblingGroup": p.sibling_group,
-                        "sharedLogin": p.shared_login, "refreshOwner": p.refresh_owner,
-                        "connected": connected.contains(&p.id)
-                            || (p.shared_login && connected.contains(&format!("group:{}", p.sibling_group))),
+                    "oauth": merged_oauth_providers(&cfg).iter().map(|m| json!({
+                        "id": m.provider.id, "name": m.provider.name,
+                        "siblingGroup": m.provider.sibling_group,
+                        "sharedLogin": m.provider.shared_login,
+                        "refreshOwner": m.provider.refresh_owner,
+                        "builtIn": m.preset.is_some(), "overridden": m.overridden,
+                        "connected": connected.contains(&m.provider.id)
+                            || (m.provider.shared_login && connected.contains(&format!("group:{}", m.provider.sibling_group))),
                     })).collect::<Vec<_>>(),
                 }));
             } else {
@@ -1787,13 +1790,14 @@ fn account_action(action: &AccountAction) -> Result<(), String> {
                         if p.account_pool.is_empty() { String::new() } else { format!(" pool={}", p.account_pool) },
                         if p.paused { " (paused)" } else { "" });
                 }
-                for p in &cfg.oauth_providers {
+                for m in merged_oauth_providers(&cfg) {
+                    let p = &m.provider;
                     println!("  oauth:{:<18} {}{}", p.id,
                         if connected.contains(&p.id) { "connected" } else { "not connected" },
                         if p.sibling_group.is_empty() { String::new() }
                         else { format!(" group={}", p.sibling_group) });
                 }
-                if cfg.providers.is_empty() && cfg.oauth_providers.is_empty() {
+                if cfg.providers.is_empty() {
                     println!("No accounts yet — add a provider (ulg provider add <preset>).");
                 }
             }

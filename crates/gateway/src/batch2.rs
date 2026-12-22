@@ -354,9 +354,14 @@ pub fn accounts_payload(state: &AppState, cfg: &Config) -> Value {
             "consecutiveFailures": failures.get(&p.id).copied().unwrap_or(0),
         })).collect::<Vec<_>>(),
         "pools": cfg.account_pools,
-        "oauth": cfg.oauth_providers.iter().map(|p| json!({
-            "id": p.id, "name": p.name, "siblingGroup": p.sibling_group,
-            "sharedLogin": p.shared_login, "refreshOwner": p.refresh_owner,
+        "oauth": crate::presets::merged_oauth_providers(cfg).iter().map(|m| json!({
+            "id": m.provider.id, "name": m.provider.name,
+            "siblingGroup": m.provider.sibling_group,
+            "sharedLogin": m.provider.shared_login, "refreshOwner": m.provider.refresh_owner,
+            "builtIn": m.preset.is_some(), "overridden": m.overridden,
+            "flow": m.preset.map(|p| p.flow).unwrap_or("pkce"),
+            "requiresOwnApp": m.preset.map(|p| p.requires_own_app).unwrap_or(false)
+                && m.provider.client_id.is_empty(),
         })).collect::<Vec<_>>(),
         "placementPolicies": ["round_robin", "weighted", "least_used", "fill_first"],
     })

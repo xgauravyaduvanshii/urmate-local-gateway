@@ -861,7 +861,16 @@ pub async fn capabilities() -> Response {
     json_response(200, capabilities_payload())
 }
 
-// ---------- OAuth (generic, config-driven, no provider secrets) ----------
+// ---------- OAuth (built-in presets + user providers, no secrets) ----------
+//
+// Built-in presets (crate::presets::OAUTH_PRESETS) are merged with the
+// user's `oauthProviders` config; a user entry with a preset's id
+// overrides it. One-click presets carry only public client ids for
+// PKCE/device flows (or, for OpenRouter, no client id at all; for
+// ChatGPT, OpenAI's dynamic-registration entrypoint). Own-app
+// templates ship endpoints/scopes only and cannot connect until the
+// user pastes their own client id. Client secrets are never seeded,
+// accepted, or stored inline — only an env-var name for user providers.
 
 fn oauth_token_path(state: &AppState) -> std::path::PathBuf {
     state.home.join("oauth_tokens.json")
@@ -877,14 +886,16 @@ fn oauth_connected(state: &AppState) -> Vec<String> {
 
 /// Shared-login slot (2.12): siblings with sharedLogin store/read one token
 /// under "group:<siblingGroup>"; everyone else uses their provider id.
+/// Looks through built-in presets merged with user providers.
 pub fn oauth_token_slot(cfg: &crate::config::Config, provider_id: &str) -> String {
-    match cfg.oauth_providers.iter().find(|p| p.id == provider_id) {
-        Some(p) if p.shared_login && !p.sibling_group.is_empty() => {
-            format!("group:{}", p.sibling_group)
+    match crate::presets::find_oauth_provider(cfg, provider_id) {
+        Some(m) if m.provider.shared_login && !m.provider.sibling_group.is_empty() => {
+            format!("group:{}", m.provider.sibling_group)
         }
         _ => provider_id.to_string(),
     }
 }
+
 fn load_oauth_tokens(state: &AppState) -> serde_json::Map<String, Value> {
     std::fs::read_to_string(oauth_token_path(state))
         .ok()
@@ -892,6 +903,12 @@ fn load_oauth_tokens(state: &AppState) -> serde_json::Map<String, Value> {
         .and_then(|v| v.as_object().cloned())
         .unwrap_or_default()
 }
+
+fn stored_oauth_token(state: &AppState, provider_id: &str) -> Option<Value> {
+    let slot = state.with_inner(|inner| oauth_token_slot(&inner.cfg, provider_id));
+    load_oauth_tokens(state).get(&slot).cloned()
+}
+
 fn write_oauth_tokens(
     state: &AppState,
     all: serde_json::Map<String, Value>,
@@ -910,10 +927,22 @@ fn write_oauth_tokens(
 
 fn save_oauth_token(state: &AppState, provider_id: &str, token: &Value) -> Result<(), String> {
     let mut all = load_oauth_tokens(state);
+    let slot = state.with_inner(|inner| oauth_token_slot(&inner.cfg, provider_id));
     let mut stored = token.clone();
+    // Refresh responses may omit fields the connection still needs
+    // (ChatGPT issued client id / host id / retained id_token): carry
+    // them over from the previous token instead of losing the login.
+    if let Some(previous) = all.get(&slot) {
+        for key in ["client_id", "ext_agent_host_id", "id_token"] {
+            if stored.get(key).is_none() {
+                if let Some(v) = previous.get(key) {
+                    stored[key] = v.clone();
+                }
+            }
+        }
+    }
     stored["storedAt"] = json!(now_iso());
     stored["ownerProvider"] = json!(provider_id);
-    let slot = state.with_inner(|inner| oauth_token_slot(&inner.cfg, provider_id));
     all.insert(slot, stored);
     write_oauth_tokens(state, all)
 }
@@ -928,10 +957,98 @@ fn remove_oauth_token(state: &AppState, slot: &str) -> Result<bool, String> {
     Ok(true)
 }
 
-/// Public view of one configured OAuth provider. Never includes a secret
-/// value — only the env-var *name* the secret is read from, and whether
-/// that variable is currently set.
-fn oauth_provider_view(p: &OAuthProvider, connected: &[String]) -> Value {
+/// Stable per-install identifier persisted next to the tokens (0600):
+/// ChatGPT's `ext_agent_host_id` and Kimi's `X-Msh-Device-Id`. These
+/// identify this gateway install, never the user.
+fn persisted_install_id(state: &AppState, file: &str) -> String {
+    let path = state.home.join(file);
+    if let Ok(existing) = std::fs::read_to_string(&path) {
+        let existing = existing.trim().to_string();
+        if existing.len() >= 32 && existing.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            return existing;
+        }
+    }
+    let hex = random_hex(16);
+    let id = format!(
+        "{}-{}-4{}-a{}-{}",
+        &hex[0..8], &hex[8..12], &hex[13..16], &hex[17..20], &hex[20..32]
+    );
+    let _ = std::fs::create_dir_all(&state.home);
+    if std::fs::write(&path, &id).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+    id
+}
+
+/// Extra headers a preset's endpoints require. Kimi's device/token
+/// endpoints route on the X-Msh-* device headers; the platform value
+/// must be the Kimi Code product identifier, everything else describes
+/// this gateway truthfully.
+fn oauth_request_headers(
+    state: &AppState,
+    merged: &crate::presets::MergedOAuthProvider,
+) -> Vec<(String, String)> {
+    let mut headers = vec![(
+        "user-agent".to_string(),
+        format!("UrmateLocalGateway/{VERSION}"),
+    )];
+    if merged.provider.id == "kimi-code" {
+        let hostname = std::env::var("HOSTNAME")
+            .or_else(|_| std::env::var("COMPUTERNAME"))
+            .unwrap_or_else(|_| "urmate-gateway".to_string());
+        let hostname: String = hostname
+            .chars()
+            .filter(|c| c.is_ascii_graphic() || *c == ' ')
+            .take(64)
+            .collect();
+        headers.push(("x-msh-platform".into(), "kimi_code_cli".into()));
+        headers.push(("x-msh-version".into(), VERSION.to_string()));
+        headers.push(("x-msh-device-name".into(), hostname));
+        headers.push((
+            "x-msh-device-model".into(),
+            format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
+        ));
+        headers.push(("x-msh-os-version".into(), std::env::consts::OS.to_string()));
+        headers.push((
+            "x-msh-device-id".into(),
+            persisted_install_id(state, "oauth_device_id.txt"),
+        ));
+    }
+    headers
+}
+
+/// Public view of one OAuth provider (preset, override, or user-only).
+/// Never includes a secret value — only the env-var *name* a user
+/// provider's secret is read from, and whether it is currently set.
+fn oauth_provider_view(
+    merged: &crate::presets::MergedOAuthProvider,
+    connected: &[String],
+) -> Value {
+    let p = &merged.provider;
+    let preset = merged.preset;
+    let flow = preset.map(|x| x.flow).unwrap_or(if p.device_url.is_empty() {
+        "pkce"
+    } else {
+        "device"
+    });
+    let requires_own_app = preset.map(|x| x.requires_own_app).unwrap_or(false)
+        && p.client_id.is_empty();
+    // Connect can start right now: a public client id is present, or
+    // the flow needs none (OpenRouter).
+    let connectable = !p.client_id.is_empty() || flow == "openrouter-pkce";
+    let device_flow = !p.device_url.is_empty();
+    // Browser PKCE is only offered where the redirect can actually be
+    // registered/accepted; device-only presets (xAI/Kimi/Qwen) do not
+    // pretend a browser flow works with our callback.
+    let browser_flow = !p.auth_url.is_empty()
+        && matches!(
+            flow,
+            "chatgpt-dynamic" | "openrouter-pkce" | "pkce" | "own-app-pkce" | "own-app-device"
+        );
     json!({
         "id": p.id, "name": p.name, "authUrl": p.auth_url,
         "tokenUrl": p.token_url, "deviceUrl": p.device_url,
@@ -946,6 +1063,19 @@ fn oauth_provider_view(p: &OAuthProvider, connected: &[String]) -> Value {
         "refreshOwner": p.refresh_owner,
         "tokenSlot": if p.shared_login && !p.sibling_group.is_empty() {
             format!("group:{}", p.sibling_group) } else { p.id.clone() },
+        "builtIn": preset.is_some(),
+        "overridden": merged.overridden,
+        "flow": flow,
+        "preferredFlow": if flow.contains("device") { "device" } else { "pkce" },
+        "deviceFlow": device_flow,
+        "browserFlow": browser_flow,
+        "requiresOwnApp": requires_own_app,
+        "oneClick": preset.map(|x| x.one_click()).unwrap_or(false) && !merged.overridden,
+        "connectable": connectable,
+        "refreshable": flow != "openrouter-pkce",
+        "description": preset.map(|x| x.description).unwrap_or(""),
+        "sourceUrl": preset.map(|x| x.source_url).unwrap_or(""),
+        "setupUrl": preset.map(|x| x.setup_url).unwrap_or(""),
     })
 }
 
@@ -955,9 +1085,9 @@ pub async fn oauth_list(State(state): State<Arc<AppState>>) -> Response {
         json_response(
             200,
             json!({
-                "providers": inner.cfg.oauth_providers.iter()
-                    .map(|p| oauth_provider_view(p, &connected)).collect::<Vec<_>>(),
-                "note": "Configure oauthProviders in config.json or POST /api/oauth/providers. Client secrets are read from the named env var, never stored inline.",
+                "providers": crate::presets::merged_oauth_providers(&inner.cfg).iter()
+                    .map(|m| oauth_provider_view(m, &connected)).collect::<Vec<_>>(),
+                "note": "Built-in one-click presets use public-client PKCE/device flows (no client secret). Own-app templates need your own registered app's client id. A user oauthProviders entry with a preset's id overrides that preset.",
             }),
         )
     })
@@ -1038,7 +1168,13 @@ fn oauth_provider_from_body(
         return Err("id must be 1-64 chars of a-z, 0-9, '-' or '_' and start with a letter or digit".into());
     }
     let client_id = text("clientId");
-    if client_id.is_empty() || client_id.len() > 512 || client_id.chars().any(|c| c.is_whitespace()) {
+    // OpenRouter's PKCE flow genuinely has no client id; every other
+    // provider (including own-app templates) needs one to connect.
+    let client_id_optional = existing.map(|p| p.id.as_str()) == Some("openrouter");
+    if (client_id.is_empty() && !client_id_optional)
+        || client_id.len() > 512
+        || client_id.chars().any(|c| c.is_whitespace())
+    {
         return Err("clientId is required and must not contain spaces".into());
     }
     let client_secret_env = text("clientSecretEnv");
@@ -1075,12 +1211,15 @@ fn oauth_provider_from_body(
     if scopes.len() > 32 {
         return Err("at most 32 scopes".into());
     }
+    let device_url = validate_oauth_url("deviceUrl", &text("deviceUrl"), false)?;
+    // Device-only providers (Kimi/Qwen presets) have no authorize URL.
+    let auth_url = validate_oauth_url("authUrl", &text("authUrl"), device_url.is_empty())?;
     Ok(OAuthProvider {
         id,
         name,
-        auth_url: validate_oauth_url("authUrl", &text("authUrl"), true)?,
+        auth_url,
         token_url: validate_oauth_url("tokenUrl", &text("tokenUrl"), true)?,
-        device_url: validate_oauth_url("deviceUrl", &text("deviceUrl"), false)?,
+        device_url,
         client_id,
         client_secret_env,
         scopes,
@@ -1092,7 +1231,8 @@ fn oauth_provider_from_body(
     })
 }
 
-/// POST /api/oauth/providers — add one OAuth provider to config.json.
+/// POST /api/oauth/providers — add one user OAuth provider to config.json.
+/// Built-in preset ids are edited (PUT) instead, which saves an override.
 pub async fn oauth_create_provider(State(state): State<Arc<AppState>>, bytes: Bytes) -> Response {
     let body = match parse_body(&bytes) {
         Ok(b) => b,
@@ -1102,6 +1242,15 @@ pub async fn oauth_create_provider(State(state): State<Arc<AppState>>, bytes: By
         Ok(p) => p,
         Err(e) => return error_response(400, &e),
     };
+    if crate::presets::get_oauth_preset(&provider.id).is_some() {
+        return error_response(
+            409,
+            &format!(
+                "\"{}\" is a built-in OAuth preset; edit it instead to save your own override",
+                provider.id
+            ),
+        );
+    }
     let connected = oauth_connected(&state);
     state.with_inner(|inner| {
         if inner.cfg.oauth_providers.iter().any(|p| p.id == provider.id) {
@@ -1112,11 +1261,19 @@ pub async fn oauth_create_provider(State(state): State<Arc<AppState>>, bytes: By
         }
         inner.cfg.oauth_providers.push(provider.clone());
         state.persist(inner);
-        json_response(201, json!({"provider": oauth_provider_view(&provider, &connected)}))
+        let merged = crate::presets::MergedOAuthProvider {
+            provider: provider.clone(),
+            preset: None,
+            overridden: false,
+        };
+        json_response(201, json!({"provider": oauth_provider_view(&merged, &connected)}))
     })
 }
 
 /// PUT /api/oauth/providers/:id — replace one OAuth provider's settings.
+/// For a built-in preset this saves a user override (the preset itself
+/// is never mutated); for an own-app template this is how the user's
+/// own client id is supplied.
 pub async fn oauth_update_provider(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -1127,62 +1284,98 @@ pub async fn oauth_update_provider(
         Err(e) => return error_response(e.status, &e.message),
     };
     let existing = state.with_inner(|inner| {
-        inner.cfg.oauth_providers.iter().find(|p| p.id == id).cloned()
+        crate::presets::find_oauth_provider(&inner.cfg, &id)
     });
     let Some(existing) = existing else {
         return error_response(404, &format!("OAuth provider \"{id}\" is not configured"));
     };
-    let provider = match oauth_provider_from_body(&body, Some(&existing)) {
+    let provider = match oauth_provider_from_body(&body, Some(&existing.provider)) {
         Ok(p) => p,
         Err(e) => return error_response(400, &e),
     };
     let connected = oauth_connected(&state);
     state.with_inner(|inner| {
-        let Some(pos) = inner.cfg.oauth_providers.iter().position(|p| p.id == id) else {
-            return error_response(404, &format!("OAuth provider \"{id}\" is not configured"));
-        };
-        inner.cfg.oauth_providers[pos] = provider.clone();
+        match inner.cfg.oauth_providers.iter().position(|p| p.id == id) {
+            Some(pos) => inner.cfg.oauth_providers[pos] = provider.clone(),
+            None => inner.cfg.oauth_providers.push(provider.clone()),
+        }
         state.persist(inner);
-        json_response(200, json!({"provider": oauth_provider_view(&provider, &connected)}))
+        let merged = crate::presets::find_oauth_provider(&inner.cfg, &id)
+            .unwrap_or(crate::presets::MergedOAuthProvider {
+                provider: provider.clone(),
+                preset: existing.preset,
+                overridden: existing.preset.is_some(),
+            });
+        json_response(200, json!({"provider": oauth_provider_view(&merged, &connected)}))
     })
 }
 
-/// DELETE /api/oauth/providers/:id — remove the configuration. The stored
-/// token is deleted too, unless a sibling still shares its slot.
+/// DELETE /api/oauth/providers/:id — remove a user provider (its stored
+/// token too, unless a sibling still shares the slot), or remove a user
+/// override of a built-in preset (reverting to the preset, token kept).
+/// A built-in preset itself cannot be removed; disconnect it instead.
 pub async fn oauth_delete_provider(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Response {
-    let removed = state.with_inner(|inner| {
-        let Some(pos) = inner.cfg.oauth_providers.iter().position(|p| p.id == id) else {
-            return None;
-        };
-        let slot = oauth_token_slot(&inner.cfg, &id);
-        inner.cfg.oauth_providers.remove(pos);
-        let slot_still_used = inner
-            .cfg
-            .oauth_providers
-            .iter()
-            .any(|p| oauth_token_slot(&inner.cfg, &p.id) == slot);
-        state.persist(inner);
-        Some((slot, slot_still_used))
-    });
-    let Some((slot, slot_still_used)) = removed else {
-        return error_response(404, &format!("OAuth provider \"{id}\" is not configured"));
-    };
-    if let Ok(mut pending) = state.oauth_pending.lock() {
-        pending.retain(|_, p| p.provider_id != id);
+    enum Outcome {
+        NotFound,
+        BuiltIn,
+        Reverted,
+        Removed(String, bool),
     }
-    let token_deleted = if slot_still_used {
-        false
-    } else {
-        remove_oauth_token(&state, &slot).unwrap_or(false)
-    };
-    json_response(200, json!({"ok": true, "deleted": id, "tokenDeleted": token_deleted}))
+    let outcome = state.with_inner(|inner| {
+        let Some(merged) = crate::presets::find_oauth_provider(&inner.cfg, &id) else {
+            return Outcome::NotFound;
+        };
+        if merged.preset.is_some() && !merged.overridden {
+            return Outcome::BuiltIn;
+        }
+        let slot = oauth_token_slot(&inner.cfg, &id);
+        let Some(pos) = inner.cfg.oauth_providers.iter().position(|p| p.id == id) else {
+            return Outcome::NotFound;
+        };
+        inner.cfg.oauth_providers.remove(pos);
+        if merged.preset.is_some() {
+            state.persist(inner);
+            return Outcome::Reverted;
+        }
+        let slot_still_used = crate::presets::merged_oauth_providers(&inner.cfg)
+            .iter()
+            .any(|m| oauth_token_slot(&inner.cfg, &m.provider.id) == slot);
+        state.persist(inner);
+        Outcome::Removed(slot, slot_still_used)
+    });
+    match outcome {
+        Outcome::NotFound => {
+            error_response(404, &format!("OAuth provider \"{id}\" is not configured"))
+        }
+        Outcome::BuiltIn => error_response(
+            400,
+            &format!(
+                "\"{id}\" is a built-in OAuth preset and cannot be removed; disconnect it instead"
+            ),
+        ),
+        Outcome::Reverted => {
+            json_response(200, json!({"ok": true, "deleted": id, "revertedToPreset": true, "tokenDeleted": false}))
+        }
+        Outcome::Removed(slot, slot_still_used) => {
+            if let Ok(mut pending) = state.oauth_pending.lock() {
+                pending.retain(|_, p| p.provider_id != id);
+            }
+            let token_deleted = if slot_still_used {
+                false
+            } else {
+                remove_oauth_token(&state, &slot).unwrap_or(false)
+            };
+            json_response(200, json!({"ok": true, "deleted": id, "tokenDeleted": token_deleted}))
+        }
+    }
 }
 
 /// POST /api/oauth/disconnect {provider} — delete the stored token.
 /// For a shared-login provider this disconnects every sibling on the slot.
+/// Built-in presets disconnect the same way (the preset stays listed).
 pub async fn oauth_disconnect(State(state): State<Arc<AppState>>, bytes: Bytes) -> Response {
     let body = parse_body(&bytes).unwrap_or(json!({}));
     let provider_id = body.get("provider").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
@@ -1191,7 +1384,7 @@ pub async fn oauth_disconnect(State(state): State<Arc<AppState>>, bytes: Bytes) 
     }
     let (configured, slot) = state.with_inner(|inner| {
         (
-            inner.cfg.oauth_providers.iter().any(|p| p.id == provider_id),
+            crate::presets::find_oauth_provider(&inner.cfg, &provider_id).is_some(),
             oauth_token_slot(&inner.cfg, &provider_id),
         )
     });
@@ -1216,25 +1409,47 @@ pub async fn oauth_disconnect(State(state): State<Arc<AppState>>, bytes: Bytes) 
     }
 }
 
+fn own_app_error(merged: &crate::presets::MergedOAuthProvider) -> Option<String> {
+    if merged.provider.client_id.is_empty()
+        && merged.preset.map(|p| p.flow) != Some("openrouter-pkce")
+    {
+        Some(format!(
+            "\"{}\" needs your own registered app: create one (see the preset's setup link), then Edit it and paste its client id. No shared client id is seeded for this provider.",
+            merged.provider.name
+        ))
+    } else {
+        None
+    }
+}
+
 fn oauth_start_inner(
     state: &AppState,
     provider_id: &str,
     redirect_uri: &str,
 ) -> Result<Value, (u16, String)> {
-    let provider = state.with_inner(|inner| {
-        inner
-            .cfg
-            .oauth_providers
-            .iter()
-            .find(|p| p.id == provider_id)
-            .cloned()
+    let merged = state.with_inner(|inner| {
+        crate::presets::find_oauth_provider(&inner.cfg, provider_id)
     });
-    let Some(provider) = provider else {
-        return Err((404, format!("OAuth provider \"{provider_id}\" is not configured (oauthProviders in config.json)")));
+    let Some(merged) = merged else {
+        return Err((404, format!("OAuth provider \"{provider_id}\" is not configured")));
     };
+    let provider = &merged.provider;
+    if let Some(message) = own_app_error(&merged) {
+        return Err((400, message));
+    }
+    if provider.auth_url.is_empty() {
+        return Err((400, format!(
+            "OAuth provider \"{provider_id}\" is device-flow only; use Connect (device code) instead"
+        )));
+    }
     validate_base_url(&provider.auth_url, false).map_err(|e| (403, e))?;
-    let redirect_uri = if redirect_uri.is_empty() {
-        let port = state.with_inner(|inner| inner.cfg.settings.port);
+    let flow = merged.preset.map(|p| p.flow).unwrap_or("pkce");
+    let port = state.with_inner(|inner| inner.cfg.settings.port);
+    // Sign in with ChatGPT only accepts http://127.0.0.1:<port>/auth/callback
+    // (any port, exact host/path), whatever the dashboard suggested.
+    let redirect_uri = if flow == "chatgpt-dynamic" {
+        format!("http://127.0.0.1:{port}/auth/callback")
+    } else if redirect_uri.is_empty() {
         format!("http://127.0.0.1:{port}/api/oauth/callback")
     } else {
         redirect_uri.to_string()
@@ -1248,6 +1463,81 @@ fn oauth_start_inner(
             .collect::<Vec<u8>>()
     });
     let challenge = pkce_challenge(&verifier);
+    let enc = crate::util::percent_encode;
+    let sep = if provider.auth_url.contains('?') { '&' } else { '?' };
+    let mut effective_client_id = provider.client_id.clone();
+    let mut nonce = String::new();
+    let auth_url = match flow {
+        "openrouter-pkce" => format!(
+            "{}{}callback_url={}&code_challenge={}&code_challenge_method=S256&state={}&key_label={}",
+            provider.auth_url,
+            sep,
+            enc(&redirect_uri),
+            enc(&challenge),
+            enc(&state_token),
+            enc("Urmate Local Gateway"),
+        ),
+        "chatgpt-dynamic" => {
+            // Returning sign-in reuses the issued client id stored with
+            // the token; first sign-in registers via dynamic_agent_client.
+            let stored = stored_oauth_token(state, provider_id);
+            let issued = stored
+                .as_ref()
+                .and_then(|t| t.get("client_id"))
+                .and_then(|v| v.as_str())
+                .filter(|v| !v.is_empty() && *v != "dynamic_agent_client")
+                .map(|v| v.to_string());
+            let host_id = format!(
+                "urn:uuid:{}",
+                persisted_install_id(state, "oauth_host_id.txt")
+            );
+            nonce = random_hex(16);
+            let mut url = format!(
+                "{}{}response_type=code&redirect_uri={}&scope={}&state={}&nonce={}&code_challenge={}&code_challenge_method=S256&resource={}&ext_agent_host_id={}",
+                provider.auth_url,
+                sep,
+                enc(&redirect_uri),
+                enc(&provider.scopes.join(" ")),
+                enc(&state_token),
+                enc(&nonce),
+                enc(&challenge),
+                enc("https://api.openai.com/v1"),
+                enc(&host_id),
+            );
+            match &issued {
+                Some(client_id) => {
+                    effective_client_id = client_id.clone();
+                    url.push_str(&format!("&client_id={}", enc(client_id)));
+                    if let Some(id_token) = stored
+                        .as_ref()
+                        .and_then(|t| t.get("id_token"))
+                        .and_then(|v| v.as_str())
+                        .filter(|v| !v.is_empty())
+                    {
+                        url.push_str(&format!("&id_token_hint={}", enc(id_token)));
+                    }
+                }
+                None => {
+                    effective_client_id = "dynamic_agent_client".to_string();
+                    url.push_str(&format!(
+                        "&client_id=dynamic_agent_client&agent_name_hint={}",
+                        enc("Urmate Local Gateway")
+                    ));
+                }
+            }
+            url
+        }
+        _ => format!(
+            "{}{}response_type=code&client_id={}&redirect_uri={}&scope={}&state={}&code_challenge={}&code_challenge_method=S256",
+            provider.auth_url,
+            sep,
+            enc(&provider.client_id),
+            enc(&redirect_uri),
+            enc(&provider.scopes.join(" ")),
+            enc(&state_token),
+            enc(&challenge),
+        ),
+    };
     if let Ok(mut pending) = state.oauth_pending.lock() {
         pending.retain(|_, p| p.created.elapsed().as_secs() < 900);
         pending.insert(
@@ -1257,27 +1547,18 @@ fn oauth_start_inner(
                 code_verifier: verifier,
                 redirect_uri: redirect_uri.clone(),
                 created: Instant::now(),
+                client_id: effective_client_id,
+                nonce,
             },
         );
     }
-    let sep = if provider.auth_url.contains('?') { '&' } else { '?' };
-    let enc = crate::util::percent_encode;
-    let auth_url = format!(
-        "{}{}response_type=code&client_id={}&redirect_uri={}&scope={}&state={}&code_challenge={}&code_challenge_method=S256",
-        provider.auth_url,
-        sep,
-        enc(&provider.client_id),
-        enc(&redirect_uri),
-        enc(&provider.scopes.join(" ")),
-        enc(&state_token),
-        enc(&challenge),
-    );
     Ok(json!({
         "provider": provider.id,
         "authUrl": auth_url,
         "state": state_token,
         "redirectUri": redirect_uri,
         "codeChallengeMethod": "S256",
+        "flow": flow,
     }))
 }
 
@@ -1310,25 +1591,158 @@ pub async fn oauth_start_post(State(state): State<Arc<AppState>>, bytes: Bytes) 
     }
 }
 
+/// Save an OpenRouter API key obtained via its PKCE sign-in into the
+/// OpenRouter provider row (creating it from the preset if needed), so
+/// Connect actually makes models usable.
+fn wire_openrouter_provider(state: &AppState, key: &str) -> bool {
+    state.with_inner(|inner| {
+        if let Some(provider) = inner.cfg.providers.iter_mut().find(|p| p.id == "openrouter") {
+            provider.api_key = key.to_string();
+            provider.enabled = true;
+            state.persist(inner);
+            return true;
+        }
+        let Some(preset) = crate::presets::get_preset("openrouter") else {
+            return false;
+        };
+        inner.cfg.providers.push(crate::config::Provider {
+            id: preset.id.to_string(),
+            name: preset.name.to_string(),
+            adapter: preset.adapter.to_string(),
+            base_url: preset.base_url.to_string(),
+            api_key: key.to_string(),
+            models: preset.models.iter().map(|m| m.to_string()).collect(),
+            enabled: true,
+            preset_id: Some(preset.id.to_string()),
+            ..Default::default()
+        });
+        state.persist(inner);
+        true
+    })
+}
+
 async fn oauth_token_exchange(
     state: &AppState,
     provider_id: &str,
     form: Vec<(String, String)>,
 ) -> Result<Value, (u16, String)> {
-    let provider = state.with_inner(|inner| {
-        inner
-            .cfg
-            .oauth_providers
-            .iter()
-            .find(|p| p.id == provider_id)
-            .cloned()
+    oauth_token_exchange_as(state, provider_id, form, None).await
+}
+
+/// Token exchange / device poll / refresh. `client_id_override` is the
+/// issued ChatGPT client id from the registration callback; otherwise
+/// the stored issued id (refresh) or the configured public client id
+/// is used. No client secret is sent unless a user provider names an
+/// env var holding their own.
+async fn oauth_token_exchange_as(
+    state: &AppState,
+    provider_id: &str,
+    form: Vec<(String, String)>,
+    client_id_override: Option<String>,
+) -> Result<Value, (u16, String)> {
+    let merged = state.with_inner(|inner| {
+        crate::presets::find_oauth_provider(&inner.cfg, provider_id)
     });
-    let Some(provider) = provider else {
+    let Some(merged) = merged else {
         return Err((404, format!("OAuth provider \"{provider_id}\" is not configured")));
     };
+    let provider = merged.provider.clone();
+    let flow = merged.preset.map(|p| p.flow).unwrap_or("");
     validate_base_url(&provider.token_url, false).map_err(|e| (403, e))?;
+    let headers = oauth_request_headers(state, &merged);
+
+    // OpenRouter exchanges the code for an API key over JSON, with no
+    // client id/secret at all.
+    if flow == "openrouter-pkce" {
+        let get = |key: &str| {
+            form.iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default()
+        };
+        let mut request = state
+            .client
+            .post(&provider.token_url)
+            .header("content-type", "application/json")
+            .header("accept", "application/json");
+        for (name, value) in &headers {
+            request = request.header(name.as_str(), value.as_str());
+        }
+        let resp = request
+            .body(
+                json!({
+                    "code": get("code"),
+                    "code_verifier": get("code_verifier"),
+                    "code_challenge_method": "S256",
+                })
+                .to_string(),
+            )
+            .send()
+            .await
+            .map_err(|e| (502, format!("OAuth token exchange failed: {e}")))?;
+        let status = resp.status().as_u16();
+        let text = resp.text().await.unwrap_or_default();
+        let data: Value = serde_json::from_str(&text).unwrap_or(json!({"raw": text}));
+        let key = data
+            .get("key")
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.is_empty())
+            .map(|v| v.to_string());
+        let Some(key) = key else {
+            let message = data
+                .get("error_description")
+                .or_else(|| data.get("error"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("OpenRouter key exchange rejected")
+                .to_string();
+            return Err((if (200..300).contains(&status) { 502 } else { status }, message));
+        };
+        let wired = wire_openrouter_provider(state, &key);
+        save_oauth_token(
+            state,
+            &provider.id,
+            &json!({"access_token": key, "token_type": "api_key"}),
+        )
+        .map_err(|e| (500, e))?;
+        return Ok(json!({
+            "ok": true,
+            "provider": provider.id,
+            "connected": true,
+            "tokenType": "api_key",
+            "expiresIn": Value::Null,
+            "scope": Value::Null,
+            "providerWired": wired,
+            "note": if wired {
+                "API key saved into your OpenRouter provider and stored in oauth_tokens.json (0600); never returned by the API."
+            } else {
+                "API key stored in oauth_tokens.json (0600) and never returned by the API."
+            },
+        }));
+    }
+
+    let stored_client_id = if flow == "chatgpt-dynamic" {
+        stored_oauth_token(state, provider_id)
+            .and_then(|t| t.get("client_id").and_then(|v| v.as_str()).map(|v| v.to_string()))
+            .filter(|v| !v.is_empty() && v != "dynamic_agent_client")
+    } else {
+        None
+    };
+    let client_id = client_id_override
+        .clone()
+        .or(stored_client_id)
+        .unwrap_or_else(|| provider.client_id.clone());
     let mut form = form;
-    form.push(("client_id".into(), provider.client_id.clone()));
+    form.push(("client_id".into(), client_id.clone()));
+    if let Some(preset) = merged.preset {
+        for (key, value) in preset.token_params {
+            form.push((key.to_string(), value.to_string()));
+        }
+    }
+    if flow == "chatgpt-dynamic"
+        && !form.iter().any(|(k, _)| k == "resource")
+    {
+        form.push(("resource".into(), "https://api.openai.com/v1".into()));
+    }
     if !provider.client_secret_env.is_empty() {
         if let Ok(secret) = std::env::var(&provider.client_secret_env) {
             if !secret.is_empty() {
@@ -1341,26 +1755,51 @@ async fn oauth_token_exchange(
         .map(|(k, v)| format!("{}={}", crate::util::percent_encode(k), crate::util::percent_encode(v)))
         .collect::<Vec<_>>()
         .join("&");
-    let resp = state
+    let mut request = state
         .client
         .post(&provider.token_url)
         .header("content-type", "application/x-www-form-urlencoded")
-        .header("accept", "application/json")
+        .header("accept", "application/json");
+    for (name, value) in &headers {
+        request = request.header(name.as_str(), value.as_str());
+    }
+    let resp = request
         .body(body)
         .send()
         .await
         .map_err(|e| (502, format!("OAuth token exchange failed: {e}")))?;
     let status = resp.status().as_u16();
     let text = resp.text().await.unwrap_or_default();
-    let data: Value = serde_json::from_str(&text).unwrap_or(json!({"raw": text}));
-    if !(200..300).contains(&status) {
-        let message = data
+    let mut data: Value = serde_json::from_str(&text).unwrap_or(json!({"raw": text}));
+    // Some providers (GitHub) report OAuth errors with HTTP 200.
+    let oauth_error = data
+        .get("error")
+        .and_then(|v| v.as_str())
+        .filter(|v| !v.is_empty())
+        .map(|v| v.to_string());
+    if !(200..300).contains(&status) || oauth_error.is_some() {
+        let description = data
             .get("error_description")
-            .or_else(|| data.get("error"))
             .and_then(|v| v.as_str())
-            .unwrap_or("OAuth token exchange rejected")
+            .unwrap_or("")
             .to_string();
-        return Err((status, message));
+        let message = match (oauth_error, description.is_empty()) {
+            (Some(error), false) => format!("{error}: {description}"),
+            (Some(error), true) => error,
+            (None, false) => description,
+            (None, true) => "OAuth token exchange rejected".to_string(),
+        };
+        return Err((if (200..300).contains(&status) { 400 } else { status }, message));
+    }
+    if data.get("access_token").and_then(|v| v.as_str()).map_or(true, |v| v.is_empty()) {
+        return Err((502, "OAuth token response contained no access_token".into()));
+    }
+    if flow == "chatgpt-dynamic" {
+        data["client_id"] = json!(client_id);
+        data["ext_agent_host_id"] = json!(format!(
+            "urn:uuid:{}",
+            persisted_install_id(state, "oauth_host_id.txt")
+        ));
     }
     save_oauth_token(state, &provider.id, &data).map_err(|e| (500, e))?;
     Ok(json!({
@@ -1396,7 +1835,32 @@ pub async fn oauth_callback(
     let Some(pending) = pending else {
         return error_response(400, "Unknown or expired OAuth state. Start again via /api/oauth/start.");
     };
-    match oauth_token_exchange(
+    // ChatGPT dynamic registration: the callback issues the client id
+    // the exchange must use. `dynamic_agent_client` itself never
+    // exchanges. On re-sign-in a different issued id is rejected.
+    let mut client_id_override = None;
+    if pending.client_id == "dynamic_agent_client" {
+        match q.get("client_id").filter(|v| !v.is_empty()) {
+            Some(issued) => client_id_override = Some(issued.clone()),
+            None => {
+                return error_response(
+                    400,
+                    "ChatGPT registration callback carried no issued client_id; registration incomplete, start again",
+                )
+            }
+        }
+    } else if !pending.client_id.is_empty() {
+        if let Some(returned) = q.get("client_id").filter(|v| !v.is_empty()) {
+            if *returned != pending.client_id {
+                return error_response(
+                    400,
+                    "OAuth callback client_id does not match the pending sign-in; start again",
+                );
+            }
+            client_id_override = Some(returned.clone());
+        }
+    }
+    match oauth_token_exchange_as(
         &state,
         &pending.provider_id,
         vec![
@@ -1405,6 +1869,7 @@ pub async fn oauth_callback(
             ("redirect_uri".into(), pending.redirect_uri.clone()),
             ("code_verifier".into(), pending.code_verifier.clone()),
         ],
+        client_id_override,
     )
     .await
     {
@@ -1416,41 +1881,88 @@ pub async fn oauth_callback(
 pub async fn oauth_device(State(state): State<Arc<AppState>>, bytes: Bytes) -> Response {
     let body = parse_body(&bytes).unwrap_or(json!({}));
     let provider_id = body.get("provider").and_then(|v| v.as_str()).unwrap_or("");
-    let provider = state.with_inner(|inner| {
-        inner
-            .cfg
-            .oauth_providers
-            .iter()
-            .find(|p| p.id == provider_id)
-            .cloned()
+    let merged = state.with_inner(|inner| {
+        crate::presets::find_oauth_provider(&inner.cfg, provider_id)
     });
-    let Some(provider) = provider else {
+    let Some(merged) = merged else {
         return error_response(404, &format!("OAuth provider \"{provider_id}\" is not configured"));
     };
+    if let Some(message) = own_app_error(&merged) {
+        return error_response(400, &message);
+    }
+    let provider = merged.provider.clone();
     if provider.device_url.is_empty() {
         return error_response(400, &format!("OAuth provider \"{provider_id}\" has no deviceUrl configured"));
     }
     if let Err(e) = validate_base_url(&provider.device_url, false) {
         return error_response(403, &e);
     }
-    let form = format!(
-        "client_id={}&scope={}",
-        crate::util::percent_encode(&provider.client_id),
-        crate::util::percent_encode(&provider.scopes.join(" "))
-    );
-    let resp = state
+    let mut form: Vec<(String, String)> = vec![("client_id".into(), provider.client_id.clone())];
+    if !provider.scopes.is_empty() {
+        form.push(("scope".into(), provider.scopes.join(" ")));
+    }
+    if let Some(preset) = merged.preset {
+        for (key, value) in preset.device_params {
+            form.push((key.to_string(), value.to_string()));
+        }
+    }
+    // Qwen's device flow is PKCE-bound: challenge now, verifier at poll
+    // time (kept server-side, keyed by the device code).
+    let device_pkce = merged.preset.map(|p| p.device_pkce).unwrap_or(false);
+    let mut verifier = String::new();
+    if device_pkce {
+        verifier = crate::features::base64url(&{
+            let hex = random_hex(32);
+            (0..hex.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap_or(0))
+                .collect::<Vec<u8>>()
+        });
+        form.push(("code_challenge".into(), pkce_challenge(&verifier)));
+        form.push(("code_challenge_method".into(), "S256".into()));
+    }
+    let body = form
+        .iter()
+        .map(|(k, v)| format!("{}={}", crate::util::percent_encode(k), crate::util::percent_encode(v)))
+        .collect::<Vec<_>>()
+        .join("&");
+    let mut request = state
         .client
         .post(&provider.device_url)
         .header("content-type", "application/x-www-form-urlencoded")
-        .header("accept", "application/json")
-        .body(form)
-        .send()
-        .await;
+        .header("accept", "application/json");
+    for (name, value) in oauth_request_headers(&state, &merged) {
+        request = request.header(name.as_str(), value.as_str());
+    }
+    let resp = request.body(body).send().await;
     match resp {
         Ok(resp) => {
             let status = resp.status().as_u16();
             let text = resp.text().await.unwrap_or_default();
             let mut data: Value = serde_json::from_str(&text).unwrap_or(json!({"raw": text}));
+            if (200..300).contains(&status) && device_pkce {
+                if let Some(device_code) = data
+                    .get("device_code")
+                    .and_then(|v| v.as_str())
+                    .filter(|v| !v.is_empty())
+                    .map(|v| v.to_string())
+                {
+                    if let Ok(mut pending) = state.oauth_pending.lock() {
+                        pending.retain(|_, p| p.created.elapsed().as_secs() < 1800);
+                        pending.insert(
+                            format!("device:{device_code}"),
+                            OAuthPending {
+                                provider_id: provider.id.clone(),
+                                code_verifier: verifier,
+                                redirect_uri: String::new(),
+                                created: Instant::now(),
+                                client_id: String::new(),
+                                nonce: String::new(),
+                            },
+                        );
+                    }
+                }
+            }
             data["provider"] = json!(provider.id);
             data["poll"] = json!({"method": "POST", "path": "/api/oauth/device/poll",
                                   "body": {"provider": provider.id, "deviceCode": "<device_code from this response>"}});
@@ -1471,20 +1983,35 @@ pub async fn oauth_device_poll(State(state): State<Arc<AppState>>, bytes: Bytes)
     if device_code.is_empty() {
         return error_response(400, "device poll needs deviceCode");
     }
-    match oauth_token_exchange(
-        &state,
-        provider_id,
-        vec![
-            ("grant_type".into(), "urn:ietf:params:oauth:grant-type:device_code".into()),
-            ("device_code".into(), device_code.to_string()),
-        ],
-    )
-    .await
-    {
-        Ok(v) => json_response(200, v),
+    let pending_key = format!("device:{device_code}");
+    let verifier = state
+        .oauth_pending
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&pending_key).map(|p| p.code_verifier.clone()))
+        .unwrap_or_default();
+    let mut form = vec![
+        ("grant_type".into(), "urn:ietf:params:oauth:grant-type:device_code".into()),
+        ("device_code".into(), device_code.to_string()),
+    ];
+    if !verifier.is_empty() {
+        form.push(("code_verifier".into(), verifier));
+    }
+    match oauth_token_exchange(&state, provider_id, form).await {
+        Ok(v) => {
+            if let Ok(mut pending) = state.oauth_pending.lock() {
+                pending.remove(&pending_key);
+            }
+            json_response(200, v)
+        }
         Err((status, message)) => {
             // authorization_pending / slow_down are normal poll states.
             let pending = message.contains("authorization_pending") || message.contains("slow_down");
+            if !pending {
+                if let Ok(mut map) = state.oauth_pending.lock() {
+                    map.remove(&pending_key);
+                }
+            }
             json_response(
                 if pending { 200 } else { status },
                 json!({"ok": false, "pending": pending, "error": message}),
@@ -1506,16 +2033,24 @@ pub async fn oauth_refresh(State(state): State<Arc<AppState>>, bytes: Bytes) -> 
     let body = parse_body(&bytes).unwrap_or(json!({}));
     let provider_id = body.get("provider").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let cfg = state.with_inner(|inner| inner.cfg.clone());
-    let Some(provider) = cfg.oauth_providers.iter().find(|p| p.id == provider_id).cloned() else {
+    let Some(merged) = crate::presets::find_oauth_provider(&cfg, &provider_id) else {
         return error_response(404, &format!("OAuth provider \"{provider_id}\" is not configured"));
     };
+    let provider = merged.provider.clone();
+    if merged.preset.map(|p| p.flow) == Some("openrouter-pkce") {
+        return error_response(
+            400,
+            "OpenRouter sign-in returns an API key, which does not refresh; reconnect to mint a new key",
+        );
+    }
     if provider.shared_login && !provider.sibling_group.is_empty() && !provider.refresh_owner {
-        let owner_exists = cfg.oauth_providers.iter().any(|p| {
-            p.sibling_group == provider.sibling_group && p.refresh_owner
+        let all = crate::presets::merged_oauth_providers(&cfg);
+        let owner_exists = all.iter().any(|m| {
+            m.provider.sibling_group == provider.sibling_group && m.provider.refresh_owner
         });
-        let first_sibling = cfg.oauth_providers.iter()
-            .find(|p| p.sibling_group == provider.sibling_group)
-            .map(|p| p.id.clone());
+        let first_sibling = all.iter()
+            .find(|m| m.provider.sibling_group == provider.sibling_group)
+            .map(|m| m.provider.id.clone());
         if owner_exists || first_sibling.as_deref() != Some(provider_id.as_str()) {
             return error_response(403, &format!(
                 "Provider \"{provider_id}\" is not the refresh owner for sibling group \"{}\"; refresh via the owner",
@@ -1528,7 +2063,7 @@ pub async fn oauth_refresh(State(state): State<Arc<AppState>>, bytes: Bytes) -> 
         .unwrap_or("").to_string();
     if refresh_token.is_empty() {
         return error_response(400, &format!(
-            "No stored refresh_token for \"{provider_id}\" (slot {slot}); connect via /api/oauth/start first"));
+            "No stored refresh_token for \"{provider_id}\" (slot {slot}); connect first"));
     }
     match oauth_token_exchange(&state, &provider_id, vec![
         ("grant_type".into(), "refresh_token".into()),

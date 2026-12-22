@@ -62,6 +62,12 @@ pub struct OAuthPending {
     pub code_verifier: String,
     pub redirect_uri: String,
     pub created: Instant,
+    /// Effective client id used at authorize time (ChatGPT dynamic
+    /// registration: `dynamic_agent_client` first time, the issued id
+    /// afterwards). Empty for plain providers.
+    pub client_id: String,
+    /// OIDC nonce sent at authorize time (ChatGPT dynamic flow).
+    pub nonce: String,
 }
 
 pub struct AppState {
@@ -3399,6 +3405,10 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .route_layer(middleware::from_fn_with_state(state.clone(), admin_guard));
 
     Router::new()
+        // Sign in with ChatGPT requires the loopback redirect path to be
+        // exactly /auth/callback; same handler as /api/oauth/callback
+        // (protected by the OAuth state value, no admin key).
+        .route("/auth/callback", get(crate::mgmt::oauth_callback))
         .route("/healthz", get(healthz))
         .route("/health", get(healthz))
         .route("/readyz", get(readyz))

@@ -17,3 +17,24 @@ Two credentials: gateway API keys (data plane `/v1/*`, created in the
 dashboard or `POST /api/keys`, secret shown once) and the admin credential
 (management `/api/*`). Rotate keys by creating a new one, switching
 clients, verifying, then deleting the old one.
+
+## OAuth sign-in presets
+
+The Providers page seeds built-in OAuth presets so sign-in is one click —
+no client ID or secret to paste. Only public-client flows are seeded
+(PKCE S256 or RFC 8628 device code; client secrets are never shipped,
+accepted, or stored inline):
+
+| Preset | Flow | Notes |
+|---|---|---|
+| ChatGPT | PKCE, OpenAI dynamic registration | `dynamic_agent_client` entrypoint; OpenAI issues this app a client ID for your account at first sign-in, stored with the token. Loopback callback `http://127.0.0.1:<port>/auth/callback`, so browser and gateway must share a machine. |
+| OpenRouter | PKCE, no client registration | Returns an API key, saved into the OpenRouter provider automatically. |
+| xAI Grok | Device code | Shared public Grok CLI client; `referrer=urmate-local-gateway` attribution sent to xAI. |
+| Kimi Code | Device code | Public Kimi Code client; `X-Msh-*` device headers with a stable per-install device ID. |
+| Qwen Code | Device code + PKCE | Public `qwen-code-cli` client at `auth.qwen.ai`; Plus/Pro subscription. |
+| GitHub, Hugging Face, Google/Gemini, Anthropic Claude | Own app | No shared public client exists (or reuse is prohibited / a secret is required), so endpoints and scopes are prefilled and you paste your own registered app's client ID via Edit. Connect stays disabled until then. |
+
+A user `oauthProviders` entry in `config.json` with a preset's `id`
+overrides that preset; deleting the override (Reset to preset) reverts
+to the built-in. Tokens live in `oauth_tokens.json` (0600) next to the
+config and are never returned by the API.

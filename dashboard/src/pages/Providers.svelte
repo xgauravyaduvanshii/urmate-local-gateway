@@ -56,6 +56,7 @@
         if (oauthProviders.find((p) => p.id === id)?.connected) {
           stopWaiting(); authLink = null;
           toast(`${id} OAuth connected`);
+          refresh?.();
         }
       } catch { /* keep polling; the manual Check button reports errors */ }
     }, 3000);
@@ -104,6 +105,7 @@
         status: 'Waiting for you to enter the code…', error: ''
       };
       stopDevicePoll();
+      if (deviceFlow.verificationUrl) window.open(deviceFlow.verificationUrl, '_blank', 'noopener');
       deviceTimer = setInterval(() => pollDevice(p, true), intervalSec * 1000);
     } catch (e) { toast(e.message, true); } finally { busy = ''; }
   }
@@ -121,6 +123,7 @@
       if (r?.ok && r?.connected) {
         cancelDeviceFlow();
         await loadOAuth();
+        refresh?.();
         toast(`${p.name} OAuth connected`);
       } else if (r?.pending) {
         deviceFlow = { ...deviceFlow, status: 'Waiting for you to enter the code…' };
@@ -158,13 +161,16 @@
   }
 
   async function oauthRemove(p) {
-    if (!confirm(`Remove the OAuth configuration for "${p.name}"? Its stored token is deleted too (unless a sibling still shares it).`)) return;
+    const question = p.overridden
+      ? `Remove your override for "${p.name}" and revert to the built-in preset? Your stored token is kept.`
+      : `Remove the OAuth configuration for "${p.name}"? Its stored token is deleted too (unless a sibling still shares it).`;
+    if (!confirm(question)) return;
     busy = `oauth:${p.id}:remove`;
     try {
       await api.raw('DELETE', `/api/oauth/providers/${encodeURIComponent(p.id)}`);
       if (deviceFlow?.providerId === p.id) cancelDeviceFlow();
       await loadOAuth();
-      toast(`${p.name} OAuth configuration removed`);
+      toast(p.overridden ? `${p.name} reverted to the built-in preset` : `${p.name} OAuth configuration removed`);
     } catch (e) { toast(e.message, true); } finally { busy = ''; }
   }
 
@@ -174,7 +180,7 @@
   });
   function openOAuthAdd() { oauthDrawer = { mode: 'add', form: blankOAuthForm(), error: '' }; }
   function openOAuthEdit(p) {
-    oauthDrawer = { mode: 'edit', error: '', form: {
+    oauthDrawer = { mode: 'edit', error: '', preset: p.builtIn ? p : null, form: {
       id: p.id, name: p.name, authUrl: p.authUrl || '', tokenUrl: p.tokenUrl || '',
       deviceUrl: p.deviceUrl || '', clientId: p.clientId || '',
       scopes: (p.scopes || []).join(' '), clientSecretEnv: p.clientSecretEnv || ''
@@ -185,7 +191,7 @@
     if (mode === 'add' && f.id.trim() && !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(f.id.trim()))
       return 'ID must be lowercase letters, digits, "-" or "_".';
     for (const [label, value, required] of [
-      ['Authorization URL', f.authUrl, true], ['Token URL', f.tokenUrl, true],
+      ['Authorization URL', f.authUrl, !f.deviceUrl.trim()], ['Token URL', f.tokenUrl, true],
       ['Device URL', f.deviceUrl, false]]) {
       const v = value.trim();
       if (!v) { if (required) return `${label} is required.`; continue; }
@@ -195,7 +201,8 @@
         return `${label} must use https:// (http:// only for localhost).`;
       if (u.username || u.password) return `${label} must not embed credentials.`;
     }
-    if (!f.clientId.trim() || /\s/.test(f.clientId.trim())) return 'Client ID is required and must not contain spaces.';
+    if (f.id !== 'openrouter' && (!f.clientId.trim() || /\s/.test(f.clientId.trim())))
+      return 'Client ID is required and must not contain spaces.';
     const env = f.clientSecretEnv.trim();
     if (env && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(env))
       return 'Client secret env must be a variable name like MY_PROVIDER_SECRET — never paste the secret itself.';
@@ -387,13 +394,15 @@
   <div class="prov-section-head">
     <div class="prov-title">
       <h3 id="oauth-heading">OAuth sign-in</h3>
-      <p class="sub">Sign in to a provider instead of pasting a key. Tokens are stored only on this
-        gateway and never shown here. Register this redirect URI with the provider:
+      <p class="sub">One-click presets sign you in with a public-client PKCE or device-code flow —
+        no client ID or secret to paste. Presets marked <b>OWN APP</b> need your own registered
+        app's client ID (Edit the preset to add it). Tokens are stored only on this gateway and
+        never shown here. For your own app, register this redirect URI:
         <code class="mono prov-wrap">{redirectHint}</code></p>
     </div>
     <div class="prov-actions">
       <button class="btn sm" disabled={oauthLoading} onclick={loadOAuth}>{oauthLoading ? 'Loading…' : 'Reload'}</button>
-      <button class="btn sm primary" disabled={!oauthLive} onclick={openOAuthAdd}>+ Add OAuth provider</button>
+      <button class="btn sm primary" disabled={!oauthLive} onclick={openOAuthAdd}>+ Add custom OAuth provider</button>
     </div>
   </div>
 
@@ -416,6 +425,10 @@
             <span class="avatar prov-avatar">{(p.name || '?')[0]}</span>
             <div class="prov-title">
               <div class="prov-name-row"><b>{p.name}</b>
+                {#if p.oneClick}<span class="pill">ONE-CLICK</span>{/if}
+                {#if p.requiresOwnApp}<span class="pill amber">OWN APP</span>{/if}
+                {#if p.builtIn && !p.oneClick && !p.requiresOwnApp}<span class="pill grey">BUILT-IN</span>{/if}
+                {#if p.overridden}<span class="pill grey">YOUR OVERRIDE</span>{/if}
                 {#if p.sharedLogin}<span class="pill grey">SHARED LOGIN</span>{/if}
                 {#if p.refreshOwner}<span class="pill grey">REFRESH OWNER</span>{/if}
               </div>
@@ -424,11 +437,15 @@
             <span class="pill {p.connected ? '' : 'grey'}">{p.connected ? '● Connected' : '○ Not connected'}</span>
           </div>
 
+          {#if p.description}<p class="muted small" style="margin:0">{p.description}
+            {#if p.requiresOwnApp && p.setupUrl}<a href={p.setupUrl} target="_blank" rel="noopener">Register your app ↗</a>{/if}
+          </p>{/if}
           <dl class="prov-meta">
-            <div><dt>Authorize</dt><dd class="mono" title={p.authUrl}>{p.authUrl}</dd></div>
+            {#if p.authUrl}<div><dt>Authorize</dt><dd class="mono" title={p.authUrl}>{p.authUrl}</dd></div>{/if}
             <div><dt>Token</dt><dd class="mono" title={p.tokenUrl}>{p.tokenUrl}</dd></div>
             {#if p.deviceUrl}<div><dt>Device</dt><dd class="mono" title={p.deviceUrl}>{p.deviceUrl}</dd></div>{/if}
-            <div><dt>Client ID</dt><dd class="mono" title={p.clientId}>{p.clientId}</dd></div>
+            <div><dt>Client ID</dt><dd class="mono" title={p.clientId}>
+              {p.clientId || (p.flow === 'openrouter-pkce' ? 'none — no client registration' : 'not set — Edit to add yours')}</dd></div>
             <div><dt>Secret</dt><dd>
               {#if p.clientSecretEnv}
                 <span class="mono">{p.clientSecretEnv}</span>
@@ -474,20 +491,38 @@
           {/if}
 
           <div class="prov-actions prov-oauth-actions">
-            <button class="btn sm primary" disabled={busy.startsWith(`oauth:${p.id}:`)} onclick={() => oauthConnect(p)}>
-              {busy === `oauth:${p.id}:connect` ? 'Starting…' : p.connected ? 'Reconnect' : 'Connect'}</button>
-            <button class="btn sm" disabled={!p.deviceUrl || busy.startsWith(`oauth:${p.id}:`)}
-              title={p.deviceUrl ? 'Sign in with a device code' : 'No deviceUrl configured for this provider'}
-              onclick={() => oauthDevice(p)}>
-              {busy === `oauth:${p.id}:device` ? 'Starting…' : 'Device code'}</button>
+            {#if !p.connectable}
+              <button class="btn sm primary" onclick={() => openOAuthEdit(p)}>Add your client ID</button>
+            {:else if p.preferredFlow === 'device'}
+              <button class="btn sm primary" disabled={busy.startsWith(`oauth:${p.id}:`)} onclick={() => oauthDevice(p)}>
+                {busy === `oauth:${p.id}:device` ? 'Starting…' : p.connected ? 'Reconnect' : 'Connect'}</button>
+            {:else}
+              <button class="btn sm primary" disabled={busy.startsWith(`oauth:${p.id}:`)} onclick={() => oauthConnect(p)}>
+                {busy === `oauth:${p.id}:connect` ? 'Starting…' : p.connected ? 'Reconnect' : 'Connect'}</button>
+            {/if}
+            {#if p.connectable && p.deviceFlow && p.preferredFlow !== 'device'}
+              <button class="btn sm" disabled={busy.startsWith(`oauth:${p.id}:`)}
+                title="Sign in with a device code" onclick={() => oauthDevice(p)}>
+                {busy === `oauth:${p.id}:device` ? 'Starting…' : 'Device code'}</button>
+            {/if}
+            {#if p.connectable && p.browserFlow && p.preferredFlow === 'device'}
+              <button class="btn sm" disabled={busy.startsWith(`oauth:${p.id}:`)}
+                title="Sign in in the browser (PKCE)" onclick={() => oauthConnect(p)}>
+                {busy === `oauth:${p.id}:connect` ? 'Starting…' : 'Browser sign-in'}</button>
+            {/if}
             {#if p.connected}
-              <button class="btn sm" disabled={busy.startsWith(`oauth:${p.id}:`)} onclick={() => oauthRefresh(p)}>
-                {busy === `oauth:${p.id}:refresh` ? 'Refreshing…' : 'Refresh token'}</button>
+              {#if p.refreshable}
+                <button class="btn sm" disabled={busy.startsWith(`oauth:${p.id}:`)} onclick={() => oauthRefresh(p)}>
+                  {busy === `oauth:${p.id}:refresh` ? 'Refreshing…' : 'Refresh token'}</button>
+              {/if}
               <button class="btn sm danger" disabled={busy.startsWith(`oauth:${p.id}:`)} onclick={() => oauthDisconnect(p)}>
                 {busy === `oauth:${p.id}:disconnect` ? 'Disconnecting…' : 'Disconnect'}</button>
             {/if}
             <button class="btn sm" onclick={() => openOAuthEdit(p)}>Edit</button>
-            <button class="btn sm danger" disabled={busy.startsWith(`oauth:${p.id}:`)} onclick={() => oauthRemove(p)}>Remove</button>
+            {#if !p.builtIn || p.overridden}
+              <button class="btn sm danger" disabled={busy.startsWith(`oauth:${p.id}:`)} onclick={() => oauthRemove(p)}>
+                {p.overridden ? 'Reset to preset' : 'Remove'}</button>
+            {/if}
           </div>
         </article>
       {/each}
@@ -568,6 +603,17 @@
         <div class="muted small">Saved to this gateway's config.json</div></div>
         <button class="iconbtn right" aria-label="Close" onclick={() => (oauthDrawer = null)}>✕</button></div>
       <div style="margin-top:22px">
+        {#if oauthDrawer.preset}
+          <div class="banner" style="margin-bottom:16px">
+            {#if oauthDrawer.preset.requiresOwnApp}
+              This preset needs your own registered app — no shared client ID is seeded for it.
+              {#if oauthDrawer.preset.setupUrl}<a href={oauthDrawer.preset.setupUrl} target="_blank" rel="noopener">Register your app ↗</a>{/if}
+              Paste its client ID below; saving stores your override.
+            {:else}
+              Built-in one-click preset. Saving stores your override; Reset to preset removes it.
+            {/if}
+          </div>
+        {/if}
         <div class="field"><label for="on">Name</label>
           <input id="on" placeholder="e.g. My OAuth Provider" bind:value={oauthDrawer.form.name}/></div>
         <div class="field"><label for="oid">Provider ID {oauthDrawer.mode === 'edit' ? '(fixed)' : '(optional, derived from name)'}</label>
