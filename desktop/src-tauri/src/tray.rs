@@ -236,7 +236,7 @@ pub async fn refresh(app: &AppHandle) {
                 format!("Urmate Local Gateway v{version} — running on 127.0.0.1:20200"),
             )
         }
-        (gateway::Probe::Foreign, _) => (
+        (gateway::Probe::Foreign, _) | (gateway::Probe::Unresponsive, _) => (
             "Gateway: port 20200 held by another process".to_string(),
             "Urmate Local Gateway — port 20200 is held by another process".to_string(),
         ),

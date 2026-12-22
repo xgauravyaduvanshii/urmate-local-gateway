@@ -160,7 +160,7 @@ pub fn start(app: &tauri::AppHandle) -> Result<SidecarHandle, String> {
                         "[ulg sidecar] exited pid={pid} code={:?} signal={:?}",
                         payload.code, payload.signal
                     ));
-                    on_sidecar_exit(&handle).await;
+                    on_sidecar_exit(&handle, payload.code).await;
                     break;
                 }
                 _ => {}
@@ -170,7 +170,7 @@ pub fn start(app: &tauri::AppHandle) -> Result<SidecarHandle, String> {
     Ok(SidecarHandle { child: Some(child) })
 }
 
-async fn on_sidecar_exit(app: &tauri::AppHandle) {
+async fn on_sidecar_exit(app: &tauri::AppHandle, code: Option<i32>) {
     let state = app.state::<AppState>();
     {
         let mut inner = state.lock_inner();
@@ -182,6 +182,39 @@ async fn on_sidecar_exit(app: &tauri::AppHandle) {
             recovery::save(app, &inner.persisted);
             return;
         }
+    }
+    // Exit code 3 = port already in use: an existing gateway (or a
+    // foreign/hung process) holds 20200. That is not a crash — do
+    // not feed the latch or restart-loop. Re-probe robustly: attach
+    // and navigate if it is our gateway, else surface the conflict.
+    if recovery::is_port_conflict_exit(code) {
+        crate::log::line("sidecar exit code 3 (port in use); re-probing instead of restarting");
+        match gateway::probe().await {
+            Probe::Ours(_) => {
+                state.lock_inner().startup_error = None;
+                set_mode(app, Mode::Attached);
+                crate::navigate_when_ready(app).await;
+            }
+            Probe::Foreign | Probe::Unresponsive => {
+                state.lock_inner().startup_error = Some(
+                    "port 20200 is already in use by a process that is not answering \
+                     as Urmate Local Gateway (it may be an older gateway that is hung); \
+                     stop that process, then choose Start Gateway from the tray"
+                        .to_string(),
+                );
+                set_mode(app, Mode::Foreign);
+            }
+            Probe::Down => {
+                state.lock_inner().startup_error = Some(
+                    "port 20200 was in use when the gateway tried to start; \
+                     choose Start Gateway from the tray to retry"
+                        .to_string(),
+                );
+                set_mode(app, Mode::Down);
+            }
+        }
+        crate::tray::refresh(app).await;
+        return;
     }
     // Unexpected exit: latch decides whether we may restart.
     let backoff = {
@@ -253,7 +286,15 @@ pub async fn bootstrap(app: &tauri::AppHandle) {
             state.lock_inner().startup_error = None;
             set_mode(app, Mode::Attached);
         }
-        ColdStart::ForeignProcess => set_mode(app, Mode::Foreign),
+        ColdStart::ForeignProcess => {
+            state.lock_inner().startup_error = Some(
+                "port 20200 is already in use by a process that is not answering \
+                 as Urmate Local Gateway (it may be an older gateway that is hung); \
+                 stop that process, then choose Start Gateway from the tray"
+                    .to_string(),
+            );
+            set_mode(app, Mode::Foreign);
+        }
         ColdStart::StartSidecar | ColdStart::RecoverAfterCrash => {
             if decision == ColdStart::RecoverAfterCrash {
                 crate::log::line("previous shell run did not shut down cleanly; recovering");
@@ -306,10 +347,27 @@ pub async fn manual_start(app: &tauri::AppHandle) {
         inner.startup_error = None;
         recovery::save(app, &inner.persisted);
     }
-    if gateway::is_healthy().await {
-        set_mode(app, Mode::Attached);
-        crate::tray::refresh(app).await;
-        return;
+    let state = app.state::<AppState>();
+    match gateway::probe().await {
+        Probe::Ours(_) => {
+            set_mode(app, Mode::Attached);
+            crate::tray::refresh(app).await;
+            crate::navigate_when_ready(app).await;
+            return;
+        }
+        Probe::Foreign | Probe::Unresponsive => {
+            state.lock_inner().startup_error = Some(
+                "port 20200 is already in use by a process that is not answering \
+                 as Urmate Local Gateway (it may be an older gateway that is hung); \
+                 stop that process, then choose Start Gateway from the tray"
+                    .to_string(),
+            );
+            set_mode(app, Mode::Foreign);
+            crate::tray::refresh(app).await;
+            crate::navigate_when_ready(app).await;
+            return;
+        }
+        Probe::Down => {}
     }
     bootstrap(app).await;
 }

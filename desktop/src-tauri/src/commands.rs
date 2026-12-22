@@ -55,7 +55,7 @@ pub async fn gateway_status(
     let _ = app;
     let (healthy, foreign, health) = match &probe {
         Probe::Ours(h) => (true, false, Some(h.clone())),
-        Probe::Foreign => (false, true, None),
+        Probe::Foreign | Probe::Unresponsive => (false, true, None),
         Probe::Down => (false, false, None),
     };
     Ok(GatewayStatus {

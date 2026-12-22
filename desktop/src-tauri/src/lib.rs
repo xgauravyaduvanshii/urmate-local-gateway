@@ -141,12 +141,13 @@ pub async fn navigate_when_ready(app: &tauri::AppHandle) {
                     .store(true, Ordering::SeqCst);
                 return;
             }
-            gateway::Probe::Foreign => {
+            gateway::Probe::Foreign | gateway::Probe::Unresponsive => {
                 splash(
                     app,
-                    "Port 20200 is held by another process that is not Urmate Local Gateway. \
-                     Stop that process, then choose Start Gateway from the tray. \
-                     The desktop app will not kill it for you.",
+                    "Port 20200 is already in use by a process that is not answering as \
+                     Urmate Local Gateway (it may be an older gateway that is hung). \
+                     Stop that process (for example an old ulg.exe), then choose \
+                     Start Gateway from the tray. The desktop app will not kill it for you.",
                 );
                 return;
             }

@@ -105,7 +105,7 @@ pub enum ColdStart {
 pub fn decide_cold_start(probe: &Probe, previous: Option<&DesktopState>) -> ColdStart {
     match probe {
         Probe::Ours(_) => ColdStart::AttachExisting,
-        Probe::Foreign => ColdStart::ForeignProcess,
+        Probe::Foreign | Probe::Unresponsive => ColdStart::ForeignProcess,
         Probe::Down => match previous {
             Some(prev) if !prev.clean_shutdown && prev.pid != std::process::id() => {
                 ColdStart::RecoverAfterCrash
@@ -113,6 +113,13 @@ pub fn decide_cold_start(probe: &Probe, previous: Option<&DesktopState>) -> Cold
             _ => ColdStart::StartSidecar,
         },
     }
+}
+
+/// Sidecar exit code 3 = port-in-use / not-running (see the gateway
+/// CLI's exit-code table). That is a conflict to surface/attach to,
+/// never a crash: it must not feed the supervision latch.
+pub fn is_port_conflict_exit(code: Option<i32>) -> bool {
+    code == Some(3)
 }
 
 /// Supervision latch: at most `max_restarts` automatic sidecar restarts
@@ -205,6 +212,17 @@ mod tests {
         assert_eq!(
             decide_cold_start(&Probe::Down, Some(&prev(false))),
             ColdStart::RecoverAfterCrash
+        );
+    }
+
+    #[test]
+    fn port_conflict_exit_is_not_a_crash() {
+        assert!(is_port_conflict_exit(Some(3)));
+        assert!(!is_port_conflict_exit(Some(1)));
+        assert!(!is_port_conflict_exit(None));
+        assert_eq!(
+            decide_cold_start(&Probe::Unresponsive, None),
+            ColdStart::ForeignProcess
         );
     }
 

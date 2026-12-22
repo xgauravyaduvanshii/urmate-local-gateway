@@ -48,7 +48,11 @@ pub enum Probe {
     /// Something answers HTTP but does not identify as our gateway.
     /// Never kill or fight it; surface the conflict to the user.
     Foreign,
-    /// Nothing listening / not answering.
+    /// TCP connects (port is held) but no valid HTTP health reply came
+    /// back in time — e.g. an old/hung gateway. Spawning a sidecar
+    /// would only fail to bind, so treat it like a foreign holder.
+    Unresponsive,
+    /// Nothing listening (connection refused).
     Down,
 }
 
@@ -59,26 +63,81 @@ impl PartialEq for Health {
 }
 
 /// Blocking GET returning (status, body). Call via spawn_blocking.
+///
+/// Reads incrementally and returns as soon as a complete response
+/// (Content-Length satisfied, or terminal chunk) has arrived — it
+/// does NOT wait for EOF. The old read_to_string version discarded a
+/// perfectly good reply whenever the server kept the connection open
+/// past the timeout, which made a running gateway look "Down" and
+/// sent the shell into a port-in-use crash loop.
 pub fn http_get(path: &str, timeout: Duration) -> Option<(u16, String)> {
-    let addr = format!("{GATEWAY_HOST}:{GATEWAY_PORT}").parse().ok()?;
-    let mut stream = TcpStream::connect_timeout(&addr, timeout).ok()?;
+    http_get_ex(path, timeout).0
+}
+
+/// Like `http_get`, plus whether the TCP connection itself succeeded
+/// (port held) even when no usable HTTP reply arrived.
+fn http_get_ex(path: &str, timeout: Duration) -> (Option<(u16, String)>, bool) {
+    let addr = match format!("{GATEWAY_HOST}:{GATEWAY_PORT}").parse() {
+        Ok(a) => a,
+        Err(_) => return (None, false),
+    };
+    let mut stream = match TcpStream::connect_timeout(&addr, timeout) {
+        Ok(s) => s,
+        Err(_) => return (None, false),
+    };
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
     let req = format!(
         "GET {path} HTTP/1.1\r\nHost: {GATEWAY_HOST}:{GATEWAY_PORT}\r\nConnection: close\r\nAccept: application/json\r\n\r\n"
     );
-    stream.write_all(req.as_bytes()).ok()?;
-    let mut raw = String::new();
-    stream.read_to_string(&mut raw).ok()?;
-    let (head, body) = raw.split_once("\r\n\r\n")?;
+    if stream.write_all(req.as_bytes()).is_err() {
+        return (None, true);
+    }
+    let mut raw: Vec<u8> = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        if let Some(resp) = parse_response(&raw) {
+            return (Some(resp), true);
+        }
+        match stream.read(&mut buf) {
+            Ok(0) => break, // EOF: parse whatever arrived below
+            Ok(n) => raw.extend_from_slice(&buf[..n]),
+            Err(_) => break, // timeout/reset: keep partial data
+        }
+        if raw.len() > 1_048_576 {
+            break;
+        }
+    }
+    (parse_response(&raw), true)
+}
+
+/// Parse a (possibly partial) HTTP response. Returns Some only when
+/// the headers are complete AND the body is complete per
+/// Content-Length / chunked framing, or when headers alone carry a
+/// status with no body framing (then the body is whatever arrived).
+fn parse_response(raw: &[u8]) -> Option<(u16, String)> {
+    let text = String::from_utf8_lossy(raw);
+    let (head, body) = text.split_once("\r\n\r\n")?;
     let status: u16 = head.lines().next()?.split_whitespace().nth(1)?.parse().ok()?;
-    // The gateway sets Content-Length; chunked is handled defensively.
-    let body = if head.to_lowercase().contains("transfer-encoding: chunked") {
-        decode_chunked(body)
-    } else {
-        body.to_string()
-    };
-    Some((status, body))
+    let head_lc = head.to_lowercase();
+    if head_lc.contains("transfer-encoding: chunked") {
+        // Complete only once the terminal 0-chunk is present.
+        if !body.contains("\r\n0\r\n") && !body.starts_with("0\r\n") {
+            return None;
+        }
+        return Some((status, decode_chunked(body)));
+    }
+    if let Some(len) = head_lc
+        .lines()
+        .find_map(|l| l.strip_prefix("content-length:"))
+        .and_then(|v| v.trim().parse::<usize>().ok())
+    {
+        if body.len() < len {
+            return None;
+        }
+        return Some((status, body[..len].to_string()));
+    }
+    Some((status, body.to_string()))
 }
 
 fn decode_chunked(body: &str) -> String {
@@ -102,14 +161,36 @@ fn decode_chunked(body: &str) -> String {
 }
 
 pub fn probe_blocking() -> Probe {
-    match http_get("/healthz", Duration::from_millis(600)) {
-        Some((200, body)) => match serde_json::from_str::<Health>(&body) {
-            Ok(health) if health.is_ours() => Probe::Ours(health),
-            _ => Probe::Foreign,
-        },
-        Some(_) => Probe::Foreign,
-        None => Probe::Down,
+    // Retry with growing timeouts: an existing gateway that is busy
+    // or slow to accept must be detected and attached to, never
+    // mistaken for "down" (that path spawns a sidecar which then
+    // crash-loops on "port already in use").
+    let mut last = Probe::Down;
+    for timeout_ms in [800u64, 1500, 2500] {
+        let (resp, connected) = http_get_ex("/healthz", Duration::from_millis(timeout_ms));
+        last = match resp {
+            Some((200, body)) => match serde_json::from_str::<Health>(&body) {
+                Ok(health) if health.is_ours() => return Probe::Ours(health),
+                _ => Probe::Foreign,
+            },
+            Some(_) => Probe::Foreign,
+            None if connected => Probe::Unresponsive,
+            None => Probe::Down,
+        };
+        if last == Probe::Down {
+            // Connection refused is definitive; a gateway that is
+            // still starting will be caught by navigate_when_ready's
+            // polling, and bootstrap only spawns when truly down.
+            // One short re-check guards a just-starting listener.
+            std::thread::sleep(Duration::from_millis(250));
+            let (resp, connected) = http_get_ex("/healthz", Duration::from_millis(800));
+            if resp.is_none() && !connected {
+                return Probe::Down;
+            }
+            continue;
+        }
     }
+    last
 }
 
 pub async fn probe() -> Probe {
@@ -214,6 +295,21 @@ mod tests {
         )
         .unwrap();
         assert!(!not_ok.is_ours());
+    }
+
+    #[test]
+    fn parse_response_needs_no_eof() {
+        // Complete Content-Length body, connection still open.
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nokEXTRA";
+        assert_eq!(parse_response(raw), Some((200, "ok".to_string())));
+        // Partial body is not a response yet.
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nok";
+        assert_eq!(parse_response(raw), None);
+        // Chunked without terminal chunk is incomplete.
+        let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n";
+        assert_eq!(parse_response(raw), None);
+        let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n";
+        assert_eq!(parse_response(raw), Some((200, "ok".to_string())));
     }
 
     #[test]
