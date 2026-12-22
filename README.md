@@ -66,12 +66,15 @@ own [tunl](https://urmate.tech) tunnel instead of exposing the port.
 Your cookie is still only sent to your own gateway URL, protected by
 your sync password.
 
-1. Install the tunl CLI / SDK:
+1. Install the tunl CLI:
 
    ```bash
-   npm install -g @urmatetech/tunl-sdk
-   # or use it without installing: npx -y @urmatetech/tunl-sdk
+   npm i -g @urmatetech/tunl-cli
    ```
+
+   Developers can also embed tunnels in their own apps with the
+   `@urmatetech/tunl-sdk` package (`startTunnel({ port, subdomain })`,
+   token via `TUNNEL_TOKEN`).
 
 2. Log in once (device-code flow, or set a token):
 
