@@ -22,7 +22,8 @@ SECRET_PATTERNS=(
 ALLOW='(example|placeholder|your[-_]|<[^>]+>|\.\.\.|xxxx|REPLACE|CHANGE_ME|test|fake|dummy)'
 
 TARGETS=("$@"); [ ${#TARGETS[@]} -eq 0 ] && TARGETS=(.)
-mapfile -t FILES < <(grep -rIl --exclude-dir=.git --exclude-dir=node_modules \
+FILES=()
+while IFS= read -r line; do FILES+=("$line"); done < <(grep -rIl --exclude-dir=.git --exclude-dir=node_modules \
   --exclude-dir=target --exclude-dir=dist --exclude-dir=dist-release \
   --exclude='*.webp' --exclude='*.png' --exclude='*.jpg' --exclude='*.ico' \
   --exclude='*.lock' --exclude='package-lock.json' \

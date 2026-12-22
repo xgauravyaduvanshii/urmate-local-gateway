@@ -1,3 +1,5 @@
+![Urmate Local Gateway](design/hero-banner-1.webp)
+
 # Urmate Local Gateway
 
 **Local AI gateway & universal LLM proxy in Rust + Svelte** — with **MuseAI built in** (chat, image, video and 1,298 voices from muse.ai), plus Claude, Gemini, DeepSeek, Kimi, Qwen, GLM, Groq, Ollama and 60+ providers with Codex, Claude Code, Cursor, Cline and any OpenAI-compatible tool. Fast native Rust backend, dark glass dashboard, desktop app scaffold, SDKs and client bridges.
@@ -62,6 +64,14 @@ Dev: `./scripts/dev.sh` · Build: `./scripts/build.sh`
 | /api/* | management (providers, combos, usage, quota, pricing, bridges…) |
 
 Full feature map: [FEATURE_INVENTORY.md](FEATURE_INVENTORY.md)
+
+
+## Design gallery
+![Hero banner 2](design/hero-banner-2.webp)
+![Hero banner 3](design/hero-banner-3.webp)
+![Hero banner 4](design/hero-banner-4.webp)
+![Chat design](design/chat-design-gateway.webp)
+![Testing design](design/testing-design.webp)
 
 ## Author
 Gaurav Kumar Yadav · [urmate.tech](https://urmate.tech) · [flyingdarkdev.com](https://flyingdarkdev.com) · gaurav@urmate.tech · [GitHub](https://github.com/xgauravyaduvanshii)
