@@ -40,3 +40,10 @@ python3 -m unittest discover -s sdk/python/tests -v
 
 Maintainer-only: tag `v*`, CI builds multi-platform binaries with sha256
 checksums. Signing/notarization steps live in `desktop/README.md`.
+
+## Contribution flow
+
+1. Fork the repository and create a branch.
+2. Make your change with tests.
+3. Open a pull request using the PR template.
+4. A maintainer reviews and merges.
