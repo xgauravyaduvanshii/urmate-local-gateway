@@ -374,7 +374,7 @@ pub async fn api_cookie_sync(State(state): State<Arc<AppState>>, bytes: Bytes) -
     let mut cfg: Value = std::fs::read_to_string(cookie_config_path(&state.home)).ok()
         .and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_else(|| json!({}));
     cfg["cookie"] = json!(cookie);
-    for (from, to) in [("timezone", "timezone"), ("proxy", "proxy")] {
+    for (from, to) in [("timezone", "timezone"), ("proxy", "proxy"), ("userAgent", "user_agent")] {
         if let Some(v) = body.get(from) {
             if v.as_str().map(|s| !s.trim().is_empty() && s.len() <= 4096).unwrap_or(false) {
                 cfg[to] = v.clone();

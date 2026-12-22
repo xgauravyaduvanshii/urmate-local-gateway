@@ -430,33 +430,71 @@ def model_metadata(spec):
             "effort_levels": spec["effort_levels"],
             "aliases": list(spec["aliases"])}
 BASE = "https://claude.ai"
-UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-      "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
+# Default UA is Windows Chrome: most desktop installs are Windows and
+# cf_clearance is bound to the UA that earned it. The extension syncs
+# the real browser UA (config "user_agent") which always wins.
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+
+def impersonate_target(ua):
+    """curl_cffi impersonate profile closest to the UA's Chrome major."""
+    m = re.search(r"Chrome/(\d+)", ua or "")
+    major = int(m.group(1)) if m else 131
+    for known in (136, 133, 131, 128, 124, 123, 120, 119, 116):
+        if major >= known:
+            return f"chrome{known}"
+    return "chrome116"
+
+def ua_headers(ua):
+    m = re.search(r"Chrome/(\d+)", ua or "")
+    major = m.group(1) if m else "131"
+    platform = ('"Windows"' if "Windows" in ua else
+                '"macOS"' if "Macintosh" in ua else '"Linux"')
+    return {"sec-ch-ua": f'"Chromium";v="{major}", "Google Chrome";v="{major}", "Not.A/Brand";v="99"',
+            "sec-ch-ua-mobile": "?0", "sec-ch-ua-platform": platform}
 CLOUDFLARE_HINT = ("claude.ai blocked the request (Cloudflare check or expired "
                    "session). Re-sync claude.ai cookies via the extension "
                    "and/or set a proxy (CLAUDEWEB_PROXY).")
 
+def diagnostics():
+    """Names/status only — never cookie or token values."""
+    cfg = load_config()
+    names = sorted({p.split("=", 1)[0].strip() for p in cfg["cookie"].split(";")
+                    if "=" in p})
+    return {**curl_status(), "curl_cffi_detail": _curl_detail,
+            "cookie_names": names,
+            "cf_clearance_present": "cf_clearance" in names,
+            "session_key_present": "sessionKey" in names,
+            "user_agent_synced": bool(cfg["user_agent"] != UA),
+            "impersonate": impersonate_target(cfg["user_agent"])}
+
 def cloudflare_hint():
     """Actionable 401/403 hint matching the transport state."""
+    d = diagnostics()
+    diag = (f" [diagnostics: transport={d['curl_cffi_status']}/"
+            f"{d['curl_cffi_source']}, impersonate={d['impersonate']}, "
+            f"cf_clearance={'yes' if d['cf_clearance_present'] else 'NO'}, "
+            f"sessionKey={'yes' if d['session_key_present'] else 'NO'}, "
+            f"browser UA synced={'yes' if d['user_agent_synced'] else 'NO'}]")
     if _curl_requests is not None:
-        return CLOUDFLARE_HINT
+        return CLOUDFLARE_HINT + diag
     if _curl_state == "installing":
         return ("claude.ai blocked the request (Cloudflare check). The "
                 "Chrome-impersonation transport (curl_cffi) is still "
                 "auto-installing locally; retry in a minute. " +
-                CLOUDFLARE_HINT)
+                CLOUDFLARE_HINT + diag)
     if _curl_state == "disabled":
         return ("claude.ai blocked the request (Cloudflare check) and the "
                 "curl_cffi auto-install is disabled "
                 "(CLAUDEWEB_NO_AUTO_INSTALL). Install it manually with "
                 "`pip install curl_cffi` or unset that variable and "
-                "restart the sidecar. " + CLOUDFLARE_HINT)
+                "restart the sidecar. " + CLOUDFLARE_HINT + diag)
     return ("claude.ai blocked the request (Cloudflare check) and the "
             "Chrome-impersonation transport (curl_cffi) is unavailable: "
             f"its local auto-install failed ({_curl_detail or _curl_state}), "
             "usually no network/proxy access to PyPI. Check the "
             "connection and restart the sidecar to retry, or install "
-            "manually with `pip install curl_cffi`. " + CLOUDFLARE_HINT)
+            "manually with `pip install curl_cffi`. " + CLOUDFLARE_HINT + diag)
 
 class ApiError(Exception):
     def __init__(self, status, message, code="claude_web_error"):
@@ -478,6 +516,7 @@ def load_config():
                                    cfg.get("timezone", "Asia/Kolkata")),
         "proxy": proxy,
         "org_id": os.environ.get("CLAUDEWEB_ORG_ID", cfg.get("org_id", "")),
+        "user_agent": os.environ.get("CLAUDEWEB_USER_AGENT", cfg.get("user_agent", "")) or UA,
     }
 
 def extract_delta(obj):
@@ -569,7 +608,8 @@ class Client:
         self.cfg = load_config()
         self._org_id = self.cfg["org_id"]
     def _headers(self, extra=None):
-        h = {"User-Agent": UA, "Cookie": self.cfg["cookie"],
+        h = {"User-Agent": self.cfg["user_agent"], "Cookie": self.cfg["cookie"],
+             **ua_headers(self.cfg["user_agent"]),
              "Content-Type": "application/json", "Accept": "application/json",
              "Accept-Language": "en-US,en;q=0.9",
              "Origin": BASE, "Referer": BASE + "/"}
@@ -593,7 +633,8 @@ class Client:
                 raw = _curl_requests.request(
                     method, url, headers=h,
                     data=json.dumps(body) if body is not None else None,
-                    impersonate="chrome", timeout=180, stream=stream,
+                    impersonate=impersonate_target(self.cfg["user_agent"]),
+                    timeout=180, stream=stream,
                     proxies=({"http": self.cfg["proxy"],
                               "https": self.cfg["proxy"]}
                              if self.cfg["proxy"] else None))
@@ -704,7 +745,7 @@ class Handler(BaseHTTPRequestHandler):
                 "ok": True, "feature": "claudeweb",
                 "cookie_configured": bool(cfg["cookie"]),
                 "proxy_configured": bool(cfg["proxy"]),
-                **curl_status(),
+                **diagnostics(),
                 "default_model": DEFAULT_MODEL,
                 "models": MODELS})
         if self.path.rstrip("/") in ("/v1/models", "/models"):

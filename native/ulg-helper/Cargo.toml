@@ -1,6 +1,6 @@
 [package]
 name = "ulg-helper"
-version = "0.3.9"
+version = "0.3.10"
 edition = "2021"
 description = "Native helper for Urmate Local Gateway — Gaurav Kumar Yadav, urmate.tech"
 license = "MIT"

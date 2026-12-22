@@ -116,7 +116,7 @@ Gemini Web, ChatGPT Web and Claude Web.
   (image generation not implemented yet; calls return a clear 501).
 - **Dashboard Grok Web page**: status, start/stop, refresh, a test
   chat and multi-account management.
-- **Cookie auto-sync**: the companion extension (v3.5.0) syncs your
+- **Cookie auto-sync**: the companion extension (v3.6.0) syncs your
   grok.com cookies — whitelisted names only (`sso`, `sso-rw`,
   `x-userid`, `cf_clearance`, `__cf_bm`, `grok_device_id`,
   `_cfuvid`) — stored only in `~/.urmate-gateway/grokweb/`, never in
@@ -174,7 +174,7 @@ the static model list.
 [![GitHub Release](https://img.shields.io/github/v/release/xgauravyaduvanshii/urmate-local-gateway?style=for-the-badge&color=ff2e88)](https://github.com/xgauravyaduvanshii/urmate-local-gateway/releases)
 
 ### Install the Chrome extension (MuseAI + Gemini + ChatGPT + Claude + Grok cookie sync)
-1. Download `urmate-museai-cookie-sync-v3.5.0.zip` from the release above and unzip it.
+1. Download `urmate-museai-cookie-sync-v3.6.0.zip` from the release above and unzip it.
 2. Open `chrome://extensions` in Chrome.
 3. Turn on **Developer mode** (top right).
 4. Click **Load unpacked** and select the unzipped folder.

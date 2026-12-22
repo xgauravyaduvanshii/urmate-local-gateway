@@ -36,7 +36,16 @@
       loaded = true;
     } catch { loaded = false; }
   }
-  onMount(load);
+  onMount(() => {
+    load();
+    // Cookie sync happens outside this component (extension); poll so
+    // the Default account never disagrees with the page status card,
+    // which reads the same config file.
+    const timer = setInterval(load, 5000);
+    const onFocus = () => load();
+    window.addEventListener('focus', onFocus);
+    return () => { clearInterval(timer); window.removeEventListener('focus', onFocus); };
+  });
 
   async function act(key, fn, okMsg) {
     busy = key;

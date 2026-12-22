@@ -131,7 +131,8 @@ jobs:
         shell: bash
         run: |
           bash desktop/scripts/stage-node.sh "${{ matrix.target }}" desktop/src-tauri/binaries
-          bash desktop/scripts/stage-claudeweb-wheels.sh "${{ matrix.target }}" claudeweb/wheels || echo "wheel staging failed; sidecar will auto-install curl_cffi from PyPI on first start"
+          bash desktop/scripts/stage-claudeweb-wheels.sh "${{ matrix.target }}" claudeweb/wheels
+          ls claudeweb/wheels/curl_cffi-*.whl
           test -f "desktop/src-tauri/binaries/node-${{ matrix.target }}${{ matrix.ext }}"
           cd services/tunl
           npm install --omit=dev --no-audit --no-fund

@@ -344,8 +344,19 @@ async function syncChatGptNow(reason, force) {
       "fail: no chatgpt.com cookie (log in at chatgpt.com first)");
     return;
   }
-  cookies.sort((a, b) => a.name.localeCompare(b.name));
-  const cookie = cookies.map((c) => c.name + "=" + c.value).join("; ");
+  // Dedupe by name: getAll returns the same cookie for several
+  // domains/paths (e.g. cf_clearance on .claude.ai and claude.ai);
+  // sending duplicates makes Cloudflare validate the wrong one.
+  // Prefer the registrable-domain cookie, then the longest path.
+  const byName = new Map();
+  for (const c of cookies) {
+    const score = (c.domain.startsWith(".") ? 2 : 0) + (c.path || "/").length / 100;
+    if (!byName.has(c.name) || score > byName.get(c.name).score)
+      byName.set(c.name, { c, score });
+  }
+  const unique = [...byName.values()].map((x) => x.c)
+    .sort((a, b) => a.name.localeCompare(b.name));
+  const cookie = unique.map((c) => c.name + "=" + c.value).join("; ");
   const device = cookies.find((c) => c.name === "Oai-Device-Id");
   try {
     const base = normalizeBase(s.projectUrl);
@@ -356,7 +367,8 @@ async function syncChatGptNow(reason, force) {
       language: (typeof navigator !== "undefined" && navigator.language) || "en-US",
     });
     await recordStatus("lastChatGpt", r.ok
-      ? "ok (" + reason + ", " + cookies.length + " cookies)"
+      ? "ok (" + reason + ", " + unique.length + " cookies" +
+        (byName.has("cf_clearance") ? ", cf_clearance yes" : ", cf_clearance NO") + ")"
       : syncFailure(r));
   } catch (e) {
     await recordStatus("lastChatGpt", "fail: " + (e && e.message ? e.message : e));
@@ -386,6 +398,9 @@ async function syncClaudeNow(reason, force) {
       ...accountField(s),
       timezone: (typeof Intl !== "undefined" &&
         Intl.DateTimeFormat().resolvedOptions().timeZone) || "",
+      // cf_clearance is bound to the browser UA: the sidecar must
+      // present this exact UA or Cloudflare rejects it with 403.
+      userAgent: (typeof navigator !== "undefined" && navigator.userAgent) || "",
     });
     await recordStatus("lastClaude", r.ok
       ? "ok (" + reason + ", " + cookies.length + " cookies)"

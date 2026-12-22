@@ -28,7 +28,7 @@ set -euo pipefail
 
 TARGET="${1:?usage: stage-claudeweb-wheels.sh <rust-target-triple> [dest-dir]}"
 DEST_DIR="${2:-claudeweb/wheels}"
-PYTHON_VERSIONS="${PYTHON_VERSIONS:-3.10 3.11 3.12 3.13}"
+PYTHON_VERSIONS="${PYTHON_VERSIONS:-3.10 3.11 3.12 3.13 3.14}"
 SPEC="${CURL_CFFI_SPEC:-curl_cffi}"
 
 case "$TARGET" in
@@ -55,6 +55,8 @@ rm -f "$DEST_DIR"/*.whl
 for version in $PYTHON_VERSIONS; do
   abi="cp$(echo "$version" | tr -d '.')"
   echo "stage-claudeweb-wheels: $SPEC for $PLATFORM / Python $version ($abi)"
+  # One Python version failing (no wheel yet) must not abort staging
+  # for the rest — that silently shipped installers with NO wheels.
   "$PYTHON_BIN" -m pip download \
     --only-binary=:all: \
     --platform "$PLATFORM" \
@@ -62,7 +64,7 @@ for version in $PYTHON_VERSIONS; do
     --implementation cp \
     --abi "$abi" \
     --dest "$DEST_DIR" \
-    "$SPEC"
+    "$SPEC" || echo "stage-claudeweb-wheels: WARNING no wheels for Python $version/$PLATFORM (continuing)" >&2
 done
 
 COUNT="$(ls "$DEST_DIR"/*.whl 2>/dev/null | wc -l | tr -d ' ')"
