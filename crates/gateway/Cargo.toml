@@ -18,7 +18,7 @@ path = "src/main.rs"
 
 [dependencies]
 axum = { version = "=0.7.5", features = ["tokio", "json", "query", "ws"] }
-tokio = { version = "=1.37.0", features = ["rt-multi-thread", "macros", "net", "time", "sync", "fs", "signal", "io-util", "process"] }
+tokio = { version = "=1.53.4", features = ["rt-multi-thread", "macros", "net", "time", "sync", "fs", "signal", "io-util", "process"] }
 reqwest = { version = "=0.11.27", default-features = false, features = ["json", "stream", "rustls-tls", "socks", "blocking"] }
 serde = { version = "=1.0.203", features = ["derive"] }
 serde_json = "=1.0.117"
