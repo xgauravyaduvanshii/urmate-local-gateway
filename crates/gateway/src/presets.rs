@@ -33,6 +33,7 @@ const fn p(
 }
 
 pub static PRESETS: &[Preset] = &[
+    p("museai-local", "MuseAI (built-in)", "openai-chat", "http://127.0.0.1:8766/v1", &["museai-chat", "museai-image", "museai-video", "museai-tts"], "local", false, "", "", "Built-in MuseAI sidecar (chat, image, video, TTS with 1,298 voices). Start it from the MuseAI page; the gateway registers it as the first provider automatically."),
     p("openai", "OpenAI", "openai-chat", "https://api.openai.com/v1", &["gpt-4o", "gpt-4o-mini", "gpt-4.1", "gpt-4.1-mini", "o4-mini"], "cloud", true, "OPENAI_API_KEY", "https://platform.openai.com/api-keys", ""),
     p("openai-responses", "OpenAI (Responses API)", "responses", "https://api.openai.com/v1", &["gpt-4o", "gpt-4o-mini", "gpt-4.1", "o4-mini"], "cloud", true, "OPENAI_API_KEY", "https://platform.openai.com/api-keys", "OpenAI via the Responses API adapter."),
     p("anthropic", "Anthropic", "anthropic", "https://api.anthropic.com/v1", &["claude-sonnet-4-20250514", "claude-3-7-sonnet-latest", "claude-3-5-sonnet-latest", "claude-3-5-haiku-latest"], "cloud", true, "ANTHROPIC_API_KEY", "https://console.anthropic.com/settings/keys", ""),
@@ -83,7 +84,6 @@ pub static PRESETS: &[Preset] = &[
     p("databricks", "Databricks Model Serving", "openai-chat", "https://YOUR-WORKSPACE.cloud.databricks.com/serving-endpoints", &["databricks-meta-llama-3-3-70b-instruct"], "cloud", true, "DATABRICKS_TOKEN", "", "Replace YOUR-WORKSPACE with your Databricks workspace host."),
     p("bedrock-mantle", "AWS Bedrock (OpenAI-compatible)", "openai-chat", "https://bedrock-mantle.us-east-1.api.aws/v1", &["openai.gpt-oss-120b"], "cloud", true, "AWS_BEARER_TOKEN_BEDROCK", "", "Change the region in the base URL if needed."),
     p("ollama-cloud", "Ollama Cloud", "openai-chat", "https://ollama.com/v1", &["gpt-oss:120b", "gpt-oss:20b"], "cloud", true, "OLLAMA_API_KEY", "", ""),
-    p("museai-local", "MuseAI Local", "openai-chat", "http://127.0.0.1:8766/v1", &["muse"], "local", false, "", "", "Local MuseAI API server on port 8766."),
     p("ollama", "Ollama (local)", "openai-chat", "http://127.0.0.1:11434/v1", &["llama3.1", "qwen2.5-coder", "mistral"], "local", false, "", "", ""),
     p("lm-studio", "LM Studio (local)", "openai-chat", "http://127.0.0.1:1234/v1", &["local-model"], "local", false, "", "", "Model id = the model loaded in LM Studio; use Test to discover it."),
     p("vllm", "vLLM (local)", "openai-chat", "http://127.0.0.1:8000/v1", &["local-model"], "local", false, "", "", ""),

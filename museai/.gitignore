@@ -1,0 +1,5 @@
+config.json
+.api_session.json
+generated/
+__pycache__/
+*.log

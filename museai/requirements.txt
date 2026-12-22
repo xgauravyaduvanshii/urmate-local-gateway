@@ -1,0 +1,2 @@
+# Urmate MuseAI sidecar — the only third-party dependency.
+cryptography>=42

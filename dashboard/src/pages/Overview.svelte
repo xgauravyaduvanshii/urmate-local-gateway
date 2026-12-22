@@ -64,6 +64,24 @@
     : `${Math.floor(o.uptimeSeconds / 60)}m`);
 </script>
 
+<div class="card" style="margin-bottom:18px;border-color:rgba(255,77,141,.45)">
+  <div class="row">
+    <div>
+      <h3>✦ MuseAI <span class="pill pink">NEW · Top feature</span></h3>
+      <p class="sub">Built-in muse.ai API, managed by this gateway — chat with tool calls, image &amp;
+        video generation and text-to-speech in 1,298 voices. Start it once and
+        <code>museai/museai-chat</code>, <code>museai-image</code>, <code>museai-video</code> and
+        <code>museai-tts</code> lead <code>/v1/models</code> for every client.</p>
+    </div>
+    <button class="btn primary right" onclick={() => go('museai')}>Open MuseAI →</button>
+  </div>
+  <div class="row" style="margin-top:14px;flex-wrap:wrap;gap:8px">
+    <span class="pill">💬 Chat + tools</span><span class="pill">🖼 Image</span>
+    <span class="pill">🎬 Video</span><span class="pill">🎙 1,298 voices</span>
+    <span class="pill">📞 Voice call</span><span class="pill">🍪 Cookie auto-sync extension</span>
+  </div>
+</div>
+
 <div class="grid g4" style="margin-bottom:18px">
   <div class="card stat"><div class="ico">⚡</div><div class="lbl">Requests</div>
     <div class="val">{fmt(o.requests)}</div>
