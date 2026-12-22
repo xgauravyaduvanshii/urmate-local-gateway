@@ -152,7 +152,8 @@ pub async fn navigate_when_ready(app: &tauri::AppHandle) {
             }
             gateway::Probe::Down => {
                 let (mode, startup_error) = {
-                    let inner = app.state::<AppState>().lock_inner();
+                    let state = app.state::<AppState>();
+                    let inner = state.lock_inner();
                     (inner.mode, inner.startup_error.clone())
                 };
                 if mode == Mode::Latched {
