@@ -1,4 +1,4 @@
-![Urmate Local Gateway](design/hero-banner-1.webp)
+![Urmate Local Gateway](design/hero-banner-final.webp)
 
 # Urmate Local Gateway
 
